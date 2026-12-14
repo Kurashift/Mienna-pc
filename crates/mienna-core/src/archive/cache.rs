@@ -106,6 +106,7 @@ impl ThumbnailCache {
         let root_dir = cache_root.as_ref().to_path_buf();
         std::fs::create_dir_all(root_dir.join("covers"))?;
         std::fs::create_dir_all(root_dir.join("pages"))?;
+        std::fs::create_dir_all(root_dir.join("scaled"))?;
         Ok(Self {
             root_dir,
             locks: Arc::new(Mutex::new(HashMap::new())),
@@ -130,6 +131,82 @@ impl ThumbnailCache {
         self.root_dir
             .join("pages")
             .join(format!("c{chapter_id}_{mtime}_p{page_index}.webp"))
+    }
+
+    pub fn scaled_page_cache_path(
+        &self,
+        chapter_id: i64,
+        mtime: i64,
+        page_index: usize,
+        max_width: u32,
+        ext: &str,
+    ) -> PathBuf {
+        self.root_dir
+            .join("scaled")
+            .join(format!("c{chapter_id}_{mtime}_p{page_index}_w{max_width}.{ext}"))
+    }
+
+    /// 移动端适配图流缩放缓存：按 `max_width` 等比缩小并编码为 WebP 或 JPEG（不放大原图）。
+    pub fn get_or_generate_scaled<F>(
+        &self,
+        cache_path: &Path,
+        max_width: u32,
+        format: ImageFormat,
+        load_source_bytes: F,
+    ) -> CoreResult<Vec<u8>>
+    where
+        F: FnOnce() -> CoreResult<Vec<u8>>,
+    {
+        if cache_path.exists() {
+            if let Ok(bytes) = std::fs::read(cache_path) {
+                if !bytes.is_empty() {
+                    return Ok(bytes);
+                }
+            }
+        }
+
+        let lock_key = cache_path.to_string_lossy().to_string();
+        let mutex = self.key_lock(&lock_key);
+        let _guard = mutex.lock().expect("scaled image lock poisoned");
+
+        if cache_path.exists() {
+            if let Ok(bytes) = std::fs::read(cache_path) {
+                if !bytes.is_empty() {
+                    return Ok(bytes);
+                }
+            }
+        }
+
+        let source_bytes = load_source_bytes()?;
+        let img = image::load_from_memory(&source_bytes)
+            .map_err(|e| CoreError::Archive(format!("解码缩放源图片失败: {e}")))?;
+
+        let resized = if img.width() > max_width {
+            let new_h = ((img.height() as f64) * (max_width as f64 / img.width() as f64))
+                .round()
+                .max(1.0) as u32;
+            img.resize(max_width, new_h, FilterType::Lanczos3)
+        } else {
+            img
+        };
+
+        let mut cursor = Cursor::new(Vec::new());
+        resized
+            .write_to(&mut cursor, format)
+            .map_err(|e| CoreError::Archive(format!("编码移动端图流失败: {e}")))?;
+        let encoded = cursor.into_inner();
+
+        if let Some(parent) = cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp_path = cache_path.with_extension("scaled.tmp");
+        std::fs::write(&tmp_path, &encoded)?;
+        let _ = std::fs::rename(&tmp_path, cache_path).or_else(|_| {
+            let _ = std::fs::remove_file(cache_path);
+            std::fs::rename(&tmp_path, cache_path)
+        });
+
+        Ok(encoded)
     }
 
     /// 命中磁盘缓存直接返回；未命中则解码、缩放为 WebP 并原子落盘。

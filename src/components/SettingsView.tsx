@@ -13,6 +13,7 @@ import {
   BackendStatusPanel,
   type HealthState,
 } from "./BackendStatusPanel";
+import { LanSyncPanel } from "./LanSyncPanel";
 
 interface SettingsViewProps {
   roots: LibraryRootItem[];
@@ -228,6 +229,8 @@ export function SettingsView({
               </div>
             )}
           </section>
+
+          <LanSyncPanel />
 
           <BackendStatusPanel health={health} onRefresh={onRefreshHealth} />
         </div>

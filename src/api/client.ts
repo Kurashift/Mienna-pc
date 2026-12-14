@@ -274,6 +274,26 @@ export interface OpJournalEntry {
   updated_at: number;
 }
 
+export interface LanStatusResponse {
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  token: string;
+  device_name: string;
+  primary_ip: string;
+  candidate_urls: string[];
+  pair_uri: string;
+  qr_svg: string;
+  last_error: string | null;
+}
+
+export interface SyncClientItem {
+  client_id: string;
+  device_name: string;
+  last_sync_at: number | null;
+  created_at: number;
+}
+
 const DEFAULT_WEB_API_BASE = "http://127.0.0.1:14210";
 
 let cachedApiInfo: ApiInfo | null = null;
@@ -696,6 +716,30 @@ export function mergeDuplicates(
 
 export function fetchOpJournal(limit = 50): Promise<OpJournalEntry[]> {
   return apiRequest(`/api/v1/ops/journal?limit=${limit}`);
+}
+
+// ============================================================
+// LAN Access & Sync Clients (P3)
+// ============================================================
+
+export function fetchLanStatus(): Promise<LanStatusResponse> {
+  return apiRequest("/api/v1/lan/settings");
+}
+
+export function updateLanSettings(payload: {
+  enabled?: boolean;
+  port?: number;
+  device_name?: string;
+  rotate_token?: boolean;
+}): Promise<LanStatusResponse> {
+  return apiRequest("/api/v1/lan/settings", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchSyncClients(): Promise<SyncClientItem[]> {
+  return apiRequest("/api/v1/lan/clients");
 }
 
 // ============================================================

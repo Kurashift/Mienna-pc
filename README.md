@@ -19,4 +19,6 @@
 ## 文档
 
 - 架构与分阶段实施蓝图：[docs/architecture.md](docs/architecture.md)
+- 局域网访问与 Mihon 双向同步协议：[docs/lan-sync-protocol.md](docs/lan-sync-protocol.md)
+- 配套手机端 Mihon 局域网联动源：[integrations/mihon-lan-source/README.md](integrations/mihon-lan-source/README.md)
 - 仓库协作与工程约定：[AGENTS.md](AGENTS.md)

@@ -40,6 +40,10 @@ pub struct ChapterPagesResponse {
 pub struct PageImageQuery {
     #[serde(default, deserialize_with = "deserialize_flexible_bool")]
     pub thumb: bool,
+    /// 移动端适配缩放最大宽度（如 1080 / 1280 / 1600），限制范围 240..=4096
+    pub max_width: Option<u32>,
+    /// 可选输出格式：webp / jpeg / original
+    pub format: Option<String>,
 }
 
 fn deserialize_flexible_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
@@ -193,6 +197,51 @@ pub async fn get_chapter_page_image_handler(
                 Ok(raw)
             })?;
             Ok::<_, CoreError>((webp, "image/webp"))
+        } else if let Some(req_w) = query.max_width {
+            let clamped_w = req_w.clamp(240, 4096);
+            let requested_fmt = query
+                .format
+                .as_deref()
+                .unwrap_or("webp")
+                .to_ascii_lowercase();
+            // 若原图已足够小且未指定必须转码，直接返回原图零解码开销
+            if page.width > 0 && page.width <= clamped_w && requested_fmt == "original" {
+                read_page_bytes(
+                    &loc.abs_path,
+                    loc.source_type,
+                    page_index,
+                    &page.entry_name,
+                    &st.archive_cache,
+                )
+            } else {
+                let (img_fmt, ext, mime) = match requested_fmt.as_str() {
+                    "jpeg" | "jpg" => (image::ImageFormat::Jpeg, "jpg", "image/jpeg"),
+                    _ => (image::ImageFormat::WebP, "webp", "image/webp"),
+                };
+                let cache_path = st.thumb_cache.scaled_page_cache_path(
+                    chapter_id,
+                    loc.file_mtime,
+                    page_index,
+                    clamped_w,
+                    ext,
+                );
+                let scaled = st.thumb_cache.get_or_generate_scaled(
+                    &cache_path,
+                    clamped_w,
+                    img_fmt,
+                    || {
+                        let (raw, _) = read_page_bytes(
+                            &loc.abs_path,
+                            loc.source_type,
+                            page_index,
+                            &page.entry_name,
+                            &st.archive_cache,
+                        )?;
+                        Ok(raw)
+                    },
+                )?;
+                Ok::<_, CoreError>((scaled, mime))
+            }
         } else {
             read_page_bytes(
                 &loc.abs_path,

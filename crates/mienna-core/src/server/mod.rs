@@ -1,10 +1,12 @@
 pub mod health;
+pub mod lan;
 pub mod library;
 pub mod ops;
 pub mod organize;
 pub mod random;
 pub mod reader;
 pub mod roots;
+pub mod sync;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -15,20 +17,22 @@ use std::{
 
 use axum::{
     http::{header, HeaderValue, Method},
+    middleware,
     routing::{delete, get, patch, post},
     Router,
 };
 use tokio::{net::TcpListener, sync::oneshot};
 use tower_http::{
-    cors::{AllowOrigin, CorsLayer},
+    cors::{AllowOrigin, Any, CorsLayer},
     trace::TraceLayer,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::{
     archive::cache::{ArchiveMemoryCache, ThumbnailCache},
     db::Database,
     error::CoreResult,
+    lan::{load_or_init_lan_settings, LanRuntime},
     scanner::{watcher::LibraryWatcher, ScanCoordinator},
 };
 
@@ -40,6 +44,7 @@ pub struct AppState {
     pub thumb_cache: ThumbnailCache,
     pub scanner: ScanCoordinator,
     pub watcher: LibraryWatcher,
+    pub lan: Arc<LanRuntime>,
 }
 
 #[derive(Debug, Clone)]
@@ -83,6 +88,7 @@ impl ServerHandle {
     }
 
     pub fn shutdown(&mut self) {
+        self.state.lan.stop();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -108,6 +114,53 @@ fn is_allowed_local_origin(origin: &HeaderValue) -> bool {
         || s == "tauri://localhost"
 }
 
+/// 本机桌面与局域网/手机 Mihon 共享的核心阅读、书库与双向同步路由（API 单一事实来源）。
+fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        // 书库浏览、同源筛选与标签/合集查看
+        .route("/works", get(library::list_works_handler))
+        .route(
+            "/works/{id}",
+            get(library::get_work_detail_handler).patch(library::patch_work_handler),
+        )
+        .route("/works/{id}/chapters", get(library::list_work_chapters_handler))
+        .route("/chapters", get(library::list_chapters_handler))
+        .route("/chapters/{id}", patch(organize::patch_chapter_handler))
+        .route("/authors", get(library::list_authors_handler))
+        .route("/history", get(library::list_history_handler))
+        .route("/tree", get(library::browse_tree_handler))
+        .route("/tags", get(organize::list_tags_handler))
+        .route("/collections", get(organize::list_collections_handler))
+        // 阅读器页面流（含移动端缩放）、进度回写、封面与随机看缘分
+        .route("/chapters/{id}/pages", get(reader::get_chapter_pages_handler))
+        .route(
+            "/chapters/{id}/pages/{index}",
+            get(reader::get_chapter_page_image_handler),
+        )
+        .route("/chapters/{id}/progress", post(reader::update_progress_handler))
+        .route("/chapters/{id}/cover", post(reader::set_cover_handler))
+        .route("/covers/{work_id}", get(reader::get_work_cover_handler))
+        .route("/covers/works/{work_id}", get(reader::get_work_cover_handler))
+        .route(
+            "/covers/chapters/{chapter_id}",
+            get(reader::get_chapter_cover_handler),
+        )
+        .route("/random/pick", post(random::pick_random_handler))
+        // 译名互通、设备配对校验与 P3 增量双向同步
+        .route(
+            "/translations/export",
+            get(organize::export_translations_handler),
+        )
+        .route(
+            "/translations/import",
+            post(organize::import_translations_handler),
+        )
+        .route("/lan/pair/verify", post(lan::verify_pair_handler))
+        .route("/sync/changes", get(sync::get_sync_changes_handler))
+        .route("/sync/merge", post(sync::merge_sync_handler))
+}
+
+/// 仅供本机环回（`127.0.0.1`）访问的完整桌面路由（包含根目录配置、磁盘事务与局域网开关管理）。
 pub fn build_router(state: Arc<AppState>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| {
@@ -123,7 +176,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         ])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT]);
 
-    let api_v1 = Router::new()
+    let api_v1 = shared_library_and_sync_routes()
         .route("/health", get(health::health_handler))
         // 根目录管理与扫描
         .route(
@@ -136,35 +189,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/roots/scan", post(roots::trigger_scan_handler))
         .route("/scan/status", get(roots::scan_status_handler))
-        // 书库视图与作品/篇目查询
-        .route("/works", get(library::list_works_handler))
-        .route(
-            "/works/{id}",
-            get(library::get_work_detail_handler).patch(library::patch_work_handler),
-        )
-        .route("/works/{id}/chapters", get(library::list_work_chapters_handler))
-        .route("/chapters", get(library::list_chapters_handler))
-        .route("/authors", get(library::list_authors_handler))
-        .route("/history", get(library::list_history_handler))
-        .route("/tree", get(library::browse_tree_handler))
-        // 阅读器页面流、进度与封面
-        .route("/chapters/{id}/pages", get(reader::get_chapter_pages_handler))
-        .route(
-            "/chapters/{id}/pages/{index}",
-            get(reader::get_chapter_page_image_handler),
-        )
-        .route("/chapters/{id}/progress", post(reader::update_progress_handler))
-        .route("/chapters/{id}/cover", post(reader::set_cover_handler))
-        .route("/covers/{work_id}", get(reader::get_work_cover_handler))
-        .route("/covers/works/{work_id}", get(reader::get_work_cover_handler))
-        .route(
-            "/covers/chapters/{chapter_id}",
-            get(reader::get_chapter_cover_handler),
-        )
-        // 随机「看缘分」
-        .route("/random/pick", post(random::pick_random_handler))
-        // P2: 标签、合集、篇目译名、元数据重解析与译名互通
-        .route("/tags", get(organize::list_tags_handler))
+        // 仅本机写操作的标签/合集管理与元数据重解析
         .route("/works/{id}/tags", post(organize::add_work_tag_handler))
         .route(
             "/works/{id}/tags/{tag_id}",
@@ -174,11 +199,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/works/{id}/reparse-metadata",
             post(organize::reparse_work_metadata_handler),
         )
-        .route("/chapters/{id}", patch(organize::patch_chapter_handler))
-        .route(
-            "/collections",
-            get(organize::list_collections_handler).post(organize::create_collection_handler),
-        )
+        .route("/collections", post(organize::create_collection_handler))
         .route(
             "/collections/{id}",
             patch(organize::update_collection_handler).delete(organize::delete_collection_handler),
@@ -190,14 +211,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/collections/{id}/items/{work_id}",
             delete(organize::remove_collection_item_handler),
-        )
-        .route(
-            "/translations/export",
-            get(organize::export_translations_handler),
-        )
-        .route(
-            "/translations/import",
-            post(organize::import_translations_handler),
         )
         // P2: 事务化本地库文件管理
         .route("/ops/import", post(ops::import_paths_handler))
@@ -213,10 +226,44 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/ops/duplicates", get(ops::find_duplicates_handler))
         .route("/ops/duplicates/merge", post(ops::merge_duplicates_handler))
-        .route("/ops/journal", get(ops::list_journal_handler));
+        .route("/ops/journal", get(ops::list_journal_handler))
+        // P3: 局域网安全访问管理（仅本机环回可开关和轮换 Token）
+        .route(
+            "/lan/settings",
+            get(lan::get_lan_status_handler).patch(lan::update_lan_settings_handler),
+        )
+        .route("/lan/clients", get(lan::list_sync_clients_handler));
 
     Router::new()
         .nest("/api/v1", api_v1)
+        .layer(cors)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+/// 仅供局域网开启时绑定（`0.0.0.0:<lan_port>`）的安全路由器：
+/// 强制校验私网 IP 与 Bearer Token，屏蔽本机磁盘运维与局域网配置修改接口。
+pub fn build_lan_router(state: Arc<AppState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION, header::ACCEPT]);
+
+    let api_v1 = shared_library_and_sync_routes()
+        .route("/health", get(lan::lan_health_handler))
+        .route("/roots", get(roots::list_roots_handler));
+
+    Router::new()
+        .nest("/api/v1", api_v1)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            lan::lan_auth_middleware,
+        ))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -229,16 +276,20 @@ fn default_cache_dir_for_db(db: &Database) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cache"))
 }
 
-/// 绑定并异步启动内嵌 Axum HTTP 服务，默认只监听本机环回地址。
+/// 绑定并异步启动内嵌 Axum HTTP 服务（默认只监听本机环回；若已开启局域网则按配置自动拉起局域网监听）。
 pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<ServerHandle> {
     let bind_addr = SocketAddr::new(config.host, config.port);
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let base_url = format!("http://{}:{}", local_addr.ip(), local_addr.port());
 
-    if let Ok(conn) = db.get_conn() {
+    let lan_settings = {
+        let conn = db.get_conn()?;
         let _ = crate::library_ops::recover_pending_journals(&conn);
-    }
+        load_or_init_lan_settings(&conn)?
+    };
+    let lan_auto_start = lan_settings.enabled;
+    let lan_port = lan_settings.port;
 
     let cache_dir = config
         .cache_dir
@@ -246,6 +297,7 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
     let thumb_cache = ThumbnailCache::new(&cache_dir)?;
     let scanner = ScanCoordinator::new();
     let watcher = LibraryWatcher::start(db.clone(), scanner.clone());
+    let lan_runtime = Arc::new(LanRuntime::new(lan_settings));
 
     let state = Arc::new(AppState {
         db,
@@ -255,6 +307,7 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
         thumb_cache,
         scanner,
         watcher,
+        lan: lan_runtime,
     });
     let app = build_router(Arc::clone(&state));
 
@@ -269,6 +322,12 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
             tracing::error!(error = %err, "内嵌 Axum HTTP 服务异常退出");
         }
     });
+
+    if lan_auto_start {
+        if let Err(err) = lan::start_lan_listener(Arc::clone(&state), lan_port).await {
+            warn!(error = %err, "自动恢复局域网监听失败");
+        }
+    }
 
     info!(api_base_url = %base_url, "内嵌 Axum HTTP 服务已启动");
 
@@ -291,6 +350,10 @@ mod tests {
 
     fn make_test_state(dir: &std::path::Path) -> Arc<AppState> {
         let db = Database::open(dir.join("test.db")).expect("open db");
+        let lan_settings = {
+            let conn = db.get_conn().expect("conn");
+            load_or_init_lan_settings(&conn).expect("lan settings")
+        };
         let thumb_cache = ThumbnailCache::new(dir.join("cache")).expect("thumb cache");
         let scanner = ScanCoordinator::new();
         let watcher = LibraryWatcher::start(db.clone(), scanner.clone());
@@ -302,6 +365,7 @@ mod tests {
             thumb_cache,
             scanner,
             watcher,
+            lan: Arc::new(LanRuntime::new(lan_settings)),
         })
     }
 
@@ -350,7 +414,117 @@ mod tests {
         assert_eq!(json["database"]["connected"], true);
         assert_eq!(json["database"]["journal_mode"], "wal");
         assert_eq!(json["database"]["foreign_keys"], true);
-        assert_eq!(json["database"]["schema_version"], 1);
+        assert_eq!(json["database"]["schema_version"], 2);
+    }
+
+    #[tokio::test]
+    async fn lan_router_enforces_bearer_token_and_serves_scaled_mobile_stream() {
+        let dir = tempdir().unwrap();
+        let lib = dir.path().join("library");
+        std::fs::create_dir_all(&lib).unwrap();
+
+        let cbz_path = lib.join("MobileComic.cbz");
+        {
+            let file = std::fs::File::create(&cbz_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("01.png", opts).unwrap();
+            zip.write_all(&make_png(1600, 2400, [40, 80, 120])).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let state = make_test_state(dir.path());
+        let local_app = build_router(Arc::clone(&state));
+        let lan_app = build_lan_router(Arc::clone(&state));
+        let token = state.lan.current_token();
+
+        // 通过本机环回建库扫描
+        let create_body = serde_json::json!({
+            "path": lib.display().to_string(),
+            "name": "MobileLib",
+            "watch_enabled": false,
+            "scan_immediately": true
+        })
+        .to_string();
+        let r = local_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/roots")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), axum::http::StatusCode::OK);
+
+        // 1. 局域网无 Token 访问作品列表 → 401
+        let unauth = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/works")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), axum::http::StatusCode::UNAUTHORIZED);
+
+        // 2. 携带 Bearer Token 访问作品列表 → 200
+        let auth_works = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/works")
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_works.status(), axum::http::StatusCode::OK);
+        let bytes = auth_works.into_body().collect().await.unwrap().to_bytes();
+        let works_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let ch_id = works_json["items"][0]["first_chapter_id"].as_i64().unwrap();
+
+        // 3. 携带 ?token=... 请求移动端自适应缩放 WebP 流（max_width=400）→ 200 且宽高已等比缩小
+        let scaled_resp = lan_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/v1/chapters/{ch_id}/pages/0?max_width=400&format=webp&token={token}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scaled_resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(scaled_resp.headers()["content-type"], "image/webp");
+        let img_bytes = scaled_resp.into_body().collect().await.unwrap().to_bytes();
+        let dim = imagesize::blob_size(&img_bytes).expect("probe scaled webp");
+        assert_eq!(dim.width, 400);
+        assert_eq!(dim.height, 600);
+
+        // 4. 局域网脱敏健康检查不泄露本地数据库路径
+        let lan_health = lan_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lan_health.status(), axum::http::StatusCode::OK);
+        let h_bytes = lan_health.into_body().collect().await.unwrap().to_bytes();
+        let h_json: serde_json::Value = serde_json::from_slice(&h_bytes).unwrap();
+        assert_eq!(h_json["auth_required"], true);
+        assert!(h_json.get("database").is_none());
     }
 
     #[tokio::test]
@@ -359,7 +533,6 @@ mod tests {
         let lib = dir.path().join("library");
         std::fs::create_dir_all(&lib).unwrap();
 
-        // 创建一个包含 1 张竖图 + 1 张横图的 CBZ
         let cbz_path = lib.join("Comic1.cbz");
         {
             let file = std::fs::File::create(&cbz_path).unwrap();
@@ -376,7 +549,6 @@ mod tests {
         let state = make_test_state(dir.path());
         let app = build_router(Arc::clone(&state));
 
-        // 1. 添加根目录并立即扫描
         let create_body = serde_json::json!({
             "path": lib.display().to_string(),
             "name": "测试库",
@@ -398,7 +570,6 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
 
-        // 2. 查询书架列表 + 计数同源
         let resp = app
             .clone()
             .oneshot(
@@ -417,7 +588,6 @@ mod tests {
         let chapter_id = works_json["items"][0]["first_chapter_id"].as_i64().unwrap();
         let work_id = works_json["items"][0]["id"].as_i64().unwrap();
 
-        // 3. 探测页面列表（校验竖图/横图识别）
         let resp = app
             .clone()
             .oneshot(
@@ -435,7 +605,6 @@ mod tests {
         assert_eq!(pages_json["pages"][0]["is_landscape"], false);
         assert_eq!(pages_json["pages"][1]["is_landscape"], true);
 
-        // 4. 拉取封面缩略图（应返回 WebP）
         let resp = app
             .clone()
             .oneshot(
@@ -449,7 +618,6 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         assert_eq!(resp.headers()["content-type"], "image/webp");
 
-        // 5. 回写阅读进度并确认状态切换为已读
         let resp = app
             .clone()
             .oneshot(
@@ -467,7 +635,6 @@ mod tests {
         let prog_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(prog_json["is_read"], true);
 
-        // 6. 随机看缘分接口应抽中该书
         let resp = app
             .oneshot(
                 Request::builder()
