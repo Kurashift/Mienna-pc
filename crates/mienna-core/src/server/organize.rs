@@ -47,6 +47,11 @@ pub struct CollectionItemRequest {
     pub work_id: i64,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetWorkCollectionsRequest {
+    pub collection_ids: Vec<i64>,
+}
+
 pub async fn list_tags_handler(
     State(state): State<Arc<AppState>>,
     Query(query): Query<TagsQuery>,
@@ -191,6 +196,20 @@ pub async fn remove_collection_item_handler(
     })
     .await??;
     Ok(Json(serde_json::json!({ "removed": true })))
+}
+
+pub async fn set_work_collections_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    Json(req): Json<SetWorkCollectionsRequest>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let db = state.db.clone();
+    let updated_ids = tokio::task::spawn_blocking(move || {
+        let mut conn = db.get_conn()?;
+        queries::set_work_collections(&mut conn, work_id, &req.collection_ids)
+    })
+    .await??;
+    Ok(Json(serde_json::json!({ "collection_ids": updated_ids })))
 }
 
 pub async fn export_translations_handler(

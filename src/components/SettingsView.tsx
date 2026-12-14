@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -7,7 +7,6 @@ import {
   EyeOff,
   FolderPlus,
   RefreshCw,
-  RotateCcw,
   Trash2,
   Wrench,
 } from "lucide-react";
@@ -15,12 +14,9 @@ import { isTauri } from "@tauri-apps/api/core";
 import {
   createRoot,
   deleteRoot,
-  fetchHiddenWorks,
   pickFolderDialog,
-  setWorkHidden,
   triggerScan,
   updateRoot,
-  type HiddenWorkItem,
   type LibraryRootItem,
 } from "../api/client";
 import {
@@ -47,28 +43,12 @@ export function SettingsView({
   onRootsChanged,
   onOpenImport,
   onNotify,
-  refreshSignal,
 }: SettingsViewProps) {
   const [manualPath, setManualPath] = useState("");
   const [busy, setBusy] = useState(false);
   const [scanningId, setScanningId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  const [hiddenWorks, setHiddenWorks] = useState<HiddenWorkItem[]>([]);
   const [toolsExpanded, setToolsExpanded] = useState(false);
-
-  const loadHidden = useCallback(async () => {
-    try {
-      const list = await fetchHiddenWorks();
-      setHiddenWorks(list);
-    } catch {
-      // 忽略
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadHidden();
-  }, [loadHidden, refreshSignal]);
 
   const handleAddByDialog = async () => {
     setErrorMsg(null);
@@ -142,17 +122,6 @@ export function SettingsView({
       onNotify(`已关闭目录索引「${root.name}」（未改动本地文件）`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const handleRestoreHidden = async (item: HiddenWorkItem) => {
-    try {
-      await setWorkHidden(item.id, false);
-      onRootsChanged();
-      void loadHidden();
-      onNotify(`已恢复显示「${item.display_title}」`);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "恢复失败");
     }
   };
 
@@ -233,7 +202,7 @@ export function SettingsView({
                               {root.name}
                             </span>
                             <span className="text-[11px] text-on-surface-variant">
-                              {root.work_count} 作品 · {root.chapter_count} 篇
+                              {root.work_count} 作者 · {root.chapter_count} 篇
                             </span>
                           </div>
                           <div className="mt-0.5 truncate font-mono text-[11px] text-on-surface-variant/80 select-text">
@@ -288,7 +257,6 @@ export function SettingsView({
                         </div>
                       </div>
 
-                      {/* 检测到嵌套子根目录时给出明确提示和一键关闭 */}
                       {parentRoot && (
                         <div className="flex items-center justify-between gap-3 rounded-xl bg-error-container/40 px-3 py-2 text-xs text-on-error-container">
                           <span className="flex items-center gap-1.5">
@@ -311,45 +279,8 @@ export function SettingsView({
             )}
           </section>
 
-          {/* 已隐藏作品管理（前端/索引隐藏，绝不动磁盘） */}
-          {hiddenWorks.length > 0 && (
-            <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
-              <h2 className="mb-3 text-sm font-medium text-on-surface">
-                已隐藏作品（{hiddenWorks.length}）
-              </h2>
-              <div className="flex flex-col divide-y divide-outline-variant/40">
-                {hiddenWorks.map((item) => (
-                  <div
-                    key={item.id}
-                    className="flex items-center justify-between gap-3 py-2.5 first:pt-0 last:pb-0"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="truncate text-xs font-medium text-on-surface">
-                        {item.display_title}
-                      </div>
-                      <div className="truncate font-mono text-[11px] text-on-surface-variant/75">
-                        {item.root_name} / {item.rel_path} · {item.chapter_count}{" "}
-                        篇
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleRestoreHidden(item)}
-                      className="flex shrink-0 cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-3 py-1 text-xs text-on-surface hover:bg-surface-container-highest"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      恢复显示
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
-
-          {/* 局域网访问与手机 Mihon 同步 */}
           <LanSyncPanel />
 
-          {/* 收纳的书库维护工具（导入、译名互通、去重合并、操作日志） */}
           <section className="overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-low">
             <button
               type="button"

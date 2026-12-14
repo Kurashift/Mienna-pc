@@ -8,7 +8,6 @@ import {
   Clock,
   Dices,
   Edit3,
-  EyeOff,
   Flag,
   FolderOpen,
   FolderPlus,
@@ -16,23 +15,27 @@ import {
   LayoutGrid,
   List,
   Play,
+  Plus,
   RefreshCw,
   Rows3,
   Search,
   Shuffle,
+  Tags,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  createCollection,
+  deleteCollection,
+  fetchCollections,
   fetchWorks,
   patchWork,
   revealInExplorer,
-  setWorkFlag,
-  setWorkGoodDoujin,
-  setWorkHidden,
   setWorkReadState,
   trashWork,
+  updateCollection,
   workCoverUrl,
+  type CollectionItem,
   type FilterCounts,
   type LibraryRootItem,
   type MarkFilterMode,
@@ -43,6 +46,7 @@ import {
   type WorkSort,
   type WorkSummary,
 } from "../api/client";
+import { CategoryPickerModal } from "./CategoryPickerModal";
 import {
   ConfirmDialog,
   ContextMenu,
@@ -147,9 +151,13 @@ export function LibraryView({
   const [selectedRootId, setSelectedRootId] = useState<number | undefined>(
     undefined,
   );
+  const [selectedCategoryId, setSelectedCategoryId] = useState<
+    number | undefined
+  >(undefined);
   const [sort, setSort] = useState<WorkSort>("title");
   const [sortDir, setSortDir] = useState<SortDirection>("asc");
 
+  const [categories, setCategories] = useState<CollectionItem[]>([]);
   const [works, setWorks] = useState<WorkSummary[]>([]);
   const [counts, setCounts] = useState<FilterCounts>(EMPTY_COUNTS);
   const [latestOpenedWorkId, setLatestOpenedWorkId] = useState<number | null>(
@@ -157,12 +165,22 @@ export function LibraryView({
   );
   const [loading, setLoading] = useState(false);
 
-  // 右键菜单、译名弹窗、移入回收站确认弹窗
+  // 作者右键菜单、分类 Tab 右键菜单、弹窗
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
     work: WorkSummary;
   } | null>(null);
+  const [categoryMenu, setCategoryMenu] = useState<{
+    x: number;
+    y: number;
+    category: CollectionItem;
+  } | null>(null);
+  const [categoryPickerWork, setCategoryPickerWork] =
+    useState<WorkSummary | null>(null);
+  const [creatingCategory, setCreatingCategory] = useState(false);
+  const [renamingCategory, setRenamingCategory] =
+    useState<CollectionItem | null>(null);
   const [translatingWork, setTranslatingWork] = useState<WorkSummary | null>(
     null,
   );
@@ -198,6 +216,24 @@ export function LibraryView({
     setSortDir(meta?.defaultDir ?? "desc");
   };
 
+  const loadCategories = useCallback(async () => {
+    try {
+      const list = await fetchCollections();
+      setCategories(list);
+      setSelectedCategoryId((curr) =>
+        curr !== undefined && !list.some((c) => c.id === curr)
+          ? undefined
+          : curr,
+      );
+    } catch {
+      // 忽略
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCategories();
+  }, [loadCategories, refreshSignal]);
+
   const currentFilteredRandomScope = useCallback(
     (): RandomPickRequest => ({
       pool: "filtered",
@@ -205,9 +241,17 @@ export function LibraryView({
       status: statusFilter,
       mark_mode: markMode,
       root_id: selectedRootId,
+      collection_id: selectedCategoryId,
       tag_id: activeTagFilter?.id,
     }),
-    [debouncedQuery, statusFilter, markMode, selectedRootId, activeTagFilter],
+    [
+      debouncedQuery,
+      statusFilter,
+      markMode,
+      selectedRootId,
+      selectedCategoryId,
+      activeTagFilter,
+    ],
   );
 
   const currentGoodDoujinRandomScope = useCallback(
@@ -263,6 +307,7 @@ export function LibraryView({
         status: statusFilter,
         mark_mode: markMode,
         root_id: selectedRootId,
+        collection_id: selectedCategoryId,
         tag_id: activeTagFilter?.id,
         sort,
         sort_dir: sortDir,
@@ -280,6 +325,7 @@ export function LibraryView({
     statusFilter,
     markMode,
     selectedRootId,
+    selectedCategoryId,
     activeTagFilter,
     sort,
     sortDir,
@@ -289,29 +335,29 @@ export function LibraryView({
     void loadData();
   }, [loadData, refreshSignal]);
 
+  // 尊重「书架 → 作者 → 具体短篇」层级：点击作者封面始终进入该作者目录页
   const handleCardClick = (work: WorkSummary) => {
-    if (markMode !== "none" || !work.is_single_chapter) {
-      onOpenWork(work.id, markMode !== "none" ? markMode : undefined);
-    } else {
-      onOpenReader(
-        work.resume_chapter_id,
-        undefined,
-        currentFilteredRandomScope(),
-      );
-    }
+    onOpenWork(work.id, markMode !== "none" ? markMode : undefined);
   };
 
+  // 严格遵循 Mihon 逻辑：书架表面是作者层，不包含条目级的「好本子/标记」与多余的「隐藏书」
   const buildWorkContextMenu = (work: WorkSummary): ContextMenuEntry[] => {
     const isFinished = work.read_status === "finished";
-    const hasGoodDoujin = work.good_doujin_count > 0;
-    const hasFlagged = work.flagged_count > 0;
     const rootPath = rootPathMap.get(work.root_id);
 
     return [
       {
         type: "item",
+        id: "detail",
+        label: "打开作者目录",
+        icon: BookOpen,
+        onSelect: () =>
+          onOpenWork(work.id, markMode !== "none" ? markMode : undefined),
+      },
+      {
+        type: "item",
         id: "play",
-        label: work.last_opened_at ? "继续阅读" : "开始阅读",
+        label: work.last_opened_at ? "继续阅读" : "直接开看",
         icon: Play,
         onSelect: () =>
           onOpenReader(
@@ -320,45 +366,13 @@ export function LibraryView({
             currentFilteredRandomScope(),
           ),
       },
-      {
-        type: "item",
-        id: "detail",
-        label: "打开作品详情",
-        icon: BookOpen,
-        onSelect: () =>
-          onOpenWork(work.id, markMode !== "none" ? markMode : undefined),
-      },
       { type: "divider", id: "d1" },
       {
         type: "item",
-        id: "good_doujin",
-        label: hasGoodDoujin ? "移出好本子" : "标为好本子",
-        icon: Heart,
-        iconClassName: hasGoodDoujin ? "text-good-doujin" : undefined,
-        onSelect: () => {
-          void setWorkGoodDoujin(work.id, !hasGoodDoujin)
-            .then(() => {
-              onNotify(hasGoodDoujin ? "已移出好本子" : "已加入好本子");
-              void loadData();
-            })
-            .catch((err) =>
-              onNotify(err instanceof Error ? err.message : "操作失败"),
-            );
-        },
-      },
-      {
-        type: "item",
-        id: "flag",
-        label: hasFlagged ? "取消标记" : "添加标记",
-        icon: Flag,
-        iconClassName: hasFlagged ? "text-flag" : undefined,
-        onSelect: () => {
-          void setWorkFlag(work.id, !hasFlagged)
-            .then(() => void loadData())
-            .catch((err) =>
-              onNotify(err instanceof Error ? err.message : "操作失败"),
-            );
-        },
+        id: "categories",
+        label: "设置分类…",
+        icon: Tags,
+        onSelect: () => setCategoryPickerWork(work),
       },
       {
         type: "item",
@@ -377,7 +391,7 @@ export function LibraryView({
       {
         type: "item",
         id: "translate",
-        label: "编辑中文译名",
+        label: "编辑显示名",
         icon: Edit3,
         onSelect: () => setTranslatingWork(work),
       },
@@ -396,23 +410,6 @@ export function LibraryView({
           }
         },
       },
-      {
-        type: "item",
-        id: "hide",
-        label: "从书架隐藏（不动本地文件）",
-        icon: EyeOff,
-        onSelect: () => {
-          void setWorkHidden(work.id, true)
-            .then(() => {
-              onNotify("已从书架隐藏，可在设置中随时恢复");
-              onLibraryChanged();
-              void loadData();
-            })
-            .catch((err) =>
-              onNotify(err instanceof Error ? err.message : "隐藏失败"),
-            );
-        },
-      },
       { type: "divider", id: "d3" },
       {
         type: "item",
@@ -424,6 +421,36 @@ export function LibraryView({
       },
     ];
   };
+
+  const buildCategoryContextMenu = (
+    cat: CollectionItem,
+  ): ContextMenuEntry[] => [
+    {
+      type: "item",
+      id: "rename",
+      label: "重命名分类",
+      icon: Edit3,
+      onSelect: () => setRenamingCategory(cat),
+    },
+    {
+      type: "item",
+      id: "delete",
+      label: "删除分类（不动作品与文件）",
+      icon: Trash2,
+      danger: true,
+      onSelect: () => {
+        void deleteCollection(cat.id)
+          .then(() => {
+            if (selectedCategoryId === cat.id) setSelectedCategoryId(undefined);
+            void loadCategories();
+            void loadData();
+          })
+          .catch((err) =>
+            onNotify(err instanceof Error ? err.message : "删除分类失败"),
+          );
+      },
+    },
+  ];
 
   if (roots.length === 0) {
     return (
@@ -462,7 +489,7 @@ export function LibraryView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* Mihon 风格双层清爽顶栏 */}
+      {/* Mihon 风格清爽顶栏 */}
       <header className="flex shrink-0 flex-col border-b border-outline-variant/50 bg-surface-container-lowest/80">
         {/* 第一行：搜索 + 双随机 + 视图布局 + 扫描 */}
         <div className="flex flex-wrap items-center justify-between gap-2.5 px-5 py-2.5">
@@ -474,7 +501,7 @@ export function LibraryView({
                 type="text"
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
-                placeholder="搜索作品、篇目、作者、标签 (/)"
+                placeholder="搜索作者、篇目、标签 (/)"
                 className="h-9 w-full rounded-full bg-surface-container-high pr-8 pl-9 text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:outline-none"
               />
               {queryText && (
@@ -521,12 +548,11 @@ export function LibraryView({
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            {/* Mihon 双随机池入口：普通筛选池 (R) + 好本子池 (G) */}
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => onRandomPick(currentFilteredRandomScope())}
-              title="按当前筛选池随机开看 (R)"
+              title="按当前分类与筛选池随机开看 (R)"
               className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90"
             >
               <Shuffle className="h-3.5 w-3.5" />
@@ -536,14 +562,12 @@ export function LibraryView({
             <button
               type="button"
               onClick={() => onRandomPick(currentGoodDoujinRandomScope())}
-              title="从「好本子」随机池开看 (G)"
-              className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 text-xs font-medium text-good-doujin transition-colors hover:bg-surface-container-highest"
+              title="好本子随机池 (G)"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-good-doujin transition-colors hover:bg-surface-container-highest"
             >
-              <Dices className="h-3.5 w-3.5" />
-              好本随机
+              <Dices className="h-4 w-4" />
             </button>
 
-            {/* Mihon 三态封面布局切换 */}
             <div className="flex items-center rounded-full bg-surface-container p-0.5">
               {(
                 [
@@ -582,7 +606,65 @@ export function LibraryView({
           </div>
         </div>
 
-        {/* 第二行：复刻 Mihon LocalSourceControlBar（全部/剩余/在看/看完 + 好本子/标记 + 排序 + 共 N 部） */}
+        {/* Mihon 自定义书架分类 Tab 条（对作者进行自由分组，右键分类可重命名/删除） */}
+        <div className="flex items-center gap-1 overflow-x-auto border-t border-outline-variant/30 px-5 pt-1.5">
+          <button
+            type="button"
+            onClick={() => setSelectedCategoryId(undefined)}
+            className={`relative shrink-0 cursor-pointer px-3 pb-2 text-xs font-medium transition-colors ${
+              selectedCategoryId === undefined
+                ? "text-primary"
+                : "text-on-surface-variant hover:text-on-surface"
+            }`}
+          >
+            全部
+            {selectedCategoryId === undefined && (
+              <span className="absolute right-2 bottom-0 left-2 h-0.5 rounded-full bg-primary" />
+            )}
+          </button>
+
+          {categories.map((cat) => {
+            const active = selectedCategoryId === cat.id;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() =>
+                  setSelectedCategoryId(active ? undefined : cat.id)
+                }
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setCategoryMenu({ x: e.clientX, y: e.clientY, category: cat });
+                }}
+                title="右键重命名或删除此分类"
+                className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 px-3 pb-2 text-xs font-medium transition-colors ${
+                  active
+                    ? "text-primary"
+                    : "text-on-surface-variant hover:text-on-surface"
+                }`}
+              >
+                <span>{cat.name}</span>
+                <span className="font-mono text-[10px] opacity-70">
+                  {cat.work_count}
+                </span>
+                {active && (
+                  <span className="absolute right-2 bottom-0 left-2 h-0.5 rounded-full bg-primary" />
+                )}
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={() => setCreatingCategory(true)}
+            title="新建自定义书架分类"
+            className="mb-1.5 ml-1 flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {/* Mihon LocalSourceControlBar：状态筛选 + 条目好本/标记筛出作者 + 排序 + 总数 */}
         <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-container-low/80 px-5 py-2">
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-0.5 rounded-full bg-surface-container p-0.5">
@@ -609,7 +691,6 @@ export function LibraryView({
               })}
             </div>
 
-            {/* 分段标记切换：❤️ 好本子 | 🚩 标记 */}
             <div className="flex items-center gap-0.5 rounded-full bg-surface-container p-0.5">
               <button
                 type="button"
@@ -618,7 +699,7 @@ export function LibraryView({
                     m === "good_doujin" ? "none" : "good_doujin",
                   )
                 }
-                title="仅看已标「好本子」的作品"
+                title="筛出含「好本子」篇目的作者"
                 className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
                   markMode === "good_doujin"
                     ? "bg-surface-container-highest text-good-doujin"
@@ -629,8 +710,7 @@ export function LibraryView({
                   className="h-3.5 w-3.5"
                   fill={markMode === "good_doujin" ? "currentColor" : "none"}
                 />
-                <span>好本子</span>
-                <span className="font-mono text-[11px] opacity-80">
+                <span className="font-mono text-[11px] opacity-85">
                   {counts.good_doujin}
                 </span>
               </button>
@@ -640,7 +720,7 @@ export function LibraryView({
                 onClick={() =>
                   setMarkMode((m) => (m === "flagged" ? "none" : "flagged"))
                 }
-                title="仅看已加「标记」的作品"
+                title="筛出含「标记」篇目的作者"
                 className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
                   markMode === "flagged"
                     ? "bg-surface-container-highest text-flag"
@@ -651,8 +731,7 @@ export function LibraryView({
                   className="h-3.5 w-3.5"
                   fill={markMode === "flagged" ? "currentColor" : "none"}
                 />
-                <span>标记</span>
-                <span className="font-mono text-[11px] opacity-80">
+                <span className="font-mono text-[11px] opacity-85">
                   {counts.flagged}
                 </span>
               </button>
@@ -660,7 +739,6 @@ export function LibraryView({
           </div>
 
           <div className="flex items-center gap-2">
-            {/* 排序轴 + 升/降序切换 */}
             <div className="flex items-center rounded-full bg-surface-container-high pr-1">
               <select
                 value={sort}
@@ -682,7 +760,7 @@ export function LibraryView({
                 onClick={() =>
                   setSortDir((d) => (d === "desc" ? "asc" : "desc"))
                 }
-                title={sortDir === "desc" ? "当前降序，点击切升序" : "当前升序，点击切降序"}
+                title={sortDir === "desc" ? "降序" : "升序"}
                 className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
               >
                 {sortDir === "desc" ? (
@@ -694,7 +772,7 @@ export function LibraryView({
             </div>
 
             <span className="font-mono text-xs text-on-surface-variant">
-              共 {activeTotal} 部
+              {activeTotal}
             </span>
           </div>
         </div>
@@ -704,7 +782,7 @@ export function LibraryView({
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {works.length === 0 && !loading ? (
           <div className="flex h-64 items-center justify-center text-xs text-on-surface-variant">
-            当前筛选下没有匹配作品
+            当前分类与筛选下没有匹配作者
           </div>
         ) : displayMode === "list" ? (
           <div className="mx-auto flex max-w-5xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-xl border border-outline-variant/50 bg-surface-container-low">
@@ -788,7 +866,7 @@ export function LibraryView({
                       className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
                     />
 
-                    {/* 左上角极简标记徽标（仅当存在好本子/标记时显示） */}
+                    {/* 左上角仅在名下有好本子/标记篇目时静默提示 */}
                     {(work.good_doujin_count > 0 || work.flagged_count > 0) && (
                       <div className="absolute top-1.5 left-1.5 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
                         {work.good_doujin_count > 0 && (
@@ -844,7 +922,6 @@ export function LibraryView({
                       />
                     </button>
 
-                    {/* 紧凑网格：Mihon 底部渐变叠标题 */}
                     {displayMode === "compact" && (
                       <div className="mihon-cover-scrim pointer-events-none absolute inset-x-0 bottom-0 px-2 pt-8 pb-2">
                         <h3
@@ -857,7 +934,6 @@ export function LibraryView({
                     )}
                   </div>
 
-                  {/* 舒适网格：标题位于封面下方 */}
                   {displayMode === "comfortable" && (
                     <h3
                       className="mt-1.5 line-clamp-2 px-0.5 text-xs leading-snug font-medium text-on-surface"
@@ -873,7 +949,7 @@ export function LibraryView({
         )}
       </div>
 
-      {/* 书架作品右键上下文菜单 */}
+      {/* 作者卡片右键菜单 */}
       {contextMenu && (
         <ContextMenu
           x={contextMenu.x}
@@ -884,21 +960,87 @@ export function LibraryView({
         />
       )}
 
-      {/* 右键快速编辑中文译名弹窗 */}
+      {/* 分类 Tab 右键菜单 */}
+      {categoryMenu && (
+        <ContextMenu
+          x={categoryMenu.x}
+          y={categoryMenu.y}
+          header={categoryMenu.category.name}
+          entries={buildCategoryContextMenu(categoryMenu.category)}
+          onClose={() => setCategoryMenu(null)}
+        />
+      )}
+
+      {/* Mihon 同款作者分类勾选弹窗 */}
+      {categoryPickerWork && (
+        <CategoryPickerModal
+          workId={categoryPickerWork.id}
+          workTitle={categoryPickerWork.display_title}
+          onSaved={() => {
+            setCategoryPickerWork(null);
+            void loadCategories();
+            void loadData();
+          }}
+          onClose={() => setCategoryPickerWork(null)}
+        />
+      )}
+
+      {/* 新建分类弹窗 */}
+      {creatingCategory && (
+        <PromptDialog
+          title="新建书架分类"
+          placeholder="例如：最爱画师、蓝档案、纯爱"
+          initialValue=""
+          confirmLabel="创建"
+          onSubmit={(val) => {
+            const name = val.trim();
+            setCreatingCategory(false);
+            if (!name) return;
+            void createCollection(name)
+              .then((created) => {
+                void loadCategories();
+                setSelectedCategoryId(created.id);
+              })
+              .catch((err) =>
+                onNotify(err instanceof Error ? err.message : "新建分类失败"),
+              );
+          }}
+          onCancel={() => setCreatingCategory(false)}
+        />
+      )}
+
+      {/* 重命名分类弹窗 */}
+      {renamingCategory && (
+        <PromptDialog
+          title="重命名分类"
+          initialValue={renamingCategory.name}
+          confirmLabel="保存"
+          onSubmit={(val) => {
+            const target = renamingCategory;
+            setRenamingCategory(null);
+            if (!val.trim()) return;
+            void updateCollection(target.id, { name: val.trim() })
+              .then(() => void loadCategories())
+              .catch((err) =>
+                onNotify(err instanceof Error ? err.message : "重命名失败"),
+              );
+          }}
+          onCancel={() => setRenamingCategory(null)}
+        />
+      )}
+
+      {/* 编辑作者显示名弹窗 */}
       {translatingWork && (
         <PromptDialog
-          title="编辑中文译名"
-          placeholder="输入中文译名（留空则回退原始目录/文件名）"
+          title="编辑显示名"
+          placeholder="输入中文显示名（留空则回退原目录名）"
           initialValue={translatingWork.translated_title ?? ""}
-          hint={`原名：${translatingWork.original_title}（绝不修改原始磁盘文件名）`}
+          hint={`原名：${translatingWork.original_title}（不动原始磁盘文件夹名）`}
           onSubmit={(val) => {
             const target = translatingWork;
             setTranslatingWork(null);
             void patchWork(target.id, { translated_title: val })
-              .then(() => {
-                onNotify("已更新显示译名");
-                void loadData();
-              })
+              .then(() => void loadData())
               .catch((err) =>
                 onNotify(err instanceof Error ? err.message : "保存失败"),
               );
@@ -907,11 +1049,11 @@ export function LibraryView({
         />
       )}
 
-      {/* 移入系统回收站二次确认弹窗 */}
+      {/* 移入回收站二次确认弹窗 */}
       {trashingWork && (
         <ConfirmDialog
           title="确认移入系统回收站？"
-          description="该作品对应的本地文件/目录将被移入 Windows 回收站（可从系统回收站还原），同时从书库索引中移除。"
+          description="该目录对应的本地文件将被移入 Windows 回收站（可从回收站还原），并从书库移除。"
           detail={
             rootPathMap.get(trashingWork.root_id)
               ? joinWinPath(
@@ -929,6 +1071,7 @@ export function LibraryView({
               .then(() => {
                 onNotify(`已将「${target.display_title}」移入系统回收站`);
                 onLibraryChanged();
+                void loadCategories();
                 void loadData();
               })
               .catch((err) =>

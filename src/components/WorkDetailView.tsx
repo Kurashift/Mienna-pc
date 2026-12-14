@@ -8,7 +8,6 @@ import {
   ChevronRight,
   Circle,
   Edit3,
-  EyeOff,
   Flag,
   FolderInput,
   FolderOpen,
@@ -21,12 +20,12 @@ import {
   RefreshCw,
   Shuffle,
   Tag,
+  Tags,
   Trash2,
   X,
 } from "lucide-react";
 import {
   addWorkTag,
-  addWorkToCollection,
   chapterCoverUrl,
   fetchCollections,
   fetchTags,
@@ -36,7 +35,6 @@ import {
   packChapterCbz,
   patchChapter,
   patchWork,
-  removeWorkFromCollection,
   removeWorkTag,
   renameChapterOnDisk,
   renameWorkOnDisk,
@@ -44,9 +42,6 @@ import {
   revealInExplorer,
   setChapterFlag,
   setChapterGoodDoujin,
-  setWorkFlag,
-  setWorkGoodDoujin,
-  setWorkHidden,
   setWorkReadState,
   trashChapter,
   trashWork,
@@ -62,6 +57,7 @@ import {
   type WorkSummary,
 } from "../api/client";
 import { computeChapterProgressUi } from "../reader/readingSession";
+import { CategoryPickerModal } from "./CategoryPickerModal";
 import {
   ConfirmDialog,
   ContextMenu,
@@ -166,10 +162,11 @@ export function WorkDetailView({
     | null
   >(null);
 
-  // 移动篇目弹窗
+  // 移动篇目弹窗与分类设置弹窗
   const [movingChapter, setMovingChapter] = useState<ChapterItem | null>(null);
   const [targetWorks, setTargetWorks] = useState<WorkSummary[]>([]);
   const [targetWorkId, setTargetWorkId] = useState<number>(0);
+  const [categoryPickerOpen, setCategoryPickerOpen] = useState(false);
 
   useEffect(() => {
     setScopedMarkFilter(initialMarkFilter);
@@ -239,21 +236,6 @@ export function WorkDetailView({
     setEditingTitle(false);
   };
 
-  const handleToggleWorkGoodDoujin = async () => {
-    if (!detail) return;
-    const next = detail.work.good_doujin_count === 0;
-    const updated = await setWorkGoodDoujin(detail.work.id, next);
-    setDetail(updated);
-    onNotify(next ? "已加入好本子" : "已清除本作品好本子标记");
-  };
-
-  const handleToggleWorkFlag = async () => {
-    if (!detail) return;
-    const next = detail.work.flagged_count === 0;
-    const updated = await setWorkFlag(detail.work.id, next);
-    setDetail(updated);
-  };
-
   const handleAddTag = async (nameOverride?: string) => {
     if (!detail) return;
     const name = (nameOverride ?? tagInput).trim();
@@ -271,17 +253,6 @@ export function WorkDetailView({
   const handleRemoveTag = async (tagId: number) => {
     if (!detail) return;
     await removeWorkTag(detail.work.id, tagId);
-    void load();
-  };
-
-  const handleToggleCollection = async (colId: number) => {
-    if (!detail) return;
-    const inCol = detail.collection_ids.includes(colId);
-    if (inCol) {
-      await removeWorkFromCollection(colId, detail.work.id);
-    } else {
-      await addWorkToCollection(colId, detail.work.id);
-    }
     void load();
   };
 
@@ -378,22 +349,6 @@ export function WorkDetailView({
       label: "在资源管理器中显示",
       icon: FolderOpen,
       onSelect: () => void revealInExplorer(fullWorkPath),
-    },
-    {
-      type: "item",
-      id: "hide",
-      label: "从书架隐藏（不动本地文件）",
-      icon: EyeOff,
-      onSelect: () => {
-        void setWorkHidden(work.id, true)
-          .then(() => {
-            onNotify("已从书架隐藏，可在设置中随时恢复");
-            onBack();
-          })
-          .catch((err) =>
-            onNotify(err instanceof Error ? err.message : "隐藏失败"),
-          );
-      },
     },
     { type: "divider", id: "d1" },
     {
@@ -704,34 +659,17 @@ export function WorkDetailView({
 
                 <button
                   type="button"
-                  onClick={() => void handleToggleWorkGoodDoujin()}
+                  onClick={() => setCategoryPickerOpen(true)}
                   className={`flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-medium transition-colors ${
-                    work.good_doujin_count > 0
-                      ? "bg-surface-container-highest text-good-doujin"
+                    collection_ids.length > 0
+                      ? "bg-secondary-container text-on-secondary-container"
                       : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
                   }`}
                 >
-                  <Heart
-                    className="h-3.5 w-3.5"
-                    fill={work.good_doujin_count > 0 ? "currentColor" : "none"}
-                  />
-                  好本子
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => void handleToggleWorkFlag()}
-                  className={`flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-medium transition-colors ${
-                    work.flagged_count > 0
-                      ? "bg-surface-container-highest text-flag"
-                      : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
-                  }`}
-                >
-                  <Flag
-                    className="h-3.5 w-3.5"
-                    fill={work.flagged_count > 0 ? "currentColor" : "none"}
-                  />
-                  标记
+                  <Tags className="h-3.5 w-3.5" />
+                  {collection_ids.length > 0
+                    ? `分类 (${collection_ids.length})`
+                    : "加入分类"}
                 </button>
 
                 {chapters.length > 1 && (
@@ -743,7 +681,7 @@ export function WorkDetailView({
                     className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-2 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
                   >
                     <Shuffle className="h-3.5 w-3.5" />
-                    作品内随机
+                    随机抽篇
                   </button>
                 )}
 
@@ -854,26 +792,26 @@ export function WorkDetailView({
               {collections.length > 0 && (
                 <div className="flex flex-col gap-2 border-t border-outline-variant/40 pt-3 lg:border-t-0 lg:border-l lg:pt-0 lg:pl-4">
                   <span className="text-xs text-on-surface-variant">
-                    所属合集
+                    所属书架分类
                   </span>
                   <div className="flex flex-wrap gap-1.5">
-                    {collections.map((col) => {
-                      const active = collection_ids.includes(col.id);
-                      return (
-                        <button
+                    {collections
+                      .filter((col) => collection_ids.includes(col.id))
+                      .map((col) => (
+                        <span
                           key={col.id}
-                          type="button"
-                          onClick={() => void handleToggleCollection(col.id)}
-                          className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                            active
-                              ? "bg-secondary-container text-on-secondary-container"
-                              : "bg-surface-container-high text-on-surface-variant hover:text-on-surface"
-                          }`}
+                          className="rounded-full bg-secondary-container px-3 py-1 text-xs font-medium text-on-secondary-container"
                         >
                           {col.name}
-                        </button>
-                      );
-                    })}
+                        </span>
+                      ))}
+                    <button
+                      type="button"
+                      onClick={() => setCategoryPickerOpen(true)}
+                      className="cursor-pointer rounded-full bg-surface-container-high px-3 py-1 text-xs text-on-surface-variant hover:text-on-surface"
+                    >
+                      编辑分类
+                    </button>
                   </div>
                 </div>
               )}
@@ -1241,6 +1179,19 @@ export function WorkDetailView({
             }
           }}
           onCancel={() => setConfirmTrash(null)}
+        />
+      )}
+
+      {/* 分类勾选弹窗 */}
+      {categoryPickerOpen && (
+        <CategoryPickerModal
+          workId={work.id}
+          workTitle={work.display_title}
+          onSaved={() => {
+            setCategoryPickerOpen(false);
+            void load();
+          }}
+          onClose={() => setCategoryPickerOpen(false)}
         />
       )}
 

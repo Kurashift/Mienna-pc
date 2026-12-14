@@ -727,6 +727,16 @@ export function removeWorkFromCollection(
   });
 }
 
+export function setWorkCollections(
+  workId: number,
+  collectionIds: number[],
+): Promise<{ collection_ids: number[] }> {
+  return apiRequest(`/api/v1/works/${workId}/collections`, {
+    method: "POST",
+    body: JSON.stringify({ collection_ids: collectionIds }),
+  });
+}
+
 // ============================================================
 // Translations Export / Import (Mihon 互通)
 // ============================================================

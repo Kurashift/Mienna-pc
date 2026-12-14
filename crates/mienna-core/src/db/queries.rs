@@ -1724,6 +1724,37 @@ pub fn remove_work_from_collection(
     Ok(())
 }
 
+/// 批量覆盖某个作者（Work）所属的自定义书架分类（Mihon SetCategories 语义，单事务提交）。
+pub fn set_work_collections(
+    conn: &mut Connection,
+    work_id: i64,
+    collection_ids: &[i64],
+) -> CoreResult<Vec<i64>> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM works WHERE id = ?1 AND deleted_at IS NULL",
+            [work_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+    }
+
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    tx.execute("DELETE FROM collection_items WHERE work_id = ?1", [work_id])?;
+    for &cid in collection_ids {
+        tx.execute(
+            "INSERT OR IGNORE INTO collection_items (collection_id, work_id, sort_order, added_at)
+             SELECT id, ?2, 0, ?3 FROM collections WHERE id = ?1 AND deleted_at IS NULL",
+            params![cid, work_id, now],
+        )?;
+    }
+    tx.commit()?;
+    list_collection_ids_for_work(conn, work_id)
+}
+
 /// 重新解析单个作品的元数据（保留全部人工编辑字段和 manual 标签，刷新 auto 标签）。
 pub fn reparse_work_metadata(conn: &Connection, work_id: i64) -> CoreResult<WorkDetailResponse> {
     let (original_title, first_chapter_id): (String, Option<i64>) = conn

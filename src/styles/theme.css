@@ -43,8 +43,6 @@
 
   --reader-bg-black: #000000;
   --reader-bg-gray: #1b1b1f;
-  --reader-spine-line: rgba(255, 255, 255, 0.14);
-  --reader-spine-shadow: rgba(0, 0, 0, 0.58);
 }
 
 [data-theme="mihon-light"] {
@@ -89,8 +87,6 @@
 
   --reader-bg-black: #000000;
   --reader-bg-gray: #1b1b1f;
-  --reader-spine-line: rgba(255, 255, 255, 0.16);
-  --reader-spine-shadow: rgba(0, 0, 0, 0.55);
 }
 
 @theme inline {
@@ -132,7 +128,6 @@
 
   --color-reader-black: var(--reader-bg-black);
   --color-reader-gray: var(--reader-bg-gray);
-  --color-reader-spine-line: var(--reader-spine-line);
 }
 
 /* Mihon 封面底部压字渐变（纯语义变量，无组件内硬编码色值） */
@@ -143,13 +138,4 @@
     transparent 45%,
     var(--md-cover-scrim) 100%
   );
-}
-
-/* 双页书脊内侧柔和微阴影（仅作用于双页中缝边缘，不遮挡画面主体） */
-.reader-spine-shadow-left {
-  background: linear-gradient(to left, var(--reader-spine-shadow) 0%, transparent 100%);
-}
-
-.reader-spine-shadow-right {
-  background: linear-gradient(to right, var(--reader-spine-shadow) 0%, transparent 100%);
 }

@@ -219,6 +219,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/works/{id}/reparse-metadata",
             post(organize::reparse_work_metadata_handler),
         )
+        .route(
+            "/works/{id}/collections",
+            post(organize::set_work_collections_handler),
+        )
         .route("/collections", post(organize::create_collection_handler))
         .route(
             "/collections/{id}",
