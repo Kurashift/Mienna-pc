@@ -1,0 +1,41 @@
+# 临时与垃圾目录（统一放 _ 开头目录）
+/_*/
+
+# Dependencies & Frontend
+node_modules/
+dist/
+dist-ssr/
+.vite/
+*.local
+
+# Rust / Tauri
+/target/
+src-tauri/target/
+src-tauri/gen/schemas/
+**/*.rs.bk
+
+# 本地数据库与运行时缓存
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# 密钥与本地环境配置（绝不入库）
+.env
+.env.*
+!.env.example
+secrets.*
+*.keystore
+*.pfx
+
+# OS / IDE / Logs
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.log
+npm-debug.log*
+pnpm-debug.log*
+__pycache__/
