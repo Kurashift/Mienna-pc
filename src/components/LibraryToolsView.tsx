@@ -1,0 +1,564 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  CopyCheck,
+  Download,
+  FileJson,
+  FolderPlus,
+  History,
+  Languages,
+  Plus,
+  RefreshCw,
+  Trash2,
+  Upload,
+} from "lucide-react";
+import {
+  createCollection,
+  deleteCollection,
+  exportTranslationsText,
+  fetchCollections,
+  fetchDuplicates,
+  fetchOpJournal,
+  importTranslationsText,
+  mergeDuplicates,
+  openTextFileWithDialog,
+  saveTextWithDialog,
+  type CollectionItem,
+  type DuplicateGroup,
+  type OpJournalEntry,
+  type TranslationImportReport,
+} from "../api/client";
+
+interface LibraryToolsViewProps {
+  onOpenImport: () => void;
+  onDataChanged: () => void;
+  onNotify: (msg: string) => void;
+}
+
+type ToolTab = "translations" | "duplicates" | "collections" | "journal";
+
+function formatBytes(bytes: number): string {
+  if (bytes <= 0) return "0 B";
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function LibraryToolsView({
+  onOpenImport,
+  onDataChanged,
+  onNotify,
+}: LibraryToolsViewProps) {
+  const [tab, setTab] = useState<ToolTab>("translations");
+
+  // 译名互通状态
+  const [onlyUntranslated, setOnlyUntranslated] = useState(true);
+  const [importText, setImportText] = useState("");
+  const [importReport, setImportReport] =
+    useState<TranslationImportReport | null>(null);
+  const [transBusy, setTransBusy] = useState(false);
+
+  // 重复项状态
+  const [duplicates, setDuplicates] = useState<DuplicateGroup[]>([]);
+  const [keepSelection, setKeepSelection] = useState<Record<string, number>>({});
+  const [dupLoading, setDupLoading] = useState(false);
+
+  // 合集与日志
+  const [collections, setCollections] = useState<CollectionItem[]>([]);
+  const [newColName, setNewColName] = useState("");
+  const [journal, setJournal] = useState<OpJournalEntry[]>([]);
+
+  const loadDuplicates = useCallback(async () => {
+    setDupLoading(true);
+    try {
+      const groups = await fetchDuplicates();
+      setDuplicates(groups);
+      const defaults: Record<string, number> = {};
+      for (const g of groups) {
+        defaults[g.group_key] = g.items[0]?.chapter.id ?? 0;
+      }
+      setKeepSelection(defaults);
+    } finally {
+      setDupLoading(false);
+    }
+  }, []);
+
+  const loadCollections = useCallback(async () => {
+    const list = await fetchCollections();
+    setCollections(list);
+  }, []);
+
+  const loadJournal = useCallback(async () => {
+    const rows = await fetchOpJournal(60);
+    setJournal(rows);
+  }, []);
+
+  useEffect(() => {
+    if (tab === "duplicates") void loadDuplicates();
+    if (tab === "collections") void loadCollections();
+    if (tab === "journal") void loadJournal();
+  }, [tab, loadDuplicates, loadCollections, loadJournal]);
+
+  const handleExport = async (format: "json" | "csv") => {
+    setTransBusy(true);
+    try {
+      const text = await exportTranslationsText({
+        format,
+        only_untranslated: onlyUntranslated,
+      });
+      const suffix = onlyUntranslated ? "untranslated" : "all";
+      const saved = await saveTextWithDialog(
+        `mienna_translations_${suffix}.${format}`,
+        text,
+      );
+      if (saved) onNotify(`已导出 ${format.toUpperCase()} 译名文件`);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "导出失败");
+    } finally {
+      setTransBusy(false);
+    }
+  };
+
+  const handleImportFromFile = async () => {
+    const content = await openTextFileWithDialog();
+    if (!content) return;
+    setTransBusy(true);
+    try {
+      const report = await importTranslationsText(content, "auto");
+      setImportReport(report);
+      onDataChanged();
+      onNotify(
+        `导入完成：更新 ${report.matched_works} 作品、${report.matched_chapters} 篇目`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "导入失败");
+    } finally {
+      setTransBusy(false);
+    }
+  };
+
+  const handleImportFromPaste = async () => {
+    if (!importText.trim()) return;
+    setTransBusy(true);
+    try {
+      const report = await importTranslationsText(importText, "auto");
+      setImportReport(report);
+      setImportText("");
+      onDataChanged();
+      onNotify(
+        `导入完成：更新 ${report.matched_works} 作品、${report.matched_chapters} 篇目`,
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "导入失败");
+    } finally {
+      setTransBusy(false);
+    }
+  };
+
+  const handleMergeGroup = async (group: DuplicateGroup) => {
+    const keepId = keepSelection[group.group_key];
+    if (!keepId) return;
+    const removeIds = group.items
+      .map((i) => i.chapter.id)
+      .filter((id) => id !== keepId);
+    if (removeIds.length === 0) return;
+
+    try {
+      const res = await mergeDuplicates(keepId, removeIds);
+      onNotify(
+        `已合并重复项并保留元数据（${res.trashed_count} 项淘汰文件已进回收站）`,
+      );
+      onDataChanged();
+      void loadDuplicates();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "合并失败");
+    }
+  };
+
+  const handleCreateCol = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newColName.trim()) return;
+    try {
+      await createCollection(newColName.trim());
+      setNewColName("");
+      onDataChanged();
+      void loadCollections();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "新建合集失败");
+    }
+  };
+
+  const handleDeleteCol = async (id: number) => {
+    await deleteCollection(id);
+    onDataChanged();
+    void loadCollections();
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-outline-variant/60 bg-surface-container-lowest/70 px-6">
+        <div className="flex items-center gap-3">
+          <h1 className="text-base font-semibold text-on-surface">书库整理</h1>
+          <div className="flex items-center gap-1 rounded-full bg-surface-container p-0.5">
+            {(
+              [
+                { id: "translations", label: "译名互通", icon: Languages },
+                { id: "duplicates", label: "重复项合并", icon: CopyCheck },
+                { id: "collections", label: "虚拟合集", icon: FolderPlus },
+                { id: "journal", label: "事务日志", icon: History },
+              ] as const
+            ).map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setTab(id)}
+                className={`flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  tab === id
+                    ? "bg-secondary-container text-on-secondary-container"
+                    : "text-on-surface-variant hover:text-on-surface"
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <button
+          type="button"
+          onClick={onOpenImport}
+          className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary hover:opacity-90"
+        >
+          <Upload className="h-3.5 w-3.5" />
+          导入本地文件
+        </button>
+      </header>
+
+      <div className="min-h-0 flex-1 overflow-y-auto p-6">
+        <div className="mx-auto flex max-w-4xl flex-col gap-5">
+          {tab === "translations" && (
+            <>
+              <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                  <h2 className="text-sm font-medium text-on-surface">
+                    导出译名（Mihon Vienna JSON / UTF-8 CSV 互通）
+                  </h2>
+                  <label className="flex cursor-pointer items-center gap-2 text-xs text-on-surface-variant">
+                    <input
+                      type="checkbox"
+                      checked={onlyUntranslated}
+                      onChange={(e) => setOnlyUntranslated(e.target.checked)}
+                      className="accent-primary"
+                    />
+                    <span>仅导出未翻译（附同作者 referenceOnly 参考译名）</span>
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap gap-2.5">
+                  <button
+                    type="button"
+                    disabled={transBusy}
+                    onClick={() => void handleExport("json")}
+                    className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-4 py-2 text-xs font-medium text-on-primary hover:opacity-90 disabled:opacity-50"
+                  >
+                    <FileJson className="h-3.5 w-3.5" />
+                    导出 JSON
+                  </button>
+                  <button
+                    type="button"
+                    disabled={transBusy}
+                    onClick={() => void handleExport("csv")}
+                    className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-4 py-2 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    导出 UTF-8 CSV
+                  </button>
+                </div>
+              </section>
+
+              <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
+                <div className="mb-3 flex items-center justify-between">
+                  <h2 className="text-sm font-medium text-on-surface">
+                    导入译名（空值与参考行绝不覆盖已有译名）
+                  </h2>
+                  <button
+                    type="button"
+                    disabled={transBusy}
+                    onClick={() => void handleImportFromFile()}
+                    className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-4 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    选择 JSON / CSV 文件
+                  </button>
+                </div>
+
+                <textarea
+                  value={importText}
+                  onChange={(e) => setImportText(e.target.value)}
+                  rows={6}
+                  placeholder="也可直接粘贴 JSON 或 UTF-8 CSV 文本后点击下方导入…"
+                  className="w-full rounded-xl bg-surface-container p-3 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+                />
+
+                <div className="mt-3 flex items-center justify-between gap-4">
+                  <div className="text-xs text-on-surface-variant">
+                    {importReport && (
+                      <span>
+                        已处理 {importReport.total_rows} 行：更新{" "}
+                        <strong className="text-tertiary">
+                          {importReport.matched_works}
+                        </strong>{" "}
+                        作品 /{" "}
+                        <strong className="text-tertiary">
+                          {importReport.matched_chapters}
+                        </strong>{" "}
+                        篇目，跳过空值 {importReport.skipped_empty}、参考行{" "}
+                        {importReport.skipped_reference}，未匹配{" "}
+                        {importReport.unmatched}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    disabled={transBusy || !importText.trim()}
+                    onClick={() => void handleImportFromPaste()}
+                    className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary disabled:opacity-50"
+                  >
+                    导入粘贴内容
+                  </button>
+                </div>
+              </section>
+            </>
+          )}
+
+          {tab === "duplicates" && (
+            <section className="flex flex-col gap-4">
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-on-surface-variant">
+                  发现 {duplicates.length} 组重复候选（合并时保留进度/译名/收藏/标签，淘汰文件移入系统回收站）
+                </span>
+                <button
+                  type="button"
+                  disabled={dupLoading}
+                  onClick={() => void loadDuplicates()}
+                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-1.5 text-xs text-on-surface hover:bg-surface-container-highest"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${dupLoading ? "animate-spin" : ""}`}
+                  />
+                  重新检测
+                </button>
+              </div>
+
+              {!dupLoading && duplicates.length === 0 ? (
+                <div className="rounded-2xl border border-outline-variant/60 bg-surface-container-low py-12 text-center text-xs text-on-surface-variant">
+                  书库很干净，未发现重复条目
+                </div>
+              ) : (
+                duplicates.map((group) => (
+                  <div
+                    key={group.group_key}
+                    className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-4"
+                  >
+                    <div className="mb-3 flex items-center justify-between">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${
+                            group.match_type === "exact_hash"
+                              ? "bg-primary-container text-on-primary-container"
+                              : "bg-surface-container-high text-on-surface-variant"
+                          }`}
+                        >
+                          {group.match_type === "exact_hash"
+                            ? "内容指纹完全一致"
+                            : "清洗标题高度相似"}
+                        </span>
+                        <span className="text-xs text-on-surface-variant">
+                          {group.items.length} 份副本
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleMergeGroup(group)}
+                        className="cursor-pointer rounded-full bg-primary px-3.5 py-1.5 text-xs font-medium text-on-primary hover:opacity-90"
+                      >
+                        保留选中项并合并
+                      </button>
+                    </div>
+
+                    <div className="flex flex-col gap-2">
+                      {group.items.map((cand) => {
+                        const checked =
+                          keepSelection[group.group_key] === cand.chapter.id;
+                        return (
+                          <label
+                            key={cand.chapter.id}
+                            className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3.5 py-2.5 text-xs transition-colors ${
+                              checked
+                                ? "bg-secondary-container/40 ring-1 ring-primary"
+                                : "bg-surface-container hover:bg-surface-container-high"
+                            }`}
+                          >
+                            <div className="flex min-w-0 items-center gap-3">
+                              <input
+                                type="radio"
+                                name={group.group_key}
+                                checked={checked}
+                                onChange={() =>
+                                  setKeepSelection((prev) => ({
+                                    ...prev,
+                                    [group.group_key]: cand.chapter.id,
+                                  }))
+                                }
+                                className="accent-primary"
+                              />
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-on-surface">
+                                  {cand.chapter.display_title}
+                                </div>
+                                <div className="truncate font-mono text-[11px] text-on-surface-variant">
+                                  {cand.chapter.rel_path}
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-2.5 text-[11px] text-on-surface-variant">
+                              <span className="uppercase">
+                                {cand.chapter.source_type}
+                              </span>
+                              <span>{formatBytes(cand.chapter.file_size)}</span>
+                              {cand.chapter.is_read && (
+                                <span className="text-tertiary">已读</span>
+                              )}
+                              {cand.work_favorite && (
+                                <span className="text-primary">收藏</span>
+                              )}
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))
+              )}
+            </section>
+          )}
+
+          {tab === "collections" && (
+            <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
+              <form onSubmit={(e) => void handleCreateCol(e)} className="mb-4 flex gap-2">
+                <input
+                  type="text"
+                  value={newColName}
+                  onChange={(e) => setNewColName(e.target.value)}
+                  placeholder="新建自定义虚拟合集（不移动磁盘文件）"
+                  className="h-9 flex-1 rounded-full bg-surface-container-high px-4 text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={!newColName.trim()}
+                  className="flex cursor-pointer items-center gap-1 rounded-full bg-primary px-4 text-xs font-medium text-on-primary disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  新建
+                </button>
+              </form>
+
+              {collections.length === 0 ? (
+                <div className="py-8 text-center text-xs text-on-surface-variant">
+                  暂无虚拟合集
+                </div>
+              ) : (
+                <div className="flex flex-col divide-y divide-outline-variant/40">
+                  {collections.map((col) => (
+                    <div
+                      key={col.id}
+                      className="flex items-center justify-between py-3 text-xs"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <span className="text-sm font-medium text-on-surface">
+                          {col.name}
+                        </span>
+                        <span className="text-on-surface-variant">
+                          {col.work_count} 部作品
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteCol(col.id)}
+                        title="删除合集（不影响磁盘文件与作品）"
+                        className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-error-container hover:text-on-error-container"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+
+          {tab === "journal" && (
+            <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
+              <div className="mb-3 flex items-center justify-between">
+                <h2 className="text-sm font-medium text-on-surface">
+                  最近事务操作日志（op_journal）
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => void loadJournal()}
+                  className="cursor-pointer rounded-full bg-surface-container-high px-3 py-1 text-xs text-on-surface-variant hover:text-on-surface"
+                >
+                  刷新
+                </button>
+              </div>
+
+              {journal.length === 0 ? (
+                <div className="py-8 text-center text-xs text-on-surface-variant">
+                  暂无文件管理事务记录
+                </div>
+              ) : (
+                <div className="flex flex-col divide-y divide-outline-variant/40">
+                  {journal.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className="flex items-center justify-between gap-4 py-2.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-medium text-on-surface">
+                            #{entry.id} {entry.op_type}
+                          </span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              entry.status === "committed"
+                                ? "bg-surface-container-highest text-tertiary"
+                                : "bg-error-container/70 text-on-error-container"
+                            }`}
+                          >
+                            {entry.status}
+                          </span>
+                        </div>
+                        <div className="mt-0.5 truncate font-mono text-[11px] text-on-surface-variant/80">
+                          {entry.error_message || entry.payload_json}
+                        </div>
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] text-on-surface-variant">
+                        {new Date(entry.created_at).toLocaleString("zh-CN", {
+                          month: "2-digit",
+                          day: "2-digit",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

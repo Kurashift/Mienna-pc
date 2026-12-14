@@ -21,6 +21,7 @@ use crate::{
     },
     db::Database,
     error::{CoreError, CoreResult},
+    metadata::{apply_auto_metadata_to_work, extract_metadata_for_source, ParsedMetadata},
     new_sync_uid, now_unix_ms,
 };
 
@@ -519,6 +520,21 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
         }
     }
 
+    // 预提取新作品的自动元数据（文件名 + ComicInfo.xml / info.json），在开启写事务前完成磁盘 IO
+    let mut work_auto_metadata: HashMap<String, ParsedMetadata> = HashMap::new();
+    for w in &discovered_works {
+        if !work_by_rel.contains_key(&w.rel_path) {
+            if let Some(first_ch) = w.chapters.first() {
+                let parsed = extract_metadata_for_source(
+                    &first_ch.abs_path,
+                    first_ch.source_type,
+                    &w.original_title,
+                );
+                work_auto_metadata.insert(w.rel_path.clone(), parsed);
+            }
+        }
+    }
+
     let now = now_unix_ms();
     let tx = conn.transaction()?;
 
@@ -606,7 +622,11 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                         now
                     ],
                 )?;
-                tx.last_insert_rowid()
+                let new_wid = tx.last_insert_rowid();
+                if let Some(meta) = work_auto_metadata.get(&w.rel_path) {
+                    let _ = apply_auto_metadata_to_work(&tx, new_wid, meta, false);
+                }
+                new_wid
             }
         };
 

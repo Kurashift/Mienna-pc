@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     archive::{natural_cmp, PageMeta, SourceType},
     error::{CoreError, CoreResult},
-    now_unix_ms,
+    metadata::{apply_auto_metadata_to_work, extract_metadata_for_source},
+    new_sync_uid, now_unix_ms,
 };
 
 const RANDOM_COOLDOWN_WINDOW_MS: i64 = 60 * 60 * 1000; // 1 小时
@@ -45,6 +46,7 @@ pub enum WorkSort {
     RecentReadDesc,
     TitleAsc,
     ChaptersDesc,
+    RatingDesc,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -56,10 +58,32 @@ pub struct WorksQuery {
     pub favorite_only: bool,
     pub root_id: Option<i64>,
     pub artist: Option<String>,
+    pub tag_id: Option<i64>,
+    pub collection_id: Option<i64>,
+    pub min_rating: Option<f64>,
     #[serde(default)]
     pub sort: WorkSort,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TagItem {
+    pub id: i64,
+    pub namespace: String,
+    pub name: String,
+    pub work_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CollectionItem {
+    pub id: i64,
+    pub sync_uid: String,
+    pub name: String,
+    pub sort_order: i64,
+    pub work_count: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -131,6 +155,8 @@ pub struct WorkDetailResponse {
     pub work: WorkSummary,
     pub root_path: String,
     pub chapters: Vec<ChapterItem>,
+    pub tags: Vec<TagItem>,
+    pub collection_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -187,6 +213,16 @@ pub struct WorkPatchRequest {
     pub reading_mode: Option<String>,
     pub spread_offset: Option<i64>,
     pub translated_title: Option<String>,
+    pub rating: Option<f64>,
+    #[serde(default)]
+    pub clear_rating: bool,
+    pub artist: Option<String>,
+    pub circle: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ChapterPatchRequest {
+    pub translated_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -198,6 +234,9 @@ pub struct RandomPickRequest {
     pub favorite_only: bool,
     pub root_id: Option<i64>,
     pub artist: Option<String>,
+    pub tag_id: Option<i64>,
+    pub collection_id: Option<i64>,
+    pub min_rating: Option<f64>,
     pub work_id: Option<i64>,
     pub exclude_work_id: Option<i64>,
     pub exclude_chapter_id: Option<i64>,
@@ -378,6 +417,24 @@ fn work_scope_cte_and_params(
             bind_values.push(Value::Text(artist.to_string()));
         }
     }
+    if let Some(tag_id) = query.tag_id {
+        clauses.push(
+            "EXISTS (SELECT 1 FROM work_tags wt WHERE wt.work_id = w.id AND wt.tag_id = ?)"
+                .to_string(),
+        );
+        bind_values.push(Value::Integer(tag_id));
+    }
+    if let Some(collection_id) = query.collection_id {
+        clauses.push(
+            "EXISTS (SELECT 1 FROM collection_items ci JOIN collections col ON col.id = ci.collection_id WHERE ci.work_id = w.id AND ci.collection_id = ? AND col.deleted_at IS NULL)"
+                .to_string(),
+        );
+        bind_values.push(Value::Integer(collection_id));
+    }
+    if let Some(min_rating) = query.min_rating {
+        clauses.push("COALESCE(w.rating, 0) >= ?".to_string());
+        bind_values.push(Value::Real(min_rating));
+    }
     if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let pattern = format!("%{}%", q.to_lowercase());
         clauses.push(
@@ -385,10 +442,11 @@ fn work_scope_cte_and_params(
              OR LOWER(COALESCE(w.translated_title, '')) LIKE ? \
              OR LOWER(COALESCE(w.artist, '')) LIKE ? \
              OR LOWER(COALESCE(w.circle, '')) LIKE ? \
-             OR LOWER(w.rel_path) LIKE ?)"
+             OR LOWER(w.rel_path) LIKE ? \
+             OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags t ON t.id = wt.tag_id WHERE wt.work_id = w.id AND LOWER(t.name) LIKE ?))"
                 .to_string(),
         );
-        for _ in 0..5 {
+        for _ in 0..6 {
             bind_values.push(Value::Text(pattern.clone()));
         }
     }
@@ -534,6 +592,9 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
         }
         WorkSort::TitleAsc => "ORDER BY LOWER(display_title) ASC, id ASC",
         WorkSort::ChaptersDesc => "ORDER BY chapter_count DESC, updated_at DESC",
+        WorkSort::RatingDesc => {
+            "ORDER BY CASE WHEN rating IS NULL THEN 1 ELSE 0 END, rating DESC, updated_at DESC"
+        }
     };
 
     let limit = query.limit.unwrap_or(500).min(2000) as i64;
@@ -623,10 +684,14 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
     )?;
 
     let chapters = list_chapters_for_work(conn, work_id)?;
+    let tags = list_tags_for_work(conn, work_id)?;
+    let collection_ids = list_collection_ids_for_work(conn, work_id)?;
     Ok(WorkDetailResponse {
         work,
         root_path,
         chapters,
+        tags,
+        collection_ids,
     })
 }
 
@@ -692,6 +757,24 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
             clauses.push("w.artist = ?".to_string());
             params_vec.push(Value::Text(artist.to_string()));
         }
+    }
+    if let Some(tag_id) = query.tag_id {
+        clauses.push(
+            "EXISTS (SELECT 1 FROM work_tags wt WHERE wt.work_id = w.id AND wt.tag_id = ?)"
+                .to_string(),
+        );
+        params_vec.push(Value::Integer(tag_id));
+    }
+    if let Some(collection_id) = query.collection_id {
+        clauses.push(
+            "EXISTS (SELECT 1 FROM collection_items ci JOIN collections col ON col.id = ci.collection_id WHERE ci.work_id = w.id AND ci.collection_id = ? AND col.deleted_at IS NULL)"
+                .to_string(),
+        );
+        params_vec.push(Value::Integer(collection_id));
+    }
+    if let Some(min_rating) = query.min_rating {
+        clauses.push("COALESCE(w.rating, 0) >= ?".to_string());
+        params_vec.push(Value::Real(min_rating));
     }
     if let Some(q) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let pattern = format!("%{}%", q.to_lowercase());
@@ -780,6 +863,7 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
         }
         WorkSort::TitleAsc => "ORDER BY LOWER(display_title) ASC, id ASC",
         WorkSort::ChaptersDesc => "ORDER BY page_count DESC, updated_at DESC",
+        WorkSort::RatingDesc => "ORDER BY updated_at DESC, id DESC",
     };
 
     let limit = query.limit.unwrap_or(500).min(2000) as i64;
@@ -997,8 +1081,395 @@ pub fn patch_work(conn: &Connection, work_id: i64, patch: &WorkPatchRequest) -> 
             params![val, now, work_id],
         )?;
     }
+    if patch.clear_rating {
+        conn.execute(
+            "UPDATE works SET rating = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, work_id],
+        )?;
+    } else if let Some(rating) = patch.rating {
+        if !(0.5..=5.0).contains(&rating) {
+            return Err(CoreError::InvalidInput("评分需在 0.5 至 5.0 之间".to_string()));
+        }
+        let snapped = (rating * 2.0).round() / 2.0;
+        conn.execute(
+            "UPDATE works SET rating = ?1, updated_at = ?2 WHERE id = ?3",
+            params![snapped, now, work_id],
+        )?;
+    }
+    if let Some(artist) = &patch.artist {
+        let trimmed = artist.trim();
+        let val = (!trimmed.is_empty()).then_some(trimmed);
+        conn.execute(
+            "UPDATE works SET artist = ?1, updated_at = ?2 WHERE id = ?3",
+            params![val, now, work_id],
+        )?;
+    }
+    if let Some(circle) = &patch.circle {
+        let trimmed = circle.trim();
+        let val = (!trimmed.is_empty()).then_some(trimmed);
+        conn.execute(
+            "UPDATE works SET circle = ?1, updated_at = ?2 WHERE id = ?3",
+            params![val, now, work_id],
+        )?;
+    }
 
     Ok(())
+}
+
+pub fn patch_chapter(
+    conn: &Connection,
+    chapter_id: i64,
+    patch: &ChapterPatchRequest,
+) -> CoreResult<ChapterItem> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+            [chapter_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(CoreError::NotFound(format!("未找到篇目 id={chapter_id}")));
+    }
+
+    let now = now_unix_ms();
+    if let Some(title) = &patch.translated_title {
+        let normalized = title.trim();
+        let val = (!normalized.is_empty()).then_some(normalized);
+        conn.execute(
+            "UPDATE chapters SET translated_title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![val, now, chapter_id],
+        )?;
+    }
+
+    let item = conn.query_row(
+        "SELECT c.id, c.sync_uid, c.work_id, w.root_id,
+                COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS work_title,
+                c.rel_path, c.source_type, c.original_title, c.translated_title,
+                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS display_title,
+                c.page_count, c.read_page, c.is_read, c.last_read_at,
+                c.file_size, c.file_mtime, c.updated_at
+         FROM chapters c
+         JOIN works w ON w.id = c.work_id
+         WHERE c.id = ?1",
+        [chapter_id],
+        map_chapter_row,
+    )?;
+    Ok(item)
+}
+
+// ============================================================
+// 命名空间标签 & 自定义虚拟合集
+// ============================================================
+
+pub fn list_tags(
+    conn: &Connection,
+    q: Option<&str>,
+    namespace: Option<&str>,
+) -> CoreResult<Vec<TagItem>> {
+    let mut clauses = vec!["1 = 1".to_string()];
+    let mut values: Vec<Value> = Vec::new();
+
+    if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        clauses.push("t.namespace = ?".to_string());
+        values.push(Value::Text(ns.to_string()));
+    }
+    if let Some(keyword) = q.map(str::trim).filter(|s| !s.is_empty()) {
+        clauses.push("LOWER(t.name) LIKE ?".to_string());
+        values.push(Value::Text(format!("%{}%", keyword.to_lowercase())));
+    }
+
+    let sql = format!(
+        "SELECT t.id, t.namespace, t.name,
+                COUNT(DISTINCT w.id) AS work_count
+         FROM tags t
+         LEFT JOIN work_tags wt ON wt.tag_id = t.id
+         LEFT JOIN works w ON w.id = wt.work_id AND w.deleted_at IS NULL
+         WHERE {}
+         GROUP BY t.id
+         HAVING work_count > 0
+         ORDER BY work_count DESC, t.namespace ASC, LOWER(t.name) ASC
+         LIMIT 300",
+        clauses.join(" AND ")
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(values.iter()), |row| {
+            Ok(TagItem {
+                id: row.get(0)?,
+                namespace: row.get(1)?,
+                name: row.get(2)?,
+                work_count: row.get(3)?,
+                source: None,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn list_tags_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec<TagItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.id, t.namespace, t.name, wt.source,
+                (SELECT COUNT(1) FROM work_tags wt2
+                 JOIN works w2 ON w2.id = wt2.work_id AND w2.deleted_at IS NULL
+                 WHERE wt2.tag_id = t.id) AS work_count
+         FROM work_tags wt
+         JOIN tags t ON t.id = wt.tag_id
+         WHERE wt.work_id = ?1
+         ORDER BY
+            CASE t.namespace
+                WHEN 'artist' THEN 1
+                WHEN 'circle' THEN 2
+                WHEN 'parody' THEN 3
+                WHEN 'genre' THEN 4
+                ELSE 5
+            END,
+            LOWER(t.name) ASC",
+    )?;
+    let rows = stmt
+        .query_map([work_id], |row| {
+            Ok(TagItem {
+                id: row.get(0)?,
+                namespace: row.get(1)?,
+                name: row.get(2)?,
+                source: Some(row.get(3)?),
+                work_count: row.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn add_work_tag(
+    conn: &Connection,
+    work_id: i64,
+    namespace: &str,
+    name: &str,
+) -> CoreResult<TagItem> {
+    let ns = namespace.trim().to_ascii_lowercase();
+    if !matches!(ns.as_str(), "artist" | "circle" | "parody" | "genre" | "custom") {
+        return Err(CoreError::InvalidInput(format!("不支持的标签命名空间: {namespace}")));
+    }
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err(CoreError::InvalidInput("标签名称不能为空".to_string()));
+    }
+
+    let work_exists: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM works WHERE id = ?1 AND deleted_at IS NULL",
+            [work_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if work_exists.is_none() {
+        return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+    }
+
+    conn.execute(
+        "INSERT OR IGNORE INTO tags (namespace, name) VALUES (?1, ?2)",
+        params![&ns, clean_name],
+    )?;
+    let tag_id: i64 = conn.query_row(
+        "SELECT id FROM tags WHERE namespace = ?1 AND name = ?2",
+        params![&ns, clean_name],
+        |r| r.get(0),
+    )?;
+
+    conn.execute(
+        "INSERT INTO work_tags (work_id, tag_id, source) VALUES (?1, ?2, 'manual')
+         ON CONFLICT(work_id, tag_id) DO UPDATE SET source = 'manual'",
+        params![work_id, tag_id],
+    )?;
+    conn.execute(
+        "UPDATE works SET updated_at = ?1 WHERE id = ?2",
+        params![now_unix_ms(), work_id],
+    )?;
+
+    list_tags_for_work(conn, work_id)?
+        .into_iter()
+        .find(|t| t.id == tag_id)
+        .ok_or_else(|| CoreError::NotFound("添加标签后读取失败".to_string()))
+}
+
+pub fn remove_work_tag(conn: &Connection, work_id: i64, tag_id: i64) -> CoreResult<()> {
+    conn.execute(
+        "DELETE FROM work_tags WHERE work_id = ?1 AND tag_id = ?2",
+        params![work_id, tag_id],
+    )?;
+    conn.execute(
+        "UPDATE works SET updated_at = ?1 WHERE id = ?2",
+        params![now_unix_ms(), work_id],
+    )?;
+    Ok(())
+}
+
+pub fn list_collections(conn: &Connection) -> CoreResult<Vec<CollectionItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.id, c.sync_uid, c.name, c.sort_order,
+                COUNT(DISTINCT w.id) AS work_count
+         FROM collections c
+         LEFT JOIN collection_items ci ON ci.collection_id = c.id
+         LEFT JOIN works w ON w.id = ci.work_id AND w.deleted_at IS NULL
+         WHERE c.deleted_at IS NULL
+         GROUP BY c.id
+         ORDER BY c.sort_order ASC, c.id ASC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(CollectionItem {
+                id: row.get(0)?,
+                sync_uid: row.get(1)?,
+                name: row.get(2)?,
+                sort_order: row.get(3)?,
+                work_count: row.get(4)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn list_collection_ids_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec<i64>> {
+    let mut stmt = conn.prepare(
+        "SELECT ci.collection_id
+         FROM collection_items ci
+         JOIN collections c ON c.id = ci.collection_id
+         WHERE ci.work_id = ?1 AND c.deleted_at IS NULL
+         ORDER BY c.sort_order ASC, c.id ASC",
+    )?;
+    let rows = stmt
+        .query_map([work_id], |r| r.get::<_, i64>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+pub fn create_collection(conn: &Connection, name: &str) -> CoreResult<CollectionItem> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err(CoreError::InvalidInput("合集名称不能为空".to_string()));
+    }
+    let existing: Option<(i64, Option<i64>)> = conn
+        .query_row(
+            "SELECT id, deleted_at FROM collections WHERE name = ?1",
+            [clean],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let now = now_unix_ms();
+
+    let id = if let Some((old_id, deleted_at)) = existing {
+        if deleted_at.is_none() {
+            return Err(CoreError::Conflict("同名合集已存在".to_string()));
+        }
+        conn.execute(
+            "UPDATE collections SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, old_id],
+        )?;
+        old_id
+    } else {
+        let next_order: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM collections",
+            [],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO collections (sync_uid, name, sort_order, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![new_sync_uid(), clean, next_order, now],
+        )?;
+        conn.last_insert_rowid()
+    };
+
+    list_collections(conn)?
+        .into_iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| CoreError::NotFound("创建合集后读取失败".to_string()))
+}
+
+pub fn update_collection(
+    conn: &Connection,
+    collection_id: i64,
+    name: Option<&str>,
+    sort_order: Option<i64>,
+) -> CoreResult<CollectionItem> {
+    let now = now_unix_ms();
+    if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        conn.execute(
+            "UPDATE collections SET name = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+            params![n, now, collection_id],
+        )?;
+    }
+    if let Some(order) = sort_order {
+        conn.execute(
+            "UPDATE collections SET sort_order = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+            params![order, now, collection_id],
+        )?;
+    }
+    list_collections(conn)?
+        .into_iter()
+        .find(|c| c.id == collection_id)
+        .ok_or_else(|| CoreError::NotFound(format!("未找到合集 id={collection_id}")))
+}
+
+pub fn delete_collection(conn: &Connection, collection_id: i64) -> CoreResult<()> {
+    let now = now_unix_ms();
+    let affected = conn.execute(
+        "UPDATE collections SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+        params![now, collection_id],
+    )?;
+    if affected == 0 {
+        return Err(CoreError::NotFound(format!("未找到合集 id={collection_id}")));
+    }
+    Ok(())
+}
+
+pub fn add_work_to_collection(
+    conn: &Connection,
+    collection_id: i64,
+    work_id: i64,
+) -> CoreResult<()> {
+    let now = now_unix_ms();
+    conn.execute(
+        "INSERT OR IGNORE INTO collection_items (collection_id, work_id, sort_order, added_at)
+         VALUES (?1, ?2, 0, ?3)",
+        params![collection_id, work_id, now],
+    )?;
+    Ok(())
+}
+
+pub fn remove_work_from_collection(
+    conn: &Connection,
+    collection_id: i64,
+    work_id: i64,
+) -> CoreResult<()> {
+    conn.execute(
+        "DELETE FROM collection_items WHERE collection_id = ?1 AND work_id = ?2",
+        params![collection_id, work_id],
+    )?;
+    Ok(())
+}
+
+/// 重新解析单个作品的元数据（保留全部人工编辑字段和 manual 标签，刷新 auto 标签）。
+pub fn reparse_work_metadata(conn: &Connection, work_id: i64) -> CoreResult<WorkDetailResponse> {
+    let (original_title, first_chapter_id): (String, Option<i64>) = conn
+        .query_row(
+            "SELECT w.original_title,
+                    (SELECT c.id FROM chapters c WHERE c.work_id = w.id AND c.deleted_at IS NULL ORDER BY c.rel_path ASC LIMIT 1)
+             FROM works w WHERE w.id = ?1 AND w.deleted_at IS NULL",
+            [work_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::NotFound(format!("未找到作品 id={work_id}")))?;
+
+    if let Some(cid) = first_chapter_id {
+        let loc = get_chapter_disk_location(conn, cid)?;
+        let parsed = extract_metadata_for_source(&loc.abs_path, loc.source_type, &original_title);
+        apply_auto_metadata_to_work(conn, work_id, &parsed, true)?;
+    }
+
+    get_work_detail(conn, work_id)
 }
 
 // ============================================================
@@ -1249,6 +1720,9 @@ fn query_random_candidates(
         favorite_only: req.favorite_only,
         root_id: req.root_id,
         artist: req.artist.clone(),
+        tag_id: req.tag_id,
+        collection_id: req.collection_id,
+        min_rating: req.min_rating,
         sort: WorkSort::UpdatedDesc,
         limit: Some(5000),
         offset: Some(0),

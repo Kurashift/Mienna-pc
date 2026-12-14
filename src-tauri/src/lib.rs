@@ -91,6 +91,24 @@ async fn export_chapter_page(
     .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn save_text_file(dest_path: String, content: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::write(&dest_path, content.as_bytes()).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn read_text_file(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        std::fs::read_to_string(&path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn resolve_data_dir(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {
     if let Ok(custom) = std::env::var("MIENNA_DATA_DIR") {
         let trimmed = custom.trim();
@@ -157,7 +175,9 @@ pub fn run() {
             get_api_info,
             toggle_fullscreen,
             reveal_in_explorer,
-            export_chapter_page
+            export_chapter_page,
+            save_text_file,
+            read_text_file
         ])
         .build(tauri::generate_context!())
         .expect("构建 Tauri 应用失败");

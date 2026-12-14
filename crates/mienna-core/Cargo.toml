@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 axum = "0.8"
 blake3 = "1"
+csv = "1"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 imagesize = "0.14"
 lru = "0.13"
@@ -26,6 +27,7 @@ tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+trash = "5"
 unrar = "0.5"
 uuid = { version = "1", features = ["v7", "serde"] }
 walkdir = "2"

@@ -1,5 +1,7 @@
 pub mod health;
 pub mod library;
+pub mod ops;
+pub mod organize;
 pub mod random;
 pub mod reader;
 pub mod roots;
@@ -13,7 +15,7 @@ use std::{
 
 use axum::{
     http::{header, HeaderValue, Method},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Router,
 };
 use tokio::{net::TcpListener, sync::oneshot};
@@ -160,7 +162,58 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(reader::get_chapter_cover_handler),
         )
         // 随机「看缘分」
-        .route("/random/pick", post(random::pick_random_handler));
+        .route("/random/pick", post(random::pick_random_handler))
+        // P2: 标签、合集、篇目译名、元数据重解析与译名互通
+        .route("/tags", get(organize::list_tags_handler))
+        .route("/works/{id}/tags", post(organize::add_work_tag_handler))
+        .route(
+            "/works/{id}/tags/{tag_id}",
+            delete(organize::remove_work_tag_handler),
+        )
+        .route(
+            "/works/{id}/reparse-metadata",
+            post(organize::reparse_work_metadata_handler),
+        )
+        .route("/chapters/{id}", patch(organize::patch_chapter_handler))
+        .route(
+            "/collections",
+            get(organize::list_collections_handler).post(organize::create_collection_handler),
+        )
+        .route(
+            "/collections/{id}",
+            patch(organize::update_collection_handler).delete(organize::delete_collection_handler),
+        )
+        .route(
+            "/collections/{id}/items",
+            post(organize::add_collection_item_handler),
+        )
+        .route(
+            "/collections/{id}/items/{work_id}",
+            delete(organize::remove_collection_item_handler),
+        )
+        .route(
+            "/translations/export",
+            get(organize::export_translations_handler),
+        )
+        .route(
+            "/translations/import",
+            post(organize::import_translations_handler),
+        )
+        // P2: 事务化本地库文件管理
+        .route("/ops/import", post(ops::import_paths_handler))
+        .route(
+            "/ops/chapters/{id}/pack-cbz",
+            post(ops::pack_chapter_cbz_handler),
+        )
+        .route("/ops/chapters/move", post(ops::move_chapters_handler))
+        .route("/ops/works/{id}/rename", post(ops::rename_work_handler))
+        .route(
+            "/ops/chapters/{id}/rename",
+            post(ops::rename_chapter_handler),
+        )
+        .route("/ops/duplicates", get(ops::find_duplicates_handler))
+        .route("/ops/duplicates/merge", post(ops::merge_duplicates_handler))
+        .route("/ops/journal", get(ops::list_journal_handler));
 
     Router::new()
         .nest("/api/v1", api_v1)
@@ -182,6 +235,10 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let base_url = format!("http://{}:{}", local_addr.ip(), local_addr.port());
+
+    if let Ok(conn) = db.get_conn() {
+        let _ = crate::library_ops::recover_pending_journals(&conn);
+    }
 
     let cache_dir = config
         .cache_dir

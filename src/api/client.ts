@@ -65,7 +65,26 @@ export type WorkSort =
   | "updated_desc"
   | "recent_read_desc"
   | "title_asc"
-  | "chapters_desc";
+  | "chapters_desc"
+  | "rating_desc";
+
+export type TagNamespace = "artist" | "circle" | "parody" | "genre" | "custom";
+
+export interface TagItem {
+  id: number;
+  namespace: TagNamespace;
+  name: string;
+  work_count: number;
+  source?: "auto" | "manual";
+}
+
+export interface CollectionItem {
+  id: number;
+  sync_uid: string;
+  name: string;
+  sort_order: number;
+  work_count: number;
+}
 
 export interface WorksQueryParams {
   q?: string;
@@ -73,6 +92,9 @@ export interface WorksQueryParams {
   favorite_only?: boolean;
   root_id?: number;
   artist?: string;
+  tag_id?: number;
+  collection_id?: number;
+  min_rating?: number;
   sort?: WorkSort;
   limit?: number;
   offset?: number;
@@ -142,6 +164,8 @@ export interface WorkDetailResponse {
   work: WorkSummary;
   root_path: string;
   chapters: ChapterItem[];
+  tags: TagItem[];
+  collection_ids: number[];
 }
 
 export interface ChaptersListResponse {
@@ -189,6 +213,9 @@ export interface RandomPickRequest {
   favorite_only?: boolean;
   root_id?: number;
   artist?: string;
+  tag_id?: number;
+  collection_id?: number;
+  min_rating?: number;
   work_id?: number;
   exclude_work_id?: number;
   exclude_chapter_id?: number;
@@ -203,6 +230,48 @@ export interface RandomPickResponse {
   page_count: number;
   cooldown_reset: boolean;
   candidate_works: number;
+}
+
+export interface TranslationImportReport {
+  total_rows: number;
+  matched_works: number;
+  matched_chapters: number;
+  skipped_empty: number;
+  skipped_reference: number;
+  unmatched: number;
+}
+
+export type FolderImportStrategy = "keep_dir" | "pack_cbz";
+
+export interface ImportPathsResponse {
+  journal_id: number;
+  imported_count: number;
+  imported_paths: string[];
+  trashed_sources: number;
+  scan_report: ScanReport;
+}
+
+export interface DuplicateChapterCandidate {
+  chapter: ChapterItem;
+  work_favorite: boolean;
+  work_rating: number | null;
+  content_hash: string | null;
+}
+
+export interface DuplicateGroup {
+  group_key: string;
+  match_type: "exact_hash" | "similar_title";
+  items: DuplicateChapterCandidate[];
+}
+
+export interface OpJournalEntry {
+  id: number;
+  op_type: string;
+  payload_json: string;
+  status: string;
+  error_message: string | null;
+  created_at: number;
+  updated_at: number;
 }
 
 const DEFAULT_WEB_API_BASE = "http://127.0.0.1:14210";
@@ -245,10 +314,7 @@ export async function resolveApiEndpoint(): Promise<{
   };
 }
 
-async function apiRequest<T>(
-  path: string,
-  init?: RequestInit,
-): Promise<T> {
+async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const { baseUrl } = await resolveApiEndpoint();
   const response = await fetch(`${baseUrl}${path}`, {
     ...init,
@@ -280,6 +346,13 @@ function buildWorksQueryString(params: WorksQueryParams): string {
   if (params.favorite_only) qs.set("favorite_only", "true");
   if (params.root_id !== undefined) qs.set("root_id", String(params.root_id));
   if (params.artist) qs.set("artist", params.artist);
+  if (params.tag_id !== undefined) qs.set("tag_id", String(params.tag_id));
+  if (params.collection_id !== undefined) {
+    qs.set("collection_id", String(params.collection_id));
+  }
+  if (params.min_rating !== undefined) {
+    qs.set("min_rating", String(params.min_rating));
+  }
   if (params.sort) qs.set("sort", params.sort);
   if (params.limit !== undefined) qs.set("limit", String(params.limit));
   if (params.offset !== undefined) qs.set("offset", String(params.offset));
@@ -288,7 +361,7 @@ function buildWorksQueryString(params: WorksQueryParams): string {
 }
 
 // ============================================================
-// Health
+// Health & Roots
 // ============================================================
 
 export async function fetchHealth(
@@ -314,10 +387,6 @@ export async function fetchHealth(
     apiInfo: endpoint.apiInfo,
   };
 }
-
-// ============================================================
-// Roots & Scanner
-// ============================================================
 
 export function fetchRoots(): Promise<LibraryRootItem[]> {
   return apiRequest<LibraryRootItem[]>("/api/v1/roots");
@@ -365,7 +434,7 @@ export function fetchScanStatus(): Promise<ScanStatus> {
 }
 
 // ============================================================
-// Library Views
+// Library Views & Organization (P1 + P2)
 // ============================================================
 
 export function fetchWorks(
@@ -385,11 +454,31 @@ export function patchWork(
     reading_mode?: ReadingMode;
     spread_offset?: number;
     translated_title?: string;
+    rating?: number;
+    clear_rating?: boolean;
+    artist?: string;
+    circle?: string;
   },
 ): Promise<WorkDetailResponse> {
   return apiRequest(`/api/v1/works/${workId}`, {
     method: "PATCH",
     body: JSON.stringify(patch),
+  });
+}
+
+export function patchChapter(
+  chapterId: number,
+  patch: { translated_title?: string },
+): Promise<ChapterItem> {
+  return apiRequest(`/api/v1/chapters/${chapterId}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function reparseWorkMetadata(workId: number): Promise<WorkDetailResponse> {
+  return apiRequest(`/api/v1/works/${workId}/reparse-metadata`, {
+    method: "POST",
   });
 }
 
@@ -413,6 +502,200 @@ export function fetchDirectoryTree(
 ): Promise<DirectoryTreeResponse> {
   const qs = new URLSearchParams({ root_id: String(rootId), prefix });
   return apiRequest(`/api/v1/tree?${qs.toString()}`);
+}
+
+export function fetchTags(
+  q?: string,
+  namespace?: TagNamespace,
+): Promise<TagItem[]> {
+  const qs = new URLSearchParams();
+  if (q && q.trim()) qs.set("q", q.trim());
+  if (namespace) qs.set("namespace", namespace);
+  const str = qs.toString();
+  return apiRequest(`/api/v1/tags${str ? `?${str}` : ""}`);
+}
+
+export function addWorkTag(
+  workId: number,
+  namespace: TagNamespace,
+  name: string,
+): Promise<TagItem> {
+  return apiRequest(`/api/v1/works/${workId}/tags`, {
+    method: "POST",
+    body: JSON.stringify({ namespace, name }),
+  });
+}
+
+export function removeWorkTag(
+  workId: number,
+  tagId: number,
+): Promise<{ removed: boolean }> {
+  return apiRequest(`/api/v1/works/${workId}/tags/${tagId}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchCollections(): Promise<CollectionItem[]> {
+  return apiRequest("/api/v1/collections");
+}
+
+export function createCollection(name: string): Promise<CollectionItem> {
+  return apiRequest("/api/v1/collections", {
+    method: "POST",
+    body: JSON.stringify({ name }),
+  });
+}
+
+export function updateCollection(
+  id: number,
+  payload: { name?: string; sort_order?: number },
+): Promise<CollectionItem> {
+  return apiRequest(`/api/v1/collections/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteCollection(id: number): Promise<{ deleted: boolean }> {
+  return apiRequest(`/api/v1/collections/${id}`, {
+    method: "DELETE",
+  });
+}
+
+export function addWorkToCollection(
+  collectionId: number,
+  workId: number,
+): Promise<{ added: boolean }> {
+  return apiRequest(`/api/v1/collections/${collectionId}/items`, {
+    method: "POST",
+    body: JSON.stringify({ work_id: workId }),
+  });
+}
+
+export function removeWorkFromCollection(
+  collectionId: number,
+  workId: number,
+): Promise<{ removed: boolean }> {
+  return apiRequest(`/api/v1/collections/${collectionId}/items/${workId}`, {
+    method: "DELETE",
+  });
+}
+
+// ============================================================
+// Translations Export / Import (Mihon 互通)
+// ============================================================
+
+export async function exportTranslationsText(params: {
+  format: "json" | "csv";
+  work_id?: number;
+  only_untranslated?: boolean;
+}): Promise<string> {
+  const { baseUrl } = await resolveApiEndpoint();
+  const qs = new URLSearchParams({ format: params.format });
+  if (params.work_id !== undefined) qs.set("work_id", String(params.work_id));
+  if (params.only_untranslated) qs.set("only_untranslated", "true");
+  const resp = await fetch(`${baseUrl}/api/v1/translations/export?${qs.toString()}`);
+  if (!resp.ok) {
+    throw new Error(`导出译名失败 (HTTP ${resp.status})`);
+  }
+  return resp.text();
+}
+
+export function importTranslationsText(
+  content: string,
+  format: "auto" | "json" | "csv" = "auto",
+): Promise<TranslationImportReport> {
+  return apiRequest("/api/v1/translations/import", {
+    method: "POST",
+    body: JSON.stringify({ format, content }),
+  });
+}
+
+// ============================================================
+// Transactional Local Library Ops (P2)
+// ============================================================
+
+export function importLocalPaths(payload: {
+  root_id: number;
+  source_paths: string[];
+  target_subdir?: string;
+  folder_strategy?: FolderImportStrategy;
+  delete_source?: boolean;
+}): Promise<ImportPathsResponse> {
+  return apiRequest("/api/v1/ops/import", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function packChapterCbz(chapterId: number): Promise<{
+  journal_id: number;
+  chapter_id: number;
+  new_rel_path: string;
+  file_size: number;
+}> {
+  return apiRequest(`/api/v1/ops/chapters/${chapterId}/pack-cbz`, {
+    method: "POST",
+  });
+}
+
+export function moveChaptersToWork(
+  chapterIds: number[],
+  targetWorkId: number,
+): Promise<{ journal_id: number; moved_count: number; target_work_id: number }> {
+  return apiRequest("/api/v1/ops/chapters/move", {
+    method: "POST",
+    body: JSON.stringify({
+      chapter_ids: chapterIds,
+      target_work_id: targetWorkId,
+    }),
+  });
+}
+
+export function renameWorkOnDisk(
+  workId: number,
+  newName: string,
+): Promise<{ journal_id: number; new_rel_path: string; new_original_title: string }> {
+  return apiRequest(`/api/v1/ops/works/${workId}/rename`, {
+    method: "POST",
+    body: JSON.stringify({ new_name: newName }),
+  });
+}
+
+export function renameChapterOnDisk(
+  chapterId: number,
+  newName: string,
+): Promise<{ journal_id: number; new_rel_path: string; new_original_title: string }> {
+  return apiRequest(`/api/v1/ops/chapters/${chapterId}/rename`, {
+    method: "POST",
+    body: JSON.stringify({ new_name: newName }),
+  });
+}
+
+export function fetchDuplicates(): Promise<DuplicateGroup[]> {
+  return apiRequest("/api/v1/ops/duplicates");
+}
+
+export function mergeDuplicates(
+  keepChapterId: number,
+  removeChapterIds: number[],
+): Promise<{
+  journal_id: number;
+  keep_chapter_id: number;
+  removed_count: number;
+  trashed_count: number;
+}> {
+  return apiRequest("/api/v1/ops/duplicates/merge", {
+    method: "POST",
+    body: JSON.stringify({
+      keep_chapter_id: keepChapterId,
+      remove_chapter_ids: removeChapterIds,
+    }),
+  });
+}
+
+export function fetchOpJournal(limit = 50): Promise<OpJournalEntry[]> {
+  return apiRequest(`/api/v1/ops/journal?limit=${limit}`);
 }
 
 // ============================================================
@@ -482,17 +765,99 @@ export function chapterPageUrl(
 // Tauri 原生桌面操作
 // ============================================================
 
-export async function pickFolderDialog(): Promise<string | null> {
-  if (!isTauri()) {
-    return null;
-  }
+export async function pickFolderDialog(title = "选择漫画 / 本子书库目录"): Promise<string | null> {
+  if (!isTauri()) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
   const selected = await open({
     directory: true,
     multiple: false,
-    title: "选择漫画 / 本子书库目录",
+    title,
   });
   return typeof selected === "string" ? selected : null;
+}
+
+export async function pickImportSourcesDialog(
+  directory: boolean,
+): Promise<string[]> {
+  if (!isTauri()) return [];
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    directory,
+    multiple: true,
+    title: directory ? "选择待导入的漫画文件夹" : "选择待导入的归档 / PDF / EPUB",
+    filters: directory
+      ? undefined
+      : [
+          {
+            name: "漫画归档与文档",
+            extensions: [
+              "cbz",
+              "zip",
+              "cbr",
+              "rar",
+              "cb7",
+              "7z",
+              "cbt",
+              "tar",
+              "pdf",
+              "epub",
+            ],
+          },
+        ],
+  });
+  if (!selected) return [];
+  return Array.isArray(selected) ? selected : [selected];
+}
+
+export async function saveTextWithDialog(
+  suggestedName: string,
+  content: string,
+): Promise<boolean> {
+  if (isTauri()) {
+    const { save } = await import("@tauri-apps/plugin-dialog");
+    const dest = await save({
+      defaultPath: suggestedName,
+      title: "保存文件",
+    });
+    if (!dest) return false;
+    await invoke("save_text_file", { destPath: dest, content });
+    return true;
+  }
+
+  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = suggestedName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objUrl);
+  return true;
+}
+
+export async function openTextFileWithDialog(): Promise<string | null> {
+  if (isTauri()) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const chosen = await open({
+      multiple: false,
+      title: "选择译名 JSON 或 CSV 文件",
+      filters: [{ name: "译名文件", extensions: ["json", "csv", "txt"] }],
+    });
+    if (typeof chosen !== "string") return null;
+    return invoke<string>("read_text_file", { path: chosen });
+  }
+
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,.csv,.txt";
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      resolve(file ? await file.text() : null);
+    };
+    input.click();
+  });
 }
 
 export async function exportChapterPageWithDialog(
@@ -515,7 +880,6 @@ export async function exportChapterPageWithDialog(
     return true;
   }
 
-  // Web 调试模式回退浏览器下载
   const url = chapterPageUrl(chapterId, pageIndex, false);
   const res = await fetch(url);
   if (!res.ok) throw new Error("拉取原图失败");

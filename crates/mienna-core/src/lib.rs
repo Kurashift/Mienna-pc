@@ -1,7 +1,9 @@
 pub mod archive;
 pub mod db;
 pub mod error;
+pub mod library_ops;
 pub mod logging;
+pub mod metadata;
 pub mod scanner;
 pub mod server;
 

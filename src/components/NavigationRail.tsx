@@ -5,9 +5,10 @@ import {
   Moon,
   Settings,
   Sun,
+  Wrench,
 } from "lucide-react";
 
-export type NavTab = "library" | "browse" | "history" | "settings";
+export type NavTab = "library" | "browse" | "history" | "manage" | "settings";
 export type ThemeId = "mihon-dark" | "mihon-light";
 
 interface NavigationRailProps {
@@ -25,6 +26,7 @@ const NAV_ITEMS: Array<{
   { id: "library", label: "书架", icon: BookOpen },
   { id: "browse", label: "目录", icon: FolderTree },
   { id: "history", label: "历史", icon: Clock },
+  { id: "manage", label: "整理", icon: Wrench },
   { id: "settings", label: "设置", icon: Settings },
 ];
 

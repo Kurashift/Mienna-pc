@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { Upload } from "lucide-react";
 import {
   createRoot,
   fetchHealth,
@@ -9,9 +11,12 @@ import {
   triggerScan,
   type LibraryRootItem,
   type RandomPickRequest,
+  type TagItem,
 } from "./api/client";
 import type { HealthState } from "./components/BackendStatusPanel";
 import { HistoryView } from "./components/HistoryView";
+import { ImportModal } from "./components/ImportModal";
+import { LibraryToolsView } from "./components/LibraryToolsView";
 import { LibraryView } from "./components/LibraryView";
 import {
   NavigationRail,
@@ -40,9 +45,14 @@ export function App() {
   const [refreshSignal, setRefreshSignal] = useState(0);
 
   const [selectedWorkId, setSelectedWorkId] = useState<number | null>(null);
+  const [activeTagFilter, setActiveTagFilter] = useState<TagItem | null>(null);
   const [readerSession, setReaderSession] = useState<ReaderSession | null>(null);
   const [randomStack, setRandomStack] = useState<RandomHistoryEntry[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // 拖放导入与导入弹窗
+  const [dragHovering, setDragHovering] = useState(false);
+  const [importModalPaths, setImportModalPaths] = useState<string[] | null>(null);
 
   const bumpRefresh = useCallback(() => {
     setRefreshSignal((n) => n + 1);
@@ -50,7 +60,10 @@ export function App() {
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
-    window.setTimeout(() => setNotice((curr) => (curr === msg ? null : curr)), 2200);
+    window.setTimeout(
+      () => setNotice((curr) => (curr === msg ? null : curr)),
+      2600,
+    );
   }, []);
 
   useEffect(() => {
@@ -85,6 +98,33 @@ export function App() {
     void checkHealth(controller.signal).then(() => loadRoots());
     return () => controller.abort();
   }, [checkHealth, loadRoots]);
+
+  // 监听 Tauri 原生窗口拖放事件，支持拖放压缩包/文件夹直接导入
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (event.payload.type === "over" || event.payload.type === "enter") {
+          setDragHovering(true);
+        } else if (event.payload.type === "leave") {
+          setDragHovering(false);
+        } else if (event.payload.type === "drop") {
+          setDragHovering(false);
+          if (event.payload.paths.length > 0) {
+            setImportModalPaths(event.payload.paths);
+          }
+        }
+      })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      unlisten?.();
+    };
+  }, []);
 
   const handleScanAll = useCallback(async () => {
     setScanning(true);
@@ -121,6 +161,15 @@ export function App() {
       setActiveTab("settings");
     }
   }, [loadRoots, bumpRefresh, showNotice]);
+
+  const handleOpenImport = useCallback(() => {
+    if (roots.length === 0) {
+      showNotice("请先添加一个书库根目录");
+      setActiveTab("settings");
+      return;
+    }
+    setImportModalPaths([]);
+  }, [roots.length, showNotice]);
 
   const handleOpenReader = useCallback(
     (
@@ -212,7 +261,7 @@ export function App() {
   };
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-background text-on-surface">
+    <div className="relative flex h-full w-full overflow-hidden bg-background text-on-surface">
       <NavigationRail
         activeTab={activeTab}
         onSelectTab={handleSelectTab}
@@ -230,6 +279,12 @@ export function App() {
             }}
             onOpenReader={handleOpenReader}
             onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
+            onFilterByTag={(tag) => {
+              setActiveTagFilter(tag);
+              setSelectedWorkId(null);
+              setActiveTab("library");
+            }}
+            onNotify={showNotice}
             refreshSignal={refreshSignal}
           />
         ) : activeTab === "library" || activeTab === "browse" ? (
@@ -238,9 +293,12 @@ export function App() {
             scanning={scanning}
             onScanAll={() => void handleScanAll()}
             onOpenAddRoot={() => void handleOpenAddRoot()}
+            onOpenImport={handleOpenImport}
             onOpenWork={(id) => setSelectedWorkId(id)}
             onOpenReader={handleOpenReader}
             onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
+            activeTagFilter={activeTagFilter}
+            onClearTagFilter={() => setActiveTagFilter(null)}
             initialViewMode={activeTab === "browse" ? "tree" : "works"}
             refreshSignal={refreshSignal}
           />
@@ -250,6 +308,15 @@ export function App() {
               handleOpenReader(chapterId, page)
             }
             refreshSignal={refreshSignal}
+          />
+        ) : activeTab === "manage" ? (
+          <LibraryToolsView
+            onOpenImport={handleOpenImport}
+            onDataChanged={() => {
+              void loadRoots();
+              bumpRefresh();
+            }}
+            onNotify={showNotice}
           />
         ) : (
           <SettingsView
@@ -263,6 +330,32 @@ export function App() {
           />
         )}
       </div>
+
+      {/* 原生文件拖放浮层 */}
+      {dragHovering && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/80 backdrop-blur-xs">
+          <div className="flex flex-col items-center gap-3 rounded-3xl border-2 border-dashed border-primary bg-surface-container-high px-10 py-8 text-primary">
+            <Upload className="h-10 w-10" />
+            <span className="text-sm font-medium text-on-surface">
+              松开以导入到本地书库
+            </span>
+          </div>
+        </div>
+      )}
+
+      {importModalPaths !== null && (
+        <ImportModal
+          roots={roots}
+          initialPaths={importModalPaths}
+          onClose={() => setImportModalPaths(null)}
+          onImported={(msg) => {
+            setImportModalPaths(null);
+            void loadRoots();
+            bumpRefresh();
+            showNotice(msg);
+          }}
+        />
+      )}
 
       {readerSession && (
         <ReaderView
