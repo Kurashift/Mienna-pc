@@ -32,6 +32,18 @@ pub enum CoreError {
 
     #[error("配置或参数无效: {0}")]
     InvalidInput(String),
+
+    #[error("资源不存在: {0}")]
+    NotFound(String),
+
+    #[error("资源已存在或冲突: {0}")]
+    Conflict(String),
+
+    #[error("归档或页面解析失败: {0}")]
+    Archive(String),
+
+    #[error("当前格式暂不可用: {0}")]
+    Unsupported(String),
 }
 
 #[derive(Debug, Serialize)]
@@ -44,6 +56,10 @@ impl IntoResponse for CoreError {
     fn into_response(self) -> Response {
         let (status, code) = match &self {
             CoreError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
+            CoreError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
+            CoreError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
+            CoreError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
+            CoreError::Archive(_) => (StatusCode::UNPROCESSABLE_ENTITY, "archive_error"),
             CoreError::Database(_)
             | CoreError::Pool(_)
             | CoreError::Migration { .. }

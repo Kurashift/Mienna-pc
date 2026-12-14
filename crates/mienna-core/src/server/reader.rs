@@ -1,0 +1,379 @@
+use std::sync::Arc;
+
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    archive::{
+        cache::encode_thumbnail_webp, probe_chapter_pages, read_page_bytes, PageMeta,
+    },
+    db::queries::{self, ChapterItem},
+    error::{CoreError, CoreResult},
+    now_unix_ms,
+    server::AppState,
+};
+
+#[derive(Debug, Serialize)]
+pub struct PageItemResponse {
+    pub index: usize,
+    pub entry_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_landscape: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ChapterPagesResponse {
+    pub chapter: ChapterItem,
+    pub work_reading_mode: String,
+    pub work_spread_offset: i64,
+    pub work_favorite: bool,
+    pub pages: Vec<PageItemResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PageImageQuery {
+    #[serde(default, deserialize_with = "deserialize_flexible_bool")]
+    pub thumb: bool,
+}
+
+fn deserialize_flexible_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = String::deserialize(deserializer)?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" | "" => Ok(false),
+        other => Err(serde::de::Error::custom(format!(
+            "无效的布尔查询参数: {other}"
+        ))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProgressUpdateRequest {
+    pub read_page: i64,
+    pub is_read: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetCoverRequest {
+    pub page_index: usize,
+    #[serde(default = "default_cover_target")]
+    pub target: String,
+}
+
+fn default_cover_target() -> String {
+    "work".to_string()
+}
+
+/// 供桌面端原图导出等原生能力复用：直接零落盘读取指定页原始字节流。
+pub fn read_chapter_page_raw(
+    state: &AppState,
+    chapter_id: i64,
+    page_index: usize,
+) -> CoreResult<Vec<u8>> {
+    let pages = ensure_chapter_pages(state, chapter_id)?;
+    let page = pages
+        .get(page_index)
+        .ok_or_else(|| CoreError::NotFound(format!("页码 {page_index} 超出范围")))?;
+    let loc = {
+        let conn = state.db.get_conn()?;
+        queries::get_chapter_disk_location(&conn, chapter_id)?
+    };
+    let (raw, _) = read_page_bytes(
+        &loc.abs_path,
+        loc.source_type,
+        page_index,
+        &page.entry_name,
+        &state.archive_cache,
+    )?;
+    Ok(raw)
+}
+
+/// 读取或按需探测篇目的全部页尺寸元数据，并持久化到 `page_meta_cache`。
+fn ensure_chapter_pages(state: &AppState, chapter_id: i64) -> CoreResult<Vec<PageMeta>> {
+    let cached = {
+        let conn = state.db.get_conn()?;
+        queries::get_cached_page_meta(&conn, chapter_id)?
+    };
+    if !cached.is_empty() {
+        return Ok(cached);
+    }
+
+    let loc = {
+        let conn = state.db.get_conn()?;
+        queries::get_chapter_disk_location(&conn, chapter_id)?
+    };
+    let pages = probe_chapter_pages(&loc.abs_path, loc.source_type, &state.archive_cache)?;
+
+    let mut conn = state.db.get_conn()?;
+    queries::save_page_meta_cache(&mut conn, chapter_id, &pages)?;
+    Ok(pages)
+}
+
+pub async fn get_chapter_pages_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+) -> CoreResult<Json<ChapterPagesResponse>> {
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || {
+        let pages = ensure_chapter_pages(&st, chapter_id)?;
+        let conn = st.db.get_conn()?;
+        let loc = queries::get_chapter_disk_location(&conn, chapter_id)?;
+        let work_detail = queries::get_work_detail(&conn, loc.work_id)?;
+        let chapter = work_detail
+            .chapters
+            .into_iter()
+            .find(|c| c.id == chapter_id)
+            .ok_or_else(|| CoreError::NotFound(format!("未找到篇目 id={chapter_id}")))?;
+
+        let page_items = pages
+            .into_iter()
+            .map(|p| {
+                let is_landscape = p.height > 0 && (p.width as f64) > (p.height as f64) * 1.05;
+                PageItemResponse {
+                    index: p.page_index,
+                    entry_name: p.entry_name,
+                    width: p.width,
+                    height: p.height,
+                    is_landscape,
+                }
+            })
+            .collect();
+
+        Ok::<_, CoreError>(ChapterPagesResponse {
+            chapter,
+            work_reading_mode: work_detail.work.reading_mode,
+            work_spread_offset: work_detail.work.spread_offset,
+            work_favorite: work_detail.work.favorite,
+            pages: page_items,
+        })
+    })
+    .await??;
+
+    Ok(Json(resp))
+}
+
+pub async fn get_chapter_page_image_handler(
+    State(state): State<Arc<AppState>>,
+    Path((chapter_id, page_index)): Path<(i64, usize)>,
+    Query(query): Query<PageImageQuery>,
+) -> CoreResult<Response> {
+    let st = Arc::clone(&state);
+    let (bytes, content_type) = tokio::task::spawn_blocking(move || {
+        let pages = ensure_chapter_pages(&st, chapter_id)?;
+        let page = pages
+            .get(page_index)
+            .ok_or_else(|| CoreError::NotFound(format!("页码 {page_index} 超出范围")))?;
+
+        let loc = {
+            let conn = st.db.get_conn()?;
+            queries::get_chapter_disk_location(&conn, chapter_id)?
+        };
+
+        if query.thumb {
+            let cache_path = st
+                .thumb_cache
+                .page_thumb_cache_path(chapter_id, loc.file_mtime, page_index);
+            let webp = st.thumb_cache.get_or_generate(&cache_path, 200, 300, || {
+                let (raw, _) = read_page_bytes(
+                    &loc.abs_path,
+                    loc.source_type,
+                    page_index,
+                    &page.entry_name,
+                    &st.archive_cache,
+                )?;
+                Ok(raw)
+            })?;
+            Ok::<_, CoreError>((webp, "image/webp"))
+        } else {
+            read_page_bytes(
+                &loc.abs_path,
+                loc.source_type,
+                page_index,
+                &page.entry_name,
+                &st.archive_cache,
+            )
+        }
+    })
+    .await??;
+
+    Ok(image_response(bytes, content_type, "public, max-age=86400"))
+}
+
+pub async fn update_progress_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+    Json(req): Json<ProgressUpdateRequest>,
+) -> CoreResult<Json<ChapterItem>> {
+    let db = state.db.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::update_chapter_progress(&conn, chapter_id, req.read_page, req.is_read)
+    })
+    .await??;
+    Ok(Json(updated))
+}
+
+pub async fn set_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+    Json(req): Json<SetCoverRequest>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let result = tokio::task::spawn_blocking(move || {
+        let pages = ensure_chapter_pages(&st, chapter_id)?;
+        let page = pages
+            .get(req.page_index)
+            .ok_or_else(|| CoreError::NotFound(format!("页码 {} 超出范围", req.page_index)))?;
+        let loc = {
+            let conn = st.db.get_conn()?;
+            queries::get_chapter_disk_location(&conn, chapter_id)?
+        };
+        let (raw, _) = read_page_bytes(
+            &loc.abs_path,
+            loc.source_type,
+            req.page_index,
+            &page.entry_name,
+            &st.archive_cache,
+        )?;
+
+        let webp = encode_thumbnail_webp(&raw, 480, 720)?;
+
+        match req.target.as_str() {
+            "chapter" => {
+                let key = format!("ch_{chapter_id}_custom");
+                let path = st.thumb_cache.cover_cache_path(&key);
+                std::fs::write(&path, &webp)?;
+                let now = now_unix_ms();
+                let conn = st.db.get_conn()?;
+                conn.execute(
+                    "UPDATE chapters SET updated_at = ?1 WHERE id = ?2",
+                    rusqlite::params![now, chapter_id],
+                )?;
+                Ok::<_, CoreError>(serde_json::json!({
+                    "target": "chapter",
+                    "chapter_id": chapter_id,
+                    "updated_at": now
+                }))
+            }
+            _ => {
+                let ts = now_unix_ms();
+                let key = format!("work_{}_{}", loc.work_id, ts);
+                let path = st.thumb_cache.cover_cache_path(&key);
+                std::fs::write(&path, &webp)?;
+                let conn = st.db.get_conn()?;
+                queries::set_work_custom_cover(&conn, loc.work_id, &path.display().to_string())?;
+                Ok::<_, CoreError>(serde_json::json!({
+                    "target": "work",
+                    "work_id": loc.work_id,
+                    "updated_at": ts
+                }))
+            }
+        }
+    })
+    .await??;
+
+    Ok(Json(result))
+}
+
+pub async fn get_work_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+) -> CoreResult<Response> {
+    let st = Arc::clone(&state);
+    let bytes = tokio::task::spawn_blocking(move || {
+        let (custom_path, first_chapter_id) = {
+            let conn = st.db.get_conn()?;
+            queries::get_work_cover_target(&conn, work_id)?
+        };
+
+        if let Some(custom) = custom_path {
+            let p = std::path::PathBuf::from(custom);
+            if p.exists() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if !bytes.is_empty() {
+                        return Ok(bytes);
+                    }
+                }
+            }
+        }
+
+        let chapter_id = first_chapter_id
+            .ok_or_else(|| CoreError::NotFound(format!("作品 id={work_id} 没有可用篇目封面")))?;
+        load_chapter_cover_webp(&st, chapter_id)
+    })
+    .await??;
+
+    Ok(image_response(bytes, "image/webp", "public, max-age=3600"))
+}
+
+pub async fn get_chapter_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+) -> CoreResult<Response> {
+    let st = Arc::clone(&state);
+    let bytes = tokio::task::spawn_blocking(move || load_chapter_cover_webp(&st, chapter_id))
+        .await??;
+
+    Ok(image_response(bytes, "image/webp", "public, max-age=3600"))
+}
+
+fn load_chapter_cover_webp(state: &AppState, chapter_id: i64) -> CoreResult<Vec<u8>> {
+    // 优先检查篇目自定义封面
+    let custom_ch_cover = state
+        .thumb_cache
+        .cover_cache_path(&format!("ch_{chapter_id}_custom"));
+    if custom_ch_cover.exists() {
+        if let Ok(bytes) = std::fs::read(&custom_ch_cover) {
+            if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    let loc = {
+        let conn = state.db.get_conn()?;
+        queries::get_chapter_disk_location(&conn, chapter_id)?
+    };
+    let hash_tag = loc
+        .content_hash
+        .as_deref()
+        .map(|h| &h[..h.len().min(12)])
+        .unwrap_or("nohash");
+    let cache_key = format!("ch_{chapter_id}_{}_{hash_tag}", loc.file_mtime);
+    let cache_path = state.thumb_cache.cover_cache_path(&cache_key);
+
+    state
+        .thumb_cache
+        .get_or_generate(&cache_path, 380, 570, || {
+            let pages = ensure_chapter_pages(state, chapter_id)?;
+            let first = pages
+                .first()
+                .ok_or_else(|| CoreError::NotFound(format!("篇目 id={chapter_id} 内没有图片页")))?;
+            let (raw, _) = read_page_bytes(
+                &loc.abs_path,
+                loc.source_type,
+                0,
+                &first.entry_name,
+                &state.archive_cache,
+            )?;
+            Ok(raw)
+        })
+}
+
+fn image_response(bytes: Vec<u8>, content_type: &'static str, cache_control: &'static str) -> Response {
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    resp
+}

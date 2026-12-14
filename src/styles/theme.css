@@ -34,6 +34,9 @@
 
   --md-outline: #8f9099;
   --md-outline-variant: #44464f;
+
+  --reader-bg-black: #000000;
+  --reader-bg-gray: #1b1b1f;
 }
 
 [data-theme="mihon-light"] {
@@ -102,4 +105,7 @@
 
   --color-outline: var(--md-outline);
   --color-outline-variant: var(--md-outline-variant);
+
+  --color-reader-black: var(--reader-bg-black);
+  --color-reader-gray: var(--reader-bg-gray);
 }

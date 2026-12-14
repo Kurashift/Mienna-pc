@@ -28,6 +28,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ServerConfig {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port,
+            cache_dir: Some(data_dir.join("cache")),
         },
     )
     .await?;

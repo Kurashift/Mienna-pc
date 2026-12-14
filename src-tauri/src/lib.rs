@@ -1,13 +1,13 @@
 use std::{
     net::{IpAddr, Ipv4Addr},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use mienna_core::{
     db::Database,
     logging::init_logging,
-    server::{start_server, ServerConfig, ServerHandle},
+    server::{reader::read_chapter_page_raw, start_server, AppState, ServerConfig, ServerHandle},
 };
 use serde::Serialize;
 use tauri::{Manager, RunEvent, State};
@@ -24,6 +24,7 @@ pub struct ApiInfo {
 
 struct BackendState {
     api_info: ApiInfo,
+    app_state: Arc<AppState>,
     server: Mutex<Option<ServerHandle>>,
     _log_guard: WorkerGuard,
 }
@@ -41,6 +42,53 @@ impl BackendState {
 #[tauri::command]
 fn get_api_info(state: State<'_, BackendState>) -> ApiInfo {
     state.api_info.clone()
+}
+
+#[tauri::command]
+fn toggle_fullscreen(window: tauri::Window) -> Result<bool, String> {
+    let current = window.is_fullscreen().map_err(|e| e.to_string())?;
+    let next = !current;
+    window.set_fullscreen(next).map_err(|e| e.to_string())?;
+    Ok(next)
+}
+
+#[tauri::command]
+fn reveal_in_explorer(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err(format!("路径不存在: {path}"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = std::process::Command::new("explorer");
+        if target.is_file() {
+            cmd.arg(format!("/select,{}", target.display()));
+        } else {
+            cmd.arg(&target);
+        }
+        cmd.spawn().map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+async fn export_chapter_page(
+    state: State<'_, BackendState>,
+    chapter_id: i64,
+    page_index: usize,
+    dest_path: String,
+) -> Result<(), String> {
+    let app_state = Arc::clone(&state.app_state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = read_chapter_page_raw(&app_state, chapter_id, page_index)
+            .map_err(|e| e.to_string())?;
+        std::fs::write(&dest_path, bytes).map_err(|e| e.to_string())?;
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn resolve_data_dir(app: &tauri::App) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -63,6 +111,7 @@ fn resolve_api_port() -> u16 {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = resolve_data_dir(app)?;
             std::fs::create_dir_all(&data_dir)?;
@@ -77,9 +126,11 @@ pub fn run() {
                 ServerConfig {
                     host: IpAddr::V4(Ipv4Addr::LOCALHOST),
                     port,
+                    cache_dir: Some(data_dir.join("cache")),
                 },
             ))?;
 
+            let app_state = server_handle.state();
             let api_info = ApiInfo {
                 base_url: server_handle.base_url(),
                 port: server_handle.port(),
@@ -95,13 +146,19 @@ pub fn run() {
 
             app.manage(BackendState {
                 api_info,
+                app_state,
                 server: Mutex::new(Some(server_handle)),
                 _log_guard: log_guard,
             });
 
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![get_api_info])
+        .invoke_handler(tauri::generate_handler![
+            get_api_info,
+            toggle_fullscreen,
+            reveal_in_explorer,
+            export_chapter_page
+        ])
         .build(tauri::generate_context!())
         .expect("构建 Tauri 应用失败");
 

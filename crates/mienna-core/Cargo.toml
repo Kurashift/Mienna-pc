@@ -6,17 +6,30 @@ license.workspace = true
 
 [dependencies]
 axum = "0.8"
+blake3 = "1"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
+imagesize = "0.14"
+lru = "0.13"
+notify = "8"
+pdfium-render = "0.8"
+quick-xml = "0.37"
 r2d2 = "0.8"
+rand = "0.9"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sevenz-rust = "0.6"
+tar = "0.4"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+unrar = "0.5"
 uuid = { version = "1", features = ["v7", "serde"] }
+walkdir = "2"
+zip = { version = "2", default-features = false, features = ["bzip2", "deflate", "zstd"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
