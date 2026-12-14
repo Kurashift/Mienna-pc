@@ -1,13 +1,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Upload } from "lucide-react";
+import { Minimize2, Power, Upload } from "lucide-react";
 import {
   createRoot,
+  exitApp,
   fetchHealth,
   fetchRoots,
+  hideAppToTray,
   pickFolderDialog,
   pickRandomChapter,
+  toggleAppFullscreen,
   triggerScan,
   type LibraryRootItem,
   type MarkFilterMode,
@@ -15,6 +19,12 @@ import {
   type RandomPoolKind,
   type TagItem,
 } from "./api/client";
+import {
+  loadCloseBehavior,
+  matchesShortcut,
+  saveCloseBehavior,
+  useShortcuts,
+} from "./shortcuts";
 import type { HealthState } from "./components/BackendStatusPanel";
 import { HistoryView } from "./components/HistoryView";
 import { ImportModal } from "./components/ImportModal";
@@ -66,6 +76,13 @@ export function App() {
     null,
   );
 
+  // 退出选择弹窗（最小化到托盘 / 直接退出 + 不再提醒）
+  const [closeModalOpen, setCloseModalOpen] = useState(false);
+  const [closeChoice, setCloseChoice] = useState<"tray" | "exit">("tray");
+  const [rememberCloseChoice, setRememberCloseChoice] = useState(false);
+
+  const { shortcuts } = useShortcuts();
+
   const bumpRefresh = useCallback(() => {
     setRefreshSignal((n) => n + 1);
   }, []);
@@ -81,6 +98,71 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  // 全局全屏快捷键（默认 F11，支持在设置中自定义）
+  useEffect(() => {
+    const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement
+      ) {
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.toggleFullscreen)) {
+        e.preventDefault();
+        void toggleAppFullscreen().catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onGlobalKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalKeyDown);
+  }, [shortcuts.toggleFullscreen]);
+
+  // 监听主窗口关闭请求：按用户偏好直接执行或弹出业界通用退出选择弹窗
+  useEffect(() => {
+    if (!isTauri()) return;
+    let unlisten: (() => void) | undefined;
+    void listen("app-close-requested", () => {
+      const behavior = loadCloseBehavior();
+      if (behavior === "tray") {
+        void hideAppToTray();
+      } else if (behavior === "exit") {
+        void exitApp();
+      } else {
+        setRememberCloseChoice(false);
+        setCloseModalOpen(true);
+      }
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const handleConfirmCloseAction = useCallback(() => {
+    setCloseModalOpen(false);
+    if (rememberCloseChoice) {
+      saveCloseBehavior(closeChoice);
+    }
+    if (closeChoice === "tray") {
+      void hideAppToTray();
+    } else {
+      void exitApp();
+    }
+  }, [closeChoice, rememberCloseChoice]);
+
+  useEffect(() => {
+    if (!closeModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setCloseModalOpen(false);
+      else if (e.key === "Enter") handleConfirmCloseAction();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [closeModalOpen, handleConfirmCloseAction]);
 
   // 全局屏蔽无意义的浏览器原生右键菜单（输入框与纯文本选中场景除外）
   useEffect(() => {
@@ -440,6 +522,92 @@ export function App() {
           onRandomBack={handleRandomBackInReader}
           onCoverUpdated={bumpRefresh}
         />
+      )}
+
+      {/* 业界通用关闭选择弹窗（最小化到托盘 / 直接退出 + 不再提醒） */}
+      {closeModalOpen && (
+        <div
+          onClick={() => setCloseModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex w-full max-w-sm flex-col gap-4 rounded-2xl border border-outline-variant/70 bg-surface-container-high p-5 shadow-2xl"
+          >
+            <h3 className="text-sm font-semibold text-on-surface">
+              关闭 Mienna PC
+            </h3>
+
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => setCloseChoice("tray")}
+                className={`flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                  closeChoice === "tray"
+                    ? "border-primary bg-secondary-container/70 text-on-surface"
+                    : "border-outline-variant/50 bg-surface-container text-on-surface-variant hover:bg-surface-container-highest"
+                }`}
+              >
+                <Minimize2 className="h-4 w-4 shrink-0 text-primary" />
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-medium text-on-surface">
+                    最小化到系统托盘
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-on-surface-variant">
+                    点击右下角托盘图标秒开，保持后台待命
+                  </div>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setCloseChoice("exit")}
+                className={`flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                  closeChoice === "exit"
+                    ? "border-primary bg-secondary-container/70 text-on-surface"
+                    : "border-outline-variant/50 bg-surface-container text-on-surface-variant hover:bg-surface-container-highest"
+                }`}
+              >
+                <Power className="h-4 w-4 shrink-0 text-error" />
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs font-medium text-on-surface">
+                    直接退出程序
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-on-surface-variant">
+                    完全关闭窗口与本地服务进程
+                  </div>
+                </div>
+              </button>
+            </div>
+
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-on-surface-variant select-none">
+              <input
+                type="checkbox"
+                checked={rememberCloseChoice}
+                onChange={(e) => setRememberCloseChoice(e.target.checked)}
+                className="h-3.5 w-3.5 accent-primary"
+              />
+              <span>记住我的选择，不再提醒（可在设置中修改）</span>
+            </label>
+
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCloseModalOpen(false)}
+                className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmCloseAction}
+                className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary hover:opacity-90"
+              >
+                确定
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {notice && (

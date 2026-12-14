@@ -10,7 +10,11 @@ use mienna_core::{
     server::{reader::read_chapter_page_raw, start_server, AppState, ServerConfig, ServerHandle},
 };
 use serde::Serialize;
-use tauri::{Manager, RunEvent, State};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Emitter, Manager, RunEvent, State, WindowEvent,
+};
 use tracing::info;
 use tracing_appender::non_blocking::WorkerGuard;
 
@@ -50,6 +54,19 @@ fn toggle_fullscreen(window: tauri::Window) -> Result<bool, String> {
     let next = !current;
     window.set_fullscreen(next).map_err(|e| e.to_string())?;
     Ok(next)
+}
+
+#[tauri::command]
+fn hide_to_tray(window: tauri::Window) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn exit_app(app: tauri::AppHandle) {
+    if let Some(state) = app.try_state::<BackendState>() {
+        state.shutdown();
+    }
+    app.exit(0);
 }
 
 #[tauri::command]
@@ -169,11 +186,67 @@ pub fn run() {
                 _log_guard: log_guard,
             });
 
+            // 注册 Windows 系统托盘图标与右键菜单（显示主窗口 / 退出）
+            let show_item =
+                MenuItem::with_id(app, "tray_show", "显示 Mienna PC", true, None::<&str>)?;
+            let quit_item =
+                MenuItem::with_id(app, "tray_quit", "退出 Mienna PC", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("main-tray")
+                .menu(&tray_menu)
+                .tooltip("Mienna PC")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                    "tray_show" => {
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "tray_quit" => {
+                        if let Some(state) = app_handle.try_state::<BackendState>() {
+                            state.shutdown();
+                        }
+                        app_handle.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app_handle = tray.app_handle();
+                        if let Some(win) = app_handle.get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            tray_builder.build(app)?;
+
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.emit("app-close-requested", ());
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_api_info,
             toggle_fullscreen,
+            hide_to_tray,
+            exit_app,
             reveal_in_explorer,
             export_chapter_page,
             save_text_file,

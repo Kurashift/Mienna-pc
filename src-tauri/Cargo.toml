@@ -15,7 +15,7 @@ tauri-build = { version = "2", features = [] }
 mienna-core = { path = "../crates/mienna-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tracing = "0.1"
 tracing-appender = "0.2"

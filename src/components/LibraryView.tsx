@@ -54,6 +54,11 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
+import {
+  formatShortcutLabel,
+  matchesShortcut,
+  useShortcuts,
+} from "../shortcuts";
 
 type ShelfDisplayMode = "compact" | "comfortable" | "list";
 
@@ -187,6 +192,7 @@ export function LibraryView({
   const [trashingWork, setTrashingWork] = useState<WorkSummary | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const { shortcuts } = useShortcuts();
 
   const rootPathMap = useMemo(() => {
     const map = new Map<number, string>();
@@ -262,7 +268,7 @@ export function LibraryView({
     [selectedRootId],
   );
 
-  // 书架快捷键：/ 聚焦搜索，R 普通池随机，G 好本子池随机
+  // 书架快捷键（与设置中的自定义绑定实时同步）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (
@@ -272,14 +278,13 @@ export function LibraryView({
       ) {
         return;
       }
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
-      if (e.key === "/") {
+      if (matchesShortcut(e, shortcuts.focusSearch)) {
         e.preventDefault();
         searchInputRef.current?.focus();
-      } else if (e.key === "r" || e.key === "R") {
+      } else if (matchesShortcut(e, shortcuts.randomFiltered)) {
         e.preventDefault();
         onRandomPick(currentFilteredRandomScope());
-      } else if (e.key === "g" || e.key === "G") {
+      } else if (matchesShortcut(e, shortcuts.randomGoodDoujin)) {
         e.preventDefault();
         onRandomPick(currentGoodDoujinRandomScope());
       }
@@ -287,6 +292,7 @@ export function LibraryView({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    shortcuts,
     onRandomPick,
     currentFilteredRandomScope,
     currentGoodDoujinRandomScope,
@@ -552,7 +558,7 @@ export function LibraryView({
             <button
               type="button"
               onClick={() => onRandomPick(currentFilteredRandomScope())}
-              title="按当前分类与筛选池随机开看 (R)"
+              title={`按当前分类与筛选池随机开看 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
               className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90"
             >
               <Shuffle className="h-3.5 w-3.5" />
@@ -562,7 +568,7 @@ export function LibraryView({
             <button
               type="button"
               onClick={() => onRandomPick(currentGoodDoujinRandomScope())}
-              title="好本子随机池 (G)"
+              title={`好本子随机池 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
               className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-good-doujin transition-colors hover:bg-surface-container-highest"
             >
               <Dices className="h-4 w-4" />

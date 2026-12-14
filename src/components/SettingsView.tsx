@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -6,7 +6,10 @@ import {
   Eye,
   EyeOff,
   FolderPlus,
+  Keyboard,
+  Power,
   RefreshCw,
+  RotateCcw,
   Trash2,
   Wrench,
 } from "lucide-react";
@@ -19,6 +22,15 @@ import {
   updateRoot,
   type LibraryRootItem,
 } from "../api/client";
+import {
+  SHORTCUT_DEFS,
+  formatShortcutLabel,
+  keyboardEventToBinding,
+  useCloseBehavior,
+  useShortcuts,
+  type CloseBehavior,
+  type ShortcutAction,
+} from "../shortcuts";
 import {
   BackendStatusPanel,
   type HealthState,
@@ -49,6 +61,32 @@ export function SettingsView({
   const [scanningId, setScanningId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toolsExpanded, setToolsExpanded] = useState(false);
+
+  const { shortcuts, updateShortcut, resetShortcuts } = useShortcuts();
+  const [recordingAction, setRecordingAction] = useState<ShortcutAction | null>(
+    null,
+  );
+  const [closeBehavior, setCloseBehavior] = useCloseBehavior();
+
+  // 快捷键录制模式：捕获阶段拦截，避免触发全局全屏/随机等热键
+  useEffect(() => {
+    if (!recordingAction) return;
+    const onCaptureKey = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (e.key === "Escape") {
+        setRecordingAction(null);
+        return;
+      }
+      const binding = keyboardEventToBinding(e);
+      if (!binding) return;
+      updateShortcut(recordingAction, binding);
+      setRecordingAction(null);
+      onNotify(`已更新快捷键为 ${formatShortcutLabel(binding)}`);
+    };
+    window.addEventListener("keydown", onCaptureKey, true);
+    return () => window.removeEventListener("keydown", onCaptureKey, true);
+  }, [recordingAction, updateShortcut, onNotify]);
 
   const handleAddByDialog = async () => {
     setErrorMsg(null);
@@ -277,6 +315,100 @@ export function SettingsView({
                 })}
               </div>
             )}
+          </section>
+
+          {/* 关闭窗口行为（最小化到系统托盘 / 直接退出 / 每次询问） */}
+          <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Power className="h-4 w-4 text-primary" />
+                <h2 className="text-sm font-medium text-on-surface">
+                  关闭窗口行为
+                </h2>
+              </div>
+              <div className="flex items-center rounded-full bg-surface-container p-0.5">
+                {(
+                  [
+                    { id: "ask", label: "每次询问" },
+                    { id: "tray", label: "最小化到托盘" },
+                    { id: "exit", label: "直接退出" },
+                  ] as Array<{ id: CloseBehavior; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setCloseBehavior(opt.id)}
+                    className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                      closeBehavior === opt.id
+                        ? "bg-secondary-container text-on-secondary-container"
+                        : "text-on-surface-variant hover:text-on-surface"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <p className="text-xs text-on-surface-variant">
+              最小化到托盘后，点击任务栏右下角 Mienna 图标可秒速恢复窗口，右键托盘图标可彻底退出。
+            </p>
+          </section>
+
+          {/* 快捷键速查与自定义 */}
+          <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
+            <div className="mb-3 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Keyboard className="h-4 w-4 text-primary" />
+                <h2 className="text-sm font-medium text-on-surface">
+                  快捷键（点击按键可修改）
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRecordingAction(null);
+                  resetShortcuts();
+                  onNotify("已恢复默认快捷键");
+                }}
+                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-3 py-1 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+              >
+                <RotateCcw className="h-3 w-3" />
+                恢复默认
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
+              {SHORTCUT_DEFS.map((def) => {
+                const isRecording = recordingAction === def.action;
+                const current = shortcuts[def.action];
+                return (
+                  <div
+                    key={def.action}
+                    className="flex items-center justify-between gap-2 border-b border-outline-variant/30 py-2"
+                  >
+                    <span className="text-xs text-on-surface">{def.label}</span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setRecordingAction(isRecording ? null : def.action)
+                      }
+                      className={`min-w-16 cursor-pointer rounded-lg px-2.5 py-1 text-center font-mono text-[11px] font-medium transition-colors ${
+                        isRecording
+                          ? "bg-primary text-on-primary"
+                          : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                      }`}
+                    >
+                      {isRecording ? "请按键…" : formatShortcutLabel(current)}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="mt-3 rounded-xl bg-surface-container px-3.5 py-2.5 text-[11px] leading-relaxed text-on-surface-variant">
+              基础操作：方向键 / A / D / 空格 / 滚轮翻页 · Ctrl+滚轮 或 +/-
+              缩放 · 0 还原缩放 · 双击画面全屏 · Esc 返回
+            </div>
           </section>
 
           <LanSyncPanel />

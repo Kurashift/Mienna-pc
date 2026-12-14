@@ -1100,3 +1100,15 @@ export async function toggleAppFullscreen(): Promise<boolean> {
   await document.exitFullscreen();
   return false;
 }
+
+export async function hideAppToTray(): Promise<void> {
+  if (isTauri()) {
+    await invoke("hide_to_tray");
+  }
+}
+
+export async function exitApp(): Promise<void> {
+  if (isTauri()) {
+    await invoke("exit_app");
+  }
+}

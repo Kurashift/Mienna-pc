@@ -54,6 +54,11 @@ import {
   type ReadingMode,
 } from "../reader/smartSpread";
 import { CoverImage } from "./CoverImage";
+import {
+  formatShortcutLabel,
+  matchesShortcut,
+  useShortcuts,
+} from "../shortcuts";
 
 export interface RandomHistoryEntry {
   chapterId: number;
@@ -186,6 +191,7 @@ export function ReaderView({
   const readingSessionRef = useRef<ChapterReadingSession | null>(null);
   const latestReportedPageRef = useRef<number>(0);
   const activeChapterIdRef = useRef<number>(chapterId);
+  const { shortcuts } = useShortcuts();
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -658,47 +664,47 @@ export function ReaderView({
       } else if (e.key === "0") {
         e.preventDefault();
         resetZoom();
-      } else if (e.key === "f" || e.key === "F") {
-        e.preventDefault();
-        void handleToggleFullscreen();
-      } else if (e.key === "h" || e.key === "H") {
+      } else if (matchesShortcut(e, shortcuts.toggleHud)) {
         e.preventDefault();
         setHudVisible((v) => !v);
-      } else if (e.key === "o" || e.key === "O") {
+      } else if (matchesShortcut(e, shortcuts.toggleOffset)) {
         e.preventDefault();
         toggleSpreadOffset();
-      } else if (e.key === "m" || e.key === "M") {
+      } else if (matchesShortcut(e, shortcuts.cycleMode)) {
         e.preventDefault();
         cycleMode();
-      } else if (e.key === "v" || e.key === "V" || e.key === "t" || e.key === "T") {
+      } else if (matchesShortcut(e, shortcuts.toggleOverview)) {
         e.preventDefault();
         setEpisodesOpen(false);
         setSettingsOpen(false);
         setOverviewOpen((v) => !v);
-      } else if (e.key === "c" || e.key === "C") {
+      } else if (matchesShortcut(e, shortcuts.toggleEpisodes)) {
         e.preventDefault();
         setOverviewOpen(false);
         setSettingsOpen(false);
         setEpisodesOpen((v) => !v);
-      } else if (e.key === "[" && prevEpisode) {
+      } else if (matchesShortcut(e, shortcuts.prevEpisode) && prevEpisode) {
         e.preventDefault();
         handleSwitchEpisode(prevEpisode);
-      } else if (e.key === "]" && nextEpisode) {
+      } else if (matchesShortcut(e, shortcuts.nextEpisode) && nextEpisode) {
         e.preventDefault();
         handleSwitchEpisode(nextEpisode);
-      } else if (e.key === "b" || e.key === "B") {
+      } else if (matchesShortcut(e, shortcuts.toggleGoodDoujin)) {
         e.preventDefault();
         void handleToggleGoodDoujin();
-      } else if (e.key === "k" || e.key === "K") {
+      } else if (matchesShortcut(e, shortcuts.toggleFlag)) {
         e.preventDefault();
         void handleToggleFlag();
-      } else if (e.key === "r" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+      } else if (matchesShortcut(e, shortcuts.randomFiltered)) {
         e.preventDefault();
         handleTriggerRandom("filtered");
-      } else if (e.key === "g" && !e.ctrlKey && !e.metaKey) {
+      } else if (matchesShortcut(e, shortcuts.randomGoodDoujin)) {
         e.preventDefault();
         handleTriggerRandom("good_doujin");
-      } else if ((e.key === "R" && e.shiftKey) || e.key === "Backspace") {
+      } else if (
+        matchesShortcut(e, shortcuts.randomBack) ||
+        (e.key === "R" && e.shiftKey)
+      ) {
         if (canStepBackRandom) {
           e.preventDefault();
           handleTriggerRandomBack();
@@ -709,6 +715,7 @@ export function ReaderView({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    shortcuts,
     contextMenu,
     overviewOpen,
     episodesOpen,
@@ -1299,7 +1306,7 @@ export function ReaderView({
             <button
               type="button"
               onClick={() => void handleToggleFullscreen()}
-              title="全屏 (F)"
+              title={`全屏 (${formatShortcutLabel(shortcuts.toggleFullscreen)})`}
               className="flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-surface-container px-2.5 text-on-surface hover:bg-surface-container-highest"
             >
               {isFullscreen ? (
