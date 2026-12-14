@@ -11,7 +11,7 @@ use crate::{
     library_ops::{
         self, DuplicateGroup, ImportPathsRequest, ImportPathsResponse, MergeDuplicatesRequest,
         MergeDuplicatesResponse, MoveChaptersRequest, MoveChaptersResponse, OpJournalEntry,
-        PackCbzResponse, RenameRequest, RenameResponse,
+        PackCbzResponse, RenameRequest, RenameResponse, TrashResponse,
     },
     server::AppState,
 };
@@ -112,4 +112,23 @@ pub async fn list_journal_handler(
     })
     .await??;
     Ok(Json(rows))
+}
+
+pub async fn trash_work_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+) -> CoreResult<Json<TrashResponse>> {
+    let db = state.db.clone();
+    let resp = tokio::task::spawn_blocking(move || library_ops::trash_work(&db, work_id)).await??;
+    Ok(Json(resp))
+}
+
+pub async fn trash_chapter_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+) -> CoreResult<Json<TrashResponse>> {
+    let db = state.db.clone();
+    let resp =
+        tokio::task::spawn_blocking(move || library_ops::trash_chapter(&db, chapter_id)).await??;
+    Ok(Json(resp))
 }

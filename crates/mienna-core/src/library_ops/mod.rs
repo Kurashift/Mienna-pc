@@ -127,6 +127,13 @@ pub struct MergeDuplicatesResponse {
     pub trashed_count: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct TrashResponse {
+    pub journal_id: i64,
+    pub trashed_path: String,
+    pub removed_chapters: usize,
+}
+
 // ============================================================
 // 基础安全辅助：回收站、文件名校验、op_journal 与完整性校验
 // ============================================================
@@ -993,6 +1000,15 @@ pub fn move_chapters_to_work(
                  WHERE id = ?4",
                 params![req.target_work_id, &plan.new_rel, now, plan.chapter_id],
             )?;
+            // 同步迁移该篇目的好本子 / 标记归属作品 ID
+            tx.execute(
+                "UPDATE good_doujins SET work_id = ?1 WHERE chapter_id = ?2",
+                params![req.target_work_id, plan.chapter_id],
+            )?;
+            tx.execute(
+                "UPDATE chapter_flags SET work_id = ?1 WHERE chapter_id = ?2",
+                params![req.target_work_id, plan.chapter_id],
+            )?;
         }
 
         // 若原作品已无任何活跃篇目，合并其标签/收藏后软删
@@ -1325,11 +1341,18 @@ pub fn find_duplicates(conn: &Connection) -> CoreResult<Vec<DuplicateGroup>> {
                 c.rel_path, c.source_type, c.original_title, c.translated_title,
                 COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS display_title,
                 c.page_count, c.read_page, c.is_read, c.last_read_at,
+                c.marked_read_at, c.last_opened_at,
+                CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END AS is_good_doujin,
+                gd.marked_at AS good_doujin_at,
+                CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END AS is_flagged,
+                cf.marked_at AS flagged_at,
                 c.file_size, c.file_mtime, c.updated_at,
                 w.favorite, w.rating, c.content_hash
          FROM chapters c
          JOIN works w ON w.id = c.work_id
-         WHERE c.deleted_at IS NULL AND w.deleted_at IS NULL
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         WHERE c.deleted_at IS NULL AND w.deleted_at IS NULL AND w.hidden_at IS NULL
          ORDER BY c.id ASC",
     )?;
 
@@ -1351,13 +1374,19 @@ pub fn find_duplicates(conn: &Connection) -> CoreResult<Vec<DuplicateGroup>> {
                     read_page: row.get(11)?,
                     is_read: row.get::<_, i64>(12)? != 0,
                     last_read_at: row.get(13)?,
-                    file_size: row.get(14)?,
-                    file_mtime: row.get(15)?,
-                    updated_at: row.get(16)?,
+                    marked_read_at: row.get(14)?,
+                    last_opened_at: row.get(15)?,
+                    is_good_doujin: row.get::<_, i64>(16)? != 0,
+                    good_doujin_at: row.get(17)?,
+                    is_flagged: row.get::<_, i64>(18)? != 0,
+                    flagged_at: row.get(19)?,
+                    file_size: row.get(20)?,
+                    file_mtime: row.get(21)?,
+                    updated_at: row.get(22)?,
                 },
-                work_favorite: row.get::<_, i64>(17)? != 0,
-                work_rating: row.get(18)?,
-                content_hash: row.get(19)?,
+                work_favorite: row.get::<_, i64>(23)? != 0,
+                work_rating: row.get(24)?,
+                content_hash: row.get(25)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1502,10 +1531,28 @@ pub fn merge_duplicates(
                 }
             }
 
-            // 迁移书签至保留篇目
+            // 迁移书签、好本子与标记至保留篇目
             tx.execute(
                 "UPDATE bookmarks SET chapter_id = ?1, updated_at = ?2 WHERE chapter_id = ?3",
                 params![req.keep_chapter_id, now, rloc.chapter_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO good_doujins (chapter_id, work_id, marked_at)
+                 SELECT ?1, ?2, marked_at FROM good_doujins WHERE chapter_id = ?3",
+                params![req.keep_chapter_id, keep_loc.work_id, rloc.chapter_id],
+            )?;
+            tx.execute(
+                "DELETE FROM good_doujins WHERE chapter_id = ?1",
+                [rloc.chapter_id],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO chapter_flags (chapter_id, work_id, marked_at)
+                 SELECT ?1, ?2, marked_at FROM chapter_flags WHERE chapter_id = ?3",
+                params![req.keep_chapter_id, keep_loc.work_id, rloc.chapter_id],
+            )?;
+            tx.execute(
+                "DELETE FROM chapter_flags WHERE chapter_id = ?1",
+                [rloc.chapter_id],
             )?;
 
             // 合并淘汰篇目所属作品的收藏、评分、译名、标签、合集
@@ -1622,6 +1669,162 @@ pub fn merge_duplicates(
     })
 }
 
+// ============================================================
+// 6. 事务化移入系统回收站（作品 & 篇目）
+// ============================================================
+
+pub fn trash_work(db: &Database, work_id: i64) -> CoreResult<TrashResponse> {
+    let (root_path, rel_path, ch_count): (PathBuf, String, usize) = {
+        let conn = db.get_conn()?;
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT r.path, w.rel_path,
+                        (SELECT COUNT(1) FROM chapters c WHERE c.work_id = w.id AND c.deleted_at IS NULL)
+                 FROM works w
+                 JOIN library_roots r ON r.id = w.root_id
+                 WHERE w.id = ?1 AND w.deleted_at IS NULL",
+                [work_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some(r) => (PathBuf::from(r.0), r.1, r.2.max(0) as usize),
+            None => return Err(CoreError::NotFound(format!("未找到作品 id={work_id}"))),
+        }
+    };
+
+    let mut abs_path = root_path;
+    for seg in rel_path.split('/') {
+        if !seg.is_empty() {
+            abs_path.push(seg);
+        }
+    }
+
+    let journal_id = {
+        let conn = db.get_conn()?;
+        begin_journal(
+            &conn,
+            "trash_work",
+            &serde_json::json!({
+                "work_id": work_id,
+                "abs_path": abs_path.display().to_string(),
+            }),
+        )?
+    };
+
+    if let Err(err) = move_to_recycle_bin(&abs_path) {
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "failed", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    let now = now_unix_ms();
+    let db_res: CoreResult<()> = (|| {
+        let mut conn = db.get_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE chapters SET deleted_at = ?1, updated_at = ?1 WHERE work_id = ?2 AND deleted_at IS NULL",
+            params![now, work_id],
+        )?;
+        tx.execute(
+            "UPDATE works SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![now, work_id],
+        )?;
+        tx.execute("DELETE FROM good_doujins WHERE work_id = ?1", [work_id])?;
+        tx.execute("DELETE FROM chapter_flags WHERE work_id = ?1", [work_id])?;
+        finish_journal(&tx, journal_id, "committed", None)?;
+        tx.commit()?;
+        Ok(())
+    })();
+
+    if let Err(err) = db_res {
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "failed", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    Ok(TrashResponse {
+        journal_id,
+        trashed_path: abs_path.display().to_string(),
+        removed_chapters: ch_count,
+    })
+}
+
+pub fn trash_chapter(db: &Database, chapter_id: i64) -> CoreResult<TrashResponse> {
+    let loc = {
+        let conn = db.get_conn()?;
+        queries::get_chapter_disk_location(&conn, chapter_id)?
+    };
+
+    let journal_id = {
+        let conn = db.get_conn()?;
+        begin_journal(
+            &conn,
+            "trash_chapter",
+            &serde_json::json!({
+                "chapter_id": chapter_id,
+                "work_id": loc.work_id,
+                "abs_path": loc.abs_path.display().to_string(),
+            }),
+        )?
+    };
+
+    if let Err(err) = move_to_recycle_bin(&loc.abs_path) {
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "failed", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    let now = now_unix_ms();
+    let db_res: CoreResult<()> = (|| {
+        let mut conn = db.get_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE chapters SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![now, chapter_id],
+        )?;
+        tx.execute("DELETE FROM good_doujins WHERE chapter_id = ?1", [chapter_id])?;
+        tx.execute("DELETE FROM chapter_flags WHERE chapter_id = ?1", [chapter_id])?;
+
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM chapters WHERE work_id = ?1 AND deleted_at IS NULL",
+            [loc.work_id],
+            |r| r.get(0),
+        )?;
+        if remaining == 0 {
+            tx.execute(
+                "UPDATE works SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, loc.work_id],
+            )?;
+        } else if remaining == 1 {
+            tx.execute(
+                "UPDATE works SET is_single_chapter = 1, updated_at = ?1 WHERE id = ?2",
+                params![now, loc.work_id],
+            )?;
+        }
+
+        finish_journal(&tx, journal_id, "committed", None)?;
+        tx.commit()?;
+        Ok(())
+    })();
+
+    if let Err(err) = db_res {
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "failed", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    Ok(TrashResponse {
+        journal_id,
+        trashed_path: loc.abs_path.display().to_string(),
+        removed_chapters: 1,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1681,7 +1884,7 @@ mod tests {
         // 写入进度与中文译名
         {
             let conn = db.get_conn().unwrap();
-            queries::update_chapter_progress(&conn, ch_id, 1, Some(true)).unwrap();
+            queries::update_chapter_progress(&conn, ch_id, 1, Some(true), None).unwrap();
             queries::patch_work(
                 &conn,
                 work_id,

@@ -41,6 +41,7 @@ export interface LibraryRootItem {
   last_scan_at: number | null;
   work_count: number;
   chapter_count: number;
+  nested_under_root_id: number | null;
 }
 
 export interface ScanReport {
@@ -60,13 +61,20 @@ export interface ScanStatus {
   last_error: string | null;
 }
 
-export type ReadStatusFilter = "all" | "unread" | "reading" | "read";
+export type ReadStatusFilter = "all" | "remaining" | "in_progress" | "finished";
+export type MarkFilterMode = "none" | "good_doujin" | "flagged";
+export type SortDirection = "asc" | "desc";
 export type WorkSort =
-  | "updated_desc"
-  | "recent_read_desc"
-  | "title_asc"
-  | "chapters_desc"
-  | "rating_desc";
+  | "updated"
+  | "last_opened"
+  | "last_read"
+  | "finished_at"
+  | "good_doujin_at"
+  | "flagged_at"
+  | "title"
+  | "chapters";
+
+export type RandomPoolKind = "filtered" | "good_doujin" | "in_work";
 
 export type TagNamespace = "artist" | "circle" | "parody" | "genre" | "custom";
 
@@ -89,6 +97,7 @@ export interface CollectionItem {
 export interface WorksQueryParams {
   q?: string;
   status?: ReadStatusFilter;
+  mark_mode?: MarkFilterMode;
   favorite_only?: boolean;
   root_id?: number;
   artist?: string;
@@ -96,15 +105,18 @@ export interface WorksQueryParams {
   collection_id?: number;
   min_rating?: number;
   sort?: WorkSort;
+  sort_dir?: SortDirection;
   limit?: number;
   offset?: number;
 }
 
 export interface FilterCounts {
   all: number;
-  unread: number;
-  reading: number;
-  read: number;
+  remaining: number;
+  in_progress: number;
+  finished: number;
+  good_doujin: number;
+  flagged: number;
   favorite: number;
 }
 
@@ -126,8 +138,15 @@ export interface WorkSummary {
   chapter_count: number;
   read_chapter_count: number;
   unread_count: number;
-  read_status: "unread" | "reading" | "read";
+  good_doujin_count: number;
+  flagged_count: number;
+  read_status: "unread" | "in_progress" | "finished";
   last_read_at: number | null;
+  last_opened_at: number | null;
+  finished_at: number | null;
+  good_doujin_at: number | null;
+  flagged_at: number | null;
+  hidden_at: number | null;
   first_chapter_id: number;
   resume_chapter_id: number;
   cover_version: number;
@@ -138,6 +157,17 @@ export interface WorksListResponse {
   items: WorkSummary[];
   total: number;
   counts: FilterCounts;
+  latest_opened_work_id: number | null;
+}
+
+export interface HiddenWorkItem {
+  id: number;
+  root_id: number;
+  root_name: string;
+  rel_path: string;
+  display_title: string;
+  chapter_count: number;
+  hidden_at: number;
 }
 
 export interface ChapterItem {
@@ -155,6 +185,12 @@ export interface ChapterItem {
   read_page: number;
   is_read: boolean;
   last_read_at: number | null;
+  marked_read_at: number | null;
+  last_opened_at: number | null;
+  is_good_doujin: boolean;
+  good_doujin_at: number | null;
+  is_flagged: boolean;
+  flagged_at: number | null;
   file_size: number;
   file_mtime: number;
   updated_at: number;
@@ -204,12 +240,15 @@ export interface ChapterPagesResponse {
   work_reading_mode: ReadingMode;
   work_spread_offset: number;
   work_favorite: boolean;
+  work_chapters: ChapterItem[];
   pages: PageDimension[];
 }
 
 export interface RandomPickRequest {
+  pool?: RandomPoolKind;
   q?: string;
   status?: ReadStatusFilter;
+  mark_mode?: MarkFilterMode;
   favorite_only?: boolean;
   root_id?: number;
   artist?: string;
@@ -222,6 +261,7 @@ export interface RandomPickRequest {
 }
 
 export interface RandomPickResponse {
+  pool: RandomPoolKind;
   work_id: number;
   chapter_id: number;
   work_title: string;
@@ -230,6 +270,12 @@ export interface RandomPickResponse {
   page_count: number;
   cooldown_reset: boolean;
   candidate_works: number;
+}
+
+export interface TrashResponse {
+  journal_id: number;
+  trashed_path: string;
+  removed_chapters: number;
 }
 
 export interface TranslationImportReport {
@@ -363,6 +409,9 @@ function buildWorksQueryString(params: WorksQueryParams): string {
   const qs = new URLSearchParams();
   if (params.q && params.q.trim()) qs.set("q", params.q.trim());
   if (params.status && params.status !== "all") qs.set("status", params.status);
+  if (params.mark_mode && params.mark_mode !== "none") {
+    qs.set("mark_mode", params.mark_mode);
+  }
   if (params.favorite_only) qs.set("favorite_only", "true");
   if (params.root_id !== undefined) qs.set("root_id", String(params.root_id));
   if (params.artist) qs.set("artist", params.artist);
@@ -374,6 +423,7 @@ function buildWorksQueryString(params: WorksQueryParams): string {
     qs.set("min_rating", String(params.min_rating));
   }
   if (params.sort) qs.set("sort", params.sort);
+  if (params.sort_dir) qs.set("sort_dir", params.sort_dir);
   if (params.limit !== undefined) qs.set("limit", String(params.limit));
   if (params.offset !== undefined) qs.set("offset", String(params.offset));
   const str = qs.toString();
@@ -465,6 +515,82 @@ export function fetchWorks(
 
 export function fetchWorkDetail(workId: number): Promise<WorkDetailResponse> {
   return apiRequest(`/api/v1/works/${workId}`);
+}
+
+export function fetchHiddenWorks(): Promise<HiddenWorkItem[]> {
+  return apiRequest("/api/v1/works/hidden");
+}
+
+export function setWorkHidden(
+  workId: number,
+  hidden: boolean,
+): Promise<{ work_id: number; hidden: boolean }> {
+  return apiRequest(`/api/v1/works/${workId}/hide`, {
+    method: "POST",
+    body: JSON.stringify({ hidden }),
+  });
+}
+
+export function setWorkReadState(
+  workId: number,
+  isRead: boolean,
+): Promise<WorkDetailResponse> {
+  return apiRequest(`/api/v1/works/${workId}/read-state`, {
+    method: "POST",
+    body: JSON.stringify({ is_read: isRead }),
+  });
+}
+
+export function setWorkGoodDoujin(
+  workId: number,
+  active: boolean,
+): Promise<WorkDetailResponse> {
+  return apiRequest(`/api/v1/works/${workId}/good-doujin`, {
+    method: "POST",
+    body: JSON.stringify({ active }),
+  });
+}
+
+export function setWorkFlag(
+  workId: number,
+  active: boolean,
+): Promise<WorkDetailResponse> {
+  return apiRequest(`/api/v1/works/${workId}/flag`, {
+    method: "POST",
+    body: JSON.stringify({ active }),
+  });
+}
+
+export function setChapterGoodDoujin(
+  chapterId: number,
+  active: boolean,
+): Promise<ChapterItem> {
+  return apiRequest(`/api/v1/chapters/${chapterId}/good-doujin`, {
+    method: "POST",
+    body: JSON.stringify({ active }),
+  });
+}
+
+export function setChapterFlag(
+  chapterId: number,
+  active: boolean,
+): Promise<ChapterItem> {
+  return apiRequest(`/api/v1/chapters/${chapterId}/flag`, {
+    method: "POST",
+    body: JSON.stringify({ active }),
+  });
+}
+
+export function trashWork(workId: number): Promise<TrashResponse> {
+  return apiRequest(`/api/v1/ops/works/${workId}/trash`, {
+    method: "POST",
+  });
+}
+
+export function trashChapter(chapterId: number): Promise<TrashResponse> {
+  return apiRequest(`/api/v1/ops/chapters/${chapterId}/trash`, {
+    method: "POST",
+  });
 }
 
 export function patchWork(
@@ -752,16 +878,25 @@ export function fetchChapterPages(
   return apiRequest(`/api/v1/chapters/${chapterId}/pages`);
 }
 
+export function openChapter(chapterId: number): Promise<ChapterItem> {
+  return apiRequest(`/api/v1/chapters/${chapterId}/open`, {
+    method: "POST",
+  });
+}
+
 export function updateChapterProgress(
   chapterId: number,
   readPage: number,
-  isRead?: boolean,
+  options?: { isRead?: boolean; completed?: boolean },
 ): Promise<ChapterItem> {
   return apiRequest(`/api/v1/chapters/${chapterId}/progress`, {
     method: "POST",
     body: JSON.stringify({
       read_page: readPage,
-      ...(isRead !== undefined ? { is_read: isRead } : {}),
+      ...(options?.isRead !== undefined ? { is_read: options.isRead } : {}),
+      ...(options?.completed !== undefined
+        ? { completed: options.completed }
+        : {}),
     }),
   });
 }

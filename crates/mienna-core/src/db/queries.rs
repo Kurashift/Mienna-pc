@@ -15,7 +15,20 @@ use crate::{
 };
 
 const RANDOM_COOLDOWN_WINDOW_MS: i64 = 60 * 60 * 1000; // 1 小时
-const RANDOM_COOLDOWN_MAX_ENTRIES: i64 = 10;
+const RANDOM_COOLDOWN_MAX_ENTRIES: i64 = 50; // 对齐 Mihon Vienna：作品级 50 部冷却上限
+
+const CHAPTER_SELECT_COLUMNS: &str = "
+    c.id, c.sync_uid, c.work_id, w.root_id,
+    COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS work_title,
+    c.rel_path, c.source_type, c.original_title, c.translated_title,
+    COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS display_title,
+    c.page_count, c.read_page, c.is_read, c.last_read_at,
+    c.marked_read_at, c.last_opened_at,
+    CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END AS is_good_doujin,
+    gd.marked_at AS good_doujin_at,
+    CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END AS is_flagged,
+    cf.marked_at AS flagged_at,
+    c.file_size, c.file_mtime, c.updated_at";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryRootItem {
@@ -26,27 +39,65 @@ pub struct LibraryRootItem {
     pub last_scan_at: Option<i64>,
     pub work_count: i64,
     pub chapter_count: i64,
+    pub nested_under_root_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ReadStatusFilter {
     #[default]
     All,
-    Unread,
-    Reading,
-    Read,
+    #[serde(alias = "unread")]
+    Remaining,
+    #[serde(alias = "reading")]
+    InProgress,
+    #[serde(alias = "read")]
+    Finished,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkFilterMode {
+    #[default]
+    None,
+    GoodDoujin,
+    Flagged,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortDirection {
+    Asc,
+    Desc,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkSort {
     #[default]
-    UpdatedDesc,
-    RecentReadDesc,
-    TitleAsc,
-    ChaptersDesc,
-    RatingDesc,
+    #[serde(alias = "updated_desc")]
+    Updated,
+    LastOpened,
+    #[serde(alias = "recent_read_desc")]
+    LastRead,
+    FinishedAt,
+    GoodDoujinAt,
+    FlaggedAt,
+    #[serde(alias = "title_asc")]
+    Title,
+    #[serde(alias = "chapters_desc")]
+    Chapters,
+    #[serde(alias = "rating_desc")]
+    Rating,
+}
+
+impl WorkSort {
+    pub fn default_direction(self) -> SortDirection {
+        match self {
+            WorkSort::Title => SortDirection::Asc,
+            _ => SortDirection::Desc,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -54,6 +105,8 @@ pub struct WorksQuery {
     pub q: Option<String>,
     #[serde(default)]
     pub status: ReadStatusFilter,
+    #[serde(default)]
+    pub mark_mode: MarkFilterMode,
     #[serde(default)]
     pub favorite_only: bool,
     pub root_id: Option<i64>,
@@ -63,6 +116,7 @@ pub struct WorksQuery {
     pub min_rating: Option<f64>,
     #[serde(default)]
     pub sort: WorkSort,
+    pub sort_dir: Option<SortDirection>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -89,9 +143,11 @@ pub struct CollectionItem {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct FilterCounts {
     pub all: i64,
-    pub unread: i64,
-    pub reading: i64,
-    pub read: i64,
+    pub remaining: i64,
+    pub in_progress: i64,
+    pub finished: i64,
+    pub good_doujin: i64,
+    pub flagged: i64,
     pub favorite: i64,
 }
 
@@ -114,8 +170,15 @@ pub struct WorkSummary {
     pub chapter_count: i64,
     pub read_chapter_count: i64,
     pub unread_count: i64,
+    pub good_doujin_count: i64,
+    pub flagged_count: i64,
     pub read_status: String,
     pub last_read_at: Option<i64>,
+    pub last_opened_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub good_doujin_at: Option<i64>,
+    pub flagged_at: Option<i64>,
+    pub hidden_at: Option<i64>,
     pub first_chapter_id: i64,
     pub resume_chapter_id: i64,
     pub cover_version: i64,
@@ -127,6 +190,7 @@ pub struct WorksListResponse {
     pub items: Vec<WorkSummary>,
     pub total: i64,
     pub counts: FilterCounts,
+    pub latest_opened_work_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -145,6 +209,12 @@ pub struct ChapterItem {
     pub read_page: i64,
     pub is_read: bool,
     pub last_read_at: Option<i64>,
+    pub marked_read_at: Option<i64>,
+    pub last_opened_at: Option<i64>,
+    pub is_good_doujin: bool,
+    pub good_doujin_at: Option<i64>,
+    pub is_flagged: bool,
+    pub flagged_at: Option<i64>,
     pub file_size: i64,
     pub file_mtime: i64,
     pub updated_at: i64,
@@ -225,11 +295,24 @@ pub struct ChapterPatchRequest {
     pub translated_title: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RandomPoolKind {
+    #[default]
+    Filtered,
+    GoodDoujin,
+    InWork,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RandomPickRequest {
+    #[serde(default)]
+    pub pool: RandomPoolKind,
     pub q: Option<String>,
     #[serde(default)]
     pub status: ReadStatusFilter,
+    #[serde(default)]
+    pub mark_mode: MarkFilterMode,
     #[serde(default)]
     pub favorite_only: bool,
     pub root_id: Option<i64>,
@@ -244,6 +327,7 @@ pub struct RandomPickRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RandomPickResponse {
+    pub pool: RandomPoolKind,
     pub work_id: i64,
     pub chapter_id: i64,
     pub work_title: String,
@@ -254,20 +338,55 @@ pub struct RandomPickResponse {
     pub candidate_works: usize,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HiddenWorkItem {
+    pub id: i64,
+    pub root_id: i64,
+    pub root_name: String,
+    pub rel_path: String,
+    pub display_title: String,
+    pub chapter_count: i64,
+    pub hidden_at: i64,
+}
+
 // ============================================================
 // Library Roots
 // ============================================================
 
+fn normalize_path_for_compare(p: &str) -> String {
+    let clean = strip_windows_verbatim_prefix(p)
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string();
+    #[cfg(target_os = "windows")]
+    {
+        clean.to_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        clean
+    }
+}
+
+fn is_strict_subpath(child: &str, parent: &str) -> bool {
+    let c = normalize_path_for_compare(child);
+    let p = normalize_path_for_compare(parent);
+    if c.len() <= p.len() {
+        return false;
+    }
+    c.starts_with(&p) && c.as_bytes().get(p.len()) == Some(&b'/')
+}
+
 pub fn list_roots(conn: &Connection) -> CoreResult<Vec<LibraryRootItem>> {
     let mut stmt = conn.prepare(
         "SELECT r.id, r.path, r.name, r.watch_enabled, r.last_scan_at,
-                (SELECT COUNT(1) FROM works w WHERE w.root_id = r.id AND w.deleted_at IS NULL) AS work_count,
+                (SELECT COUNT(1) FROM works w WHERE w.root_id = r.id AND w.deleted_at IS NULL AND w.hidden_at IS NULL) AS work_count,
                 (SELECT COUNT(1) FROM chapters c JOIN works w ON w.id = c.work_id
-                 WHERE w.root_id = r.id AND w.deleted_at IS NULL AND c.deleted_at IS NULL) AS chapter_count
+                 WHERE w.root_id = r.id AND w.deleted_at IS NULL AND w.hidden_at IS NULL AND c.deleted_at IS NULL) AS chapter_count
          FROM library_roots r
          ORDER BY r.id ASC",
     )?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map([], |row| {
             Ok(LibraryRootItem {
                 id: row.get(0)?,
@@ -277,9 +396,19 @@ pub fn list_roots(conn: &Connection) -> CoreResult<Vec<LibraryRootItem>> {
                 last_scan_at: row.get(4)?,
                 work_count: row.get(5)?,
                 chapter_count: row.get(6)?,
+                nested_under_root_id: None,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+
+    let snapshot: Vec<(i64, String)> = rows.iter().map(|r| (r.id, r.path.clone())).collect();
+    for item in &mut rows {
+        item.nested_under_root_id = snapshot
+            .iter()
+            .find(|(oid, opath)| *oid != item.id && is_strict_subpath(&item.path, opath))
+            .map(|(oid, _)| *oid);
+    }
+
     Ok(rows)
 }
 
@@ -310,15 +439,25 @@ pub fn create_root(
                 .to_string()
         });
 
-    let existing: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM library_roots WHERE path = ?1",
-            [&clean_path],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if existing.is_some() {
-        return Err(CoreError::Conflict("该书库根目录已存在".to_string()));
+    let existing_roots = list_roots(conn)?;
+    let new_norm = normalize_path_for_compare(&clean_path);
+    for ex in &existing_roots {
+        let ex_norm = normalize_path_for_compare(&ex.path);
+        if ex_norm == new_norm {
+            return Err(CoreError::Conflict("该书库根目录已存在".to_string()));
+        }
+        if is_strict_subpath(&clean_path, &ex.path) {
+            return Err(CoreError::Conflict(format!(
+                "该目录已包含在现有书库根目录「{}」内，无需重复添加子目录",
+                ex.name
+            )));
+        }
+        if is_strict_subpath(&ex.path, &clean_path) {
+            return Err(CoreError::Conflict(format!(
+                "该目录包含已有子根目录「{}」，请先移除重叠子目录后再添加父目录",
+                ex.name
+            )));
+        }
     }
 
     let now = now_unix_ms();
@@ -337,6 +476,7 @@ pub fn create_root(
         last_scan_at: None,
         work_count: 0,
         chapter_count: 0,
+        nested_under_root_id: None,
     })
 }
 
@@ -397,17 +537,37 @@ fn strip_windows_verbatim_prefix(p: &str) -> String {
 
 fn work_scope_cte_and_params(
     query: &WorksQuery,
-    include_favorite_filter: bool,
+    include_mark_and_favorite: bool,
 ) -> (String, Vec<Value>) {
-    let mut clauses = vec!["w.deleted_at IS NULL".to_string()];
+    let mut clauses = vec![
+        "w.deleted_at IS NULL".to_string(),
+        "w.hidden_at IS NULL".to_string(),
+    ];
     let mut bind_values: Vec<Value> = Vec::new();
 
     if let Some(root_id) = query.root_id {
         clauses.push("w.root_id = ?".to_string());
         bind_values.push(Value::Integer(root_id));
     }
-    if include_favorite_filter && query.favorite_only {
-        clauses.push("w.favorite = 1".to_string());
+    if include_mark_and_favorite {
+        if query.favorite_only {
+            clauses.push("w.favorite = 1".to_string());
+        }
+        match query.mark_mode {
+            MarkFilterMode::None => {}
+            MarkFilterMode::GoodDoujin => {
+                clauses.push(
+                    "EXISTS (SELECT 1 FROM good_doujins gd JOIN chapters c_gd ON c_gd.id = gd.chapter_id WHERE gd.work_id = w.id AND c_gd.deleted_at IS NULL)"
+                        .to_string(),
+                );
+            }
+            MarkFilterMode::Flagged => {
+                clauses.push(
+                    "EXISTS (SELECT 1 FROM chapter_flags cf JOIN chapters c_cf ON c_cf.id = cf.chapter_id WHERE cf.work_id = w.id AND c_cf.deleted_at IS NULL)"
+                        .to_string(),
+                );
+            }
+        }
     }
     if let Some(artist) = query.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if artist == "未分类" {
@@ -443,10 +603,11 @@ fn work_scope_cte_and_params(
              OR LOWER(COALESCE(w.artist, '')) LIKE ? \
              OR LOWER(COALESCE(w.circle, '')) LIKE ? \
              OR LOWER(w.rel_path) LIKE ? \
+             OR EXISTS (SELECT 1 FROM chapters c_q WHERE c_q.work_id = w.id AND c_q.deleted_at IS NULL AND (LOWER(c_q.original_title) LIKE ? OR LOWER(COALESCE(c_q.translated_title, '')) LIKE ?)) \
              OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags t ON t.id = wt.tag_id WHERE wt.work_id = w.id AND LOWER(t.name) LIKE ?))"
                 .to_string(),
         );
-        for _ in 0..6 {
+        for _ in 0..8 {
             bind_values.push(Value::Text(pattern.clone()));
         }
     }
@@ -469,24 +630,45 @@ fn work_scope_cte_and_params(
                 w.favorite,
                 w.reading_mode,
                 w.spread_offset,
+                w.hidden_at,
                 w.updated_at,
                 COUNT(c.id) AS chapter_count,
                 SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) AS read_chapter_count,
-                SUM(CASE WHEN c.is_read = 1 OR c.read_page > 0 THEN 1 ELSE 0 END) AS started_chapter_count,
-                MAX(c.last_read_at) AS last_read_at,
+                SUM(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS started_chapter_count,
+                SUM(CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS good_doujin_count,
+                SUM(CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS flagged_count,
+                MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN c.last_read_at ELSE NULL END) AS last_read_at,
+                MAX(COALESCE(c.last_opened_at, c.last_read_at)) AS last_opened_at,
+                CASE
+                    WHEN COUNT(c.id) > 0 AND SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) = COUNT(c.id)
+                    THEN MAX(COALESCE(c.marked_read_at, c.last_read_at, c.updated_at))
+                    ELSE NULL
+                END AS finished_at,
+                MAX(gd.marked_at) AS good_doujin_at,
+                MAX(cf.marked_at) AS flagged_at,
                 (SELECT c1.id FROM chapters c1
                  WHERE c1.work_id = w.id AND c1.deleted_at IS NULL
                  ORDER BY c1.rel_path ASC LIMIT 1) AS first_chapter_id,
                 COALESCE(
                     (SELECT c2.id FROM chapters c2
-                     WHERE c2.work_id = w.id AND c2.deleted_at IS NULL AND c2.last_read_at IS NOT NULL
-                     ORDER BY c2.last_read_at DESC LIMIT 1),
+                     WHERE c2.work_id = w.id AND c2.deleted_at IS NULL AND c2.is_read = 0
+                       AND COALESCE(c2.last_opened_at, c2.last_read_at) IS NOT NULL
+                     ORDER BY COALESCE(c2.last_opened_at, c2.last_read_at) DESC LIMIT 1),
                     (SELECT c3.id FROM chapters c3
-                     WHERE c3.work_id = w.id AND c3.deleted_at IS NULL
-                     ORDER BY c3.rel_path ASC LIMIT 1)
+                     WHERE c3.work_id = w.id AND c3.deleted_at IS NULL AND c3.is_read = 0
+                     ORDER BY c3.rel_path ASC LIMIT 1),
+                    (SELECT c4.id FROM chapters c4
+                     WHERE c4.work_id = w.id AND c4.deleted_at IS NULL
+                       AND COALESCE(c4.last_opened_at, c4.last_read_at) IS NOT NULL
+                     ORDER BY COALESCE(c4.last_opened_at, c4.last_read_at) DESC LIMIT 1),
+                    (SELECT c5.id FROM chapters c5
+                     WHERE c5.work_id = w.id AND c5.deleted_at IS NULL
+                     ORDER BY c5.rel_path ASC LIMIT 1)
                 ) AS resume_chapter_id
             FROM works w
             JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
+            LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
+            LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
             WHERE {where_sql}
             GROUP BY w.id
         ),
@@ -495,9 +677,9 @@ fn work_scope_cte_and_params(
                 sw.*,
                 (sw.chapter_count - sw.read_chapter_count) AS unread_count,
                 CASE
-                    WHEN sw.read_chapter_count = sw.chapter_count THEN 'read'
-                    WHEN sw.started_chapter_count = 0 THEN 'unread'
-                    ELSE 'reading'
+                    WHEN sw.chapter_count > 0 AND sw.read_chapter_count = sw.chapter_count THEN 'finished'
+                    WHEN sw.started_chapter_count > 0 THEN 'in_progress'
+                    ELSE 'unread'
                 END AS read_status
             FROM scoped_works sw
         )"
@@ -526,8 +708,15 @@ fn map_work_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSummary> {
         chapter_count: row.get("chapter_count")?,
         read_chapter_count: row.get("read_chapter_count")?,
         unread_count: row.get("unread_count")?,
+        good_doujin_count: row.get("good_doujin_count")?,
+        flagged_count: row.get("flagged_count")?,
         read_status: row.get("read_status")?,
         last_read_at: row.get("last_read_at")?,
+        last_opened_at: row.get("last_opened_at")?,
+        finished_at: row.get("finished_at")?,
+        good_doujin_at: row.get("good_doujin_at")?,
+        flagged_at: row.get("flagged_at")?,
+        hidden_at: row.get("hidden_at")?,
         first_chapter_id: row.get("first_chapter_id")?,
         resume_chapter_id: row.get("resume_chapter_id")?,
         cover_version: updated_at,
@@ -536,68 +725,111 @@ fn map_work_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSummary> {
 }
 
 pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksListResponse> {
-    // 1) 计数严格与当前范围同源
+    // 1) 状态计数严格与当前标记/搜索/根目录范围同源
     let (cte_counts, params_counts) = work_scope_cte_and_params(query, true);
     let counts_sql = format!(
         "{cte_counts}
          SELECT
             COUNT(1) AS all_cnt,
-            COALESCE(SUM(CASE WHEN read_status = 'unread' THEN 1 ELSE 0 END), 0) AS unread_cnt,
-            COALESCE(SUM(CASE WHEN read_status = 'reading' THEN 1 ELSE 0 END), 0) AS reading_cnt,
-            COALESCE(SUM(CASE WHEN read_status = 'read' THEN 1 ELSE 0 END), 0) AS read_cnt
+            COALESCE(SUM(CASE WHEN read_status != 'finished' THEN 1 ELSE 0 END), 0) AS remaining_cnt,
+            COALESCE(SUM(CASE WHEN read_status = 'in_progress' THEN 1 ELSE 0 END), 0) AS in_progress_cnt,
+            COALESCE(SUM(CASE WHEN read_status = 'finished' THEN 1 ELSE 0 END), 0) AS finished_cnt
          FROM classified"
     );
-    let (all_cnt, unread_cnt, reading_cnt, read_cnt): (i64, i64, i64, i64) = conn.query_row(
-        &counts_sql,
-        params_from_iter(params_counts.iter()),
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    let (all_cnt, remaining_cnt, in_progress_cnt, finished_cnt): (i64, i64, i64, i64) =
+        conn.query_row(
+            &counts_sql,
+            params_from_iter(params_counts.iter()),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+
+    // 2) 好本子 / 标记 / 收藏计数在不含 mark_mode / favorite_only 的同源搜索范围统计
+    let (cte_marks, params_marks) = work_scope_cte_and_params(query, false);
+    let marks_sql = format!(
+        "{cte_marks}
+         SELECT
+            COALESCE(SUM(CASE WHEN good_doujin_count > 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN flagged_count > 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END), 0)
+         FROM classified"
+    );
+    let (gd_cnt, flag_cnt, fav_cnt): (i64, i64, i64) = conn.query_row(
+        &marks_sql,
+        params_from_iter(params_marks.iter()),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
 
-    // 收藏计数在非 favorite_only 限定下的同源范围统计，便于展示收藏角标
-    let (cte_fav, params_fav) = work_scope_cte_and_params(query, false);
-    let fav_sql = format!(
-        "{cte_fav}
-         SELECT COALESCE(SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END), 0)
-         FROM classified"
+    // 3) 最近打开的那部作品 ID（供 Mihon 封面右下角时钟角标）
+    let latest_opened_sql = format!(
+        "{cte_marks}
+         SELECT id FROM classified
+         WHERE last_opened_at IS NOT NULL
+         ORDER BY last_opened_at DESC, id DESC
+         LIMIT 1"
     );
-    let fav_cnt: i64 =
-        conn.query_row(&fav_sql, params_from_iter(params_fav.iter()), |row| row.get(0))?;
+    let latest_opened_work_id: Option<i64> = conn
+        .query_row(
+            &latest_opened_sql,
+            params_from_iter(params_marks.iter()),
+            |row| row.get(0),
+        )
+        .optional()?;
 
     let counts = FilterCounts {
         all: all_cnt,
-        unread: unread_cnt,
-        reading: reading_cnt,
-        read: read_cnt,
+        remaining: remaining_cnt,
+        in_progress: in_progress_cnt,
+        finished: finished_cnt,
+        good_doujin: gd_cnt,
+        flagged: flag_cnt,
         favorite: fav_cnt,
     };
 
     let status_clause = match query.status {
         ReadStatusFilter::All => "",
-        ReadStatusFilter::Unread => "WHERE read_status = 'unread'",
-        ReadStatusFilter::Reading => "WHERE read_status = 'reading'",
-        ReadStatusFilter::Read => "WHERE read_status = 'read'",
+        ReadStatusFilter::Remaining => "WHERE read_status != 'finished'",
+        ReadStatusFilter::InProgress => "WHERE read_status = 'in_progress'",
+        ReadStatusFilter::Finished => "WHERE read_status = 'finished'",
     };
 
     let total = match query.status {
         ReadStatusFilter::All => counts.all,
-        ReadStatusFilter::Unread => counts.unread,
-        ReadStatusFilter::Reading => counts.reading,
-        ReadStatusFilter::Read => counts.read,
+        ReadStatusFilter::Remaining => counts.remaining,
+        ReadStatusFilter::InProgress => counts.in_progress,
+        ReadStatusFilter::Finished => counts.finished,
+    };
+
+    let dir = query.sort_dir.unwrap_or_else(|| query.sort.default_direction());
+    let dir_sql = match dir {
+        SortDirection::Asc => "ASC",
+        SortDirection::Desc => "DESC",
     };
 
     let order_clause = match query.sort {
-        WorkSort::UpdatedDesc => "ORDER BY updated_at DESC, id DESC",
-        WorkSort::RecentReadDesc => {
-            "ORDER BY CASE WHEN last_read_at IS NULL THEN 1 ELSE 0 END, last_read_at DESC, updated_at DESC"
-        }
-        WorkSort::TitleAsc => "ORDER BY LOWER(display_title) ASC, id ASC",
-        WorkSort::ChaptersDesc => "ORDER BY chapter_count DESC, updated_at DESC",
-        WorkSort::RatingDesc => {
-            "ORDER BY CASE WHEN rating IS NULL THEN 1 ELSE 0 END, rating DESC, updated_at DESC"
-        }
+        WorkSort::Updated => format!("ORDER BY updated_at {dir_sql}, id {dir_sql}"),
+        WorkSort::LastOpened => format!(
+            "ORDER BY CASE WHEN last_opened_at IS NULL THEN 1 ELSE 0 END, last_opened_at {dir_sql}, updated_at DESC"
+        ),
+        WorkSort::LastRead => format!(
+            "ORDER BY CASE WHEN last_read_at IS NULL THEN 1 ELSE 0 END, last_read_at {dir_sql}, updated_at DESC"
+        ),
+        WorkSort::FinishedAt => format!(
+            "ORDER BY CASE WHEN finished_at IS NULL THEN 1 ELSE 0 END, finished_at {dir_sql}, updated_at DESC"
+        ),
+        WorkSort::GoodDoujinAt => format!(
+            "ORDER BY CASE WHEN good_doujin_at IS NULL THEN 1 ELSE 0 END, good_doujin_at {dir_sql}, updated_at DESC"
+        ),
+        WorkSort::FlaggedAt => format!(
+            "ORDER BY CASE WHEN flagged_at IS NULL THEN 1 ELSE 0 END, flagged_at {dir_sql}, updated_at DESC"
+        ),
+        WorkSort::Title => format!("ORDER BY LOWER(display_title) {dir_sql}, id ASC"),
+        WorkSort::Chapters => format!("ORDER BY chapter_count {dir_sql}, LOWER(display_title) ASC"),
+        WorkSort::Rating => format!(
+            "ORDER BY CASE WHEN rating IS NULL THEN 1 ELSE 0 END, rating {dir_sql}, updated_at DESC"
+        ),
     };
 
-    let limit = query.limit.unwrap_or(500).min(2000) as i64;
+    let limit = query.limit.unwrap_or(1000).min(5000) as i64;
     let offset = query.offset.unwrap_or(0) as i64;
 
     let mut list_params = params_counts;
@@ -621,6 +853,7 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
         items,
         total,
         counts,
+        latest_opened_work_id,
     })
 }
 
@@ -641,24 +874,45 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
             w.favorite,
             w.reading_mode,
             w.spread_offset,
+            w.hidden_at,
             w.updated_at,
             COUNT(c.id) AS chapter_count,
             SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) AS read_chapter_count,
-            SUM(CASE WHEN c.is_read = 1 OR c.read_page > 0 THEN 1 ELSE 0 END) AS started_chapter_count,
-            MAX(c.last_read_at) AS last_read_at,
+            SUM(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS started_chapter_count,
+            SUM(CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS good_doujin_count,
+            SUM(CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS flagged_count,
+            MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN c.last_read_at ELSE NULL END) AS last_read_at,
+            MAX(COALESCE(c.last_opened_at, c.last_read_at)) AS last_opened_at,
+            CASE
+                WHEN COUNT(c.id) > 0 AND SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) = COUNT(c.id)
+                THEN MAX(COALESCE(c.marked_read_at, c.last_read_at, c.updated_at))
+                ELSE NULL
+            END AS finished_at,
+            MAX(gd.marked_at) AS good_doujin_at,
+            MAX(cf.marked_at) AS flagged_at,
             (SELECT c1.id FROM chapters c1
              WHERE c1.work_id = w.id AND c1.deleted_at IS NULL
              ORDER BY c1.rel_path ASC LIMIT 1) AS first_chapter_id,
             COALESCE(
                 (SELECT c2.id FROM chapters c2
-                 WHERE c2.work_id = w.id AND c2.deleted_at IS NULL AND c2.last_read_at IS NOT NULL
-                 ORDER BY c2.last_read_at DESC LIMIT 1),
+                 WHERE c2.work_id = w.id AND c2.deleted_at IS NULL AND c2.is_read = 0
+                   AND COALESCE(c2.last_opened_at, c2.last_read_at) IS NOT NULL
+                 ORDER BY COALESCE(c2.last_opened_at, c2.last_read_at) DESC LIMIT 1),
                 (SELECT c3.id FROM chapters c3
-                 WHERE c3.work_id = w.id AND c3.deleted_at IS NULL
-                 ORDER BY c3.rel_path ASC LIMIT 1)
+                 WHERE c3.work_id = w.id AND c3.deleted_at IS NULL AND c3.is_read = 0
+                 ORDER BY c3.rel_path ASC LIMIT 1),
+                (SELECT c4.id FROM chapters c4
+                 WHERE c4.work_id = w.id AND c4.deleted_at IS NULL
+                   AND COALESCE(c4.last_opened_at, c4.last_read_at) IS NOT NULL
+                 ORDER BY COALESCE(c4.last_opened_at, c4.last_read_at) DESC LIMIT 1),
+                (SELECT c5.id FROM chapters c5
+                 WHERE c5.work_id = w.id AND c5.deleted_at IS NULL
+                 ORDER BY c5.rel_path ASC LIMIT 1)
             ) AS resume_chapter_id
         FROM works w
         JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
+        LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
+        LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
         WHERE w.id = ?1 AND w.deleted_at IS NULL
         GROUP BY w.id
     )
@@ -666,9 +920,9 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
         sw.*,
         (sw.chapter_count - sw.read_chapter_count) AS unread_count,
         CASE
-            WHEN sw.read_chapter_count = sw.chapter_count THEN 'read'
-            WHEN sw.started_chapter_count = 0 THEN 'unread'
-            ELSE 'reading'
+            WHEN sw.chapter_count > 0 AND sw.read_chapter_count = sw.chapter_count THEN 'finished'
+            WHEN sw.started_chapter_count > 0 THEN 'in_progress'
+            ELSE 'unread'
         END AS read_status
     FROM scoped_works sw";
 
@@ -696,17 +950,15 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
 }
 
 pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec<ChapterItem>> {
-    let mut stmt = conn.prepare(
-        "SELECT c.id, c.sync_uid, c.work_id, w.root_id,
-                COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS work_title,
-                c.rel_path, c.source_type, c.original_title, c.translated_title,
-                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS display_title,
-                c.page_count, c.read_page, c.is_read, c.last_read_at,
-                c.file_size, c.file_mtime, c.updated_at
+    let sql = format!(
+        "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
-         WHERE c.work_id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL",
-    )?;
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         WHERE c.work_id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let mut chapters = stmt
         .query_map([work_id], map_chapter_row)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -730,16 +982,37 @@ fn map_chapter_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChapterItem> {
         read_page: row.get("read_page")?,
         is_read: row.get::<_, i64>("is_read")? != 0,
         last_read_at: row.get("last_read_at")?,
+        marked_read_at: row.get("marked_read_at")?,
+        last_opened_at: row.get("last_opened_at")?,
+        is_good_doujin: row.get::<_, i64>("is_good_doujin")? != 0,
+        good_doujin_at: row.get("good_doujin_at")?,
+        is_flagged: row.get::<_, i64>("is_flagged")? != 0,
+        flagged_at: row.get("flagged_at")?,
         file_size: row.get("file_size")?,
         file_mtime: row.get("file_mtime")?,
         updated_at: row.get("updated_at")?,
     })
 }
 
+pub fn get_chapter_item(conn: &Connection, chapter_id: i64) -> CoreResult<ChapterItem> {
+    let sql = format!(
+        "SELECT {CHAPTER_SELECT_COLUMNS}
+         FROM chapters c
+         JOIN works w ON w.id = c.work_id
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         WHERE c.id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL"
+    );
+    conn.query_row(&sql, [chapter_id], map_chapter_row)
+        .optional()?
+        .ok_or_else(|| CoreError::NotFound(format!("未找到篇目 id={chapter_id}")))
+}
+
 pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<ChaptersListResponse> {
     let mut clauses = vec![
         "c.deleted_at IS NULL".to_string(),
         "w.deleted_at IS NULL".to_string(),
+        "w.hidden_at IS NULL".to_string(),
     ];
     let mut params_vec: Vec<Value> = Vec::new();
 
@@ -749,6 +1022,11 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
     }
     if query.favorite_only {
         clauses.push("w.favorite = 1".to_string());
+    }
+    match query.mark_mode {
+        MarkFilterMode::None => {}
+        MarkFilterMode::GoodDoujin => clauses.push("gd.chapter_id IS NOT NULL".to_string()),
+        MarkFilterMode::Flagged => clauses.push("cf.chapter_id IS NOT NULL".to_string()),
     }
     if let Some(artist) = query.artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         if artist == "未分类" {
@@ -794,19 +1072,16 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
     let where_sql = clauses.join(" AND ");
     let base_cte = format!(
         "WITH scoped_chapters AS (
-            SELECT c.id, c.sync_uid, c.work_id, w.root_id,
-                   COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS work_title,
-                   c.rel_path, c.source_type, c.original_title, c.translated_title,
-                   COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS display_title,
-                   c.page_count, c.read_page, c.is_read, c.last_read_at,
-                   c.file_size, c.file_mtime, c.updated_at, w.favorite,
+            SELECT {CHAPTER_SELECT_COLUMNS}, w.favorite,
                    CASE
-                       WHEN c.is_read = 1 THEN 'read'
-                       WHEN c.read_page > 0 THEN 'reading'
+                       WHEN c.is_read = 1 THEN 'finished'
+                       WHEN c.read_page >= 2 THEN 'in_progress'
                        ELSE 'unread'
                    END AS read_status
             FROM chapters c
             JOIN works w ON w.id = c.work_id
+            LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
+            LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
             WHERE {where_sql}
         )"
     );
@@ -815,55 +1090,70 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
         "{base_cte}
          SELECT
             COUNT(1),
-            COALESCE(SUM(CASE WHEN read_status = 'unread' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN read_status = 'reading' THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN read_status = 'read' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN read_status != 'finished' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN read_status = 'in_progress' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN read_status = 'finished' THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN is_good_doujin = 1 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN is_flagged = 1 THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END), 0)
          FROM scoped_chapters"
     );
-    let (all_c, unread_c, reading_c, read_c, fav_c): (i64, i64, i64, i64, i64) = conn.query_row(
-        &counts_sql,
-        params_from_iter(params_vec.iter()),
-        |row| {
+    let (all_c, rem_c, prog_c, fin_c, gd_c, flag_c, fav_c): (i64, i64, i64, i64, i64, i64, i64) =
+        conn.query_row(&counts_sql, params_from_iter(params_vec.iter()), |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
                 row.get(2)?,
                 row.get(3)?,
                 row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
             ))
-        },
-    )?;
+        })?;
 
     let counts = FilterCounts {
         all: all_c,
-        unread: unread_c,
-        reading: reading_c,
-        read: read_c,
+        remaining: rem_c,
+        in_progress: prog_c,
+        finished: fin_c,
+        good_doujin: gd_c,
+        flagged: flag_c,
         favorite: fav_c,
     };
 
     let status_clause = match query.status {
         ReadStatusFilter::All => "",
-        ReadStatusFilter::Unread => "WHERE read_status = 'unread'",
-        ReadStatusFilter::Reading => "WHERE read_status = 'reading'",
-        ReadStatusFilter::Read => "WHERE read_status = 'read'",
+        ReadStatusFilter::Remaining => "WHERE read_status != 'finished'",
+        ReadStatusFilter::InProgress => "WHERE read_status = 'in_progress'",
+        ReadStatusFilter::Finished => "WHERE read_status = 'finished'",
     };
     let total = match query.status {
         ReadStatusFilter::All => counts.all,
-        ReadStatusFilter::Unread => counts.unread,
-        ReadStatusFilter::Reading => counts.reading,
-        ReadStatusFilter::Read => counts.read,
+        ReadStatusFilter::Remaining => counts.remaining,
+        ReadStatusFilter::InProgress => counts.in_progress,
+        ReadStatusFilter::Finished => counts.finished,
     };
 
     let order_clause = match query.sort {
-        WorkSort::UpdatedDesc => "ORDER BY updated_at DESC, id DESC",
-        WorkSort::RecentReadDesc => {
+        WorkSort::Updated => "ORDER BY updated_at DESC, id DESC",
+        WorkSort::LastOpened => {
+            "ORDER BY CASE WHEN last_opened_at IS NULL THEN 1 ELSE 0 END, last_opened_at DESC, updated_at DESC"
+        }
+        WorkSort::LastRead => {
             "ORDER BY CASE WHEN last_read_at IS NULL THEN 1 ELSE 0 END, last_read_at DESC, updated_at DESC"
         }
-        WorkSort::TitleAsc => "ORDER BY LOWER(display_title) ASC, id ASC",
-        WorkSort::ChaptersDesc => "ORDER BY page_count DESC, updated_at DESC",
-        WorkSort::RatingDesc => "ORDER BY updated_at DESC, id DESC",
+        WorkSort::FinishedAt => {
+            "ORDER BY CASE WHEN marked_read_at IS NULL THEN 1 ELSE 0 END, marked_read_at DESC, updated_at DESC"
+        }
+        WorkSort::GoodDoujinAt => {
+            "ORDER BY CASE WHEN good_doujin_at IS NULL THEN 1 ELSE 0 END, good_doujin_at DESC, updated_at DESC"
+        }
+        WorkSort::FlaggedAt => {
+            "ORDER BY CASE WHEN flagged_at IS NULL THEN 1 ELSE 0 END, flagged_at DESC, updated_at DESC"
+        }
+        WorkSort::Title => "ORDER BY LOWER(display_title) ASC, id ASC",
+        WorkSort::Chapters => "ORDER BY page_count DESC, updated_at DESC",
+        WorkSort::Rating => "ORDER BY updated_at DESC, id DESC",
     };
 
     let limit = query.limit.unwrap_or(500).min(2000) as i64;
@@ -902,7 +1192,7 @@ pub fn list_authors(conn: &Connection) -> CoreResult<Vec<AuthorGroupItem>> {
             MAX(w.updated_at) AS cover_version
          FROM works w
          JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
-         WHERE w.deleted_at IS NULL
+         WHERE w.deleted_at IS NULL AND w.hidden_at IS NULL
          GROUP BY author_name
          ORDER BY chapter_count DESC, LOWER(author_name) ASC",
     )?;
@@ -923,19 +1213,18 @@ pub fn list_authors(conn: &Connection) -> CoreResult<Vec<AuthorGroupItem>> {
 }
 
 pub fn list_history(conn: &Connection, limit: usize) -> CoreResult<Vec<ChapterItem>> {
-    let mut stmt = conn.prepare(
-        "SELECT c.id, c.sync_uid, c.work_id, w.root_id,
-                COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS work_title,
-                c.rel_path, c.source_type, c.original_title, c.translated_title,
-                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS display_title,
-                c.page_count, c.read_page, c.is_read, c.last_read_at,
-                c.file_size, c.file_mtime, c.updated_at
+    let sql = format!(
+        "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
-         WHERE c.deleted_at IS NULL AND w.deleted_at IS NULL AND c.last_read_at IS NOT NULL
-         ORDER BY c.last_read_at DESC
-         LIMIT ?1",
-    )?;
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         WHERE c.deleted_at IS NULL AND w.deleted_at IS NULL AND w.hidden_at IS NULL
+           AND COALESCE(c.last_opened_at, c.last_read_at) IS NOT NULL
+         ORDER BY COALESCE(c.last_opened_at, c.last_read_at) DESC
+         LIMIT ?1"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
         .query_map([limit.min(500) as i64], map_chapter_row)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -958,17 +1247,15 @@ pub fn browse_directory_tree(
 
     let clean_prefix = prefix.trim().trim_matches('/').replace('\\', "/");
 
-    let mut stmt = conn.prepare(
-        "SELECT c.id, c.sync_uid, c.work_id, w.root_id,
-                COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS work_title,
-                c.rel_path, c.source_type, c.original_title, c.translated_title,
-                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS display_title,
-                c.page_count, c.read_page, c.is_read, c.last_read_at,
-                c.file_size, c.file_mtime, c.updated_at
+    let sql = format!(
+        "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
-         WHERE w.root_id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL",
-    )?;
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         WHERE w.root_id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL AND w.hidden_at IS NULL"
+    );
+    let mut stmt = conn.prepare(&sql)?;
     let all_chapters = stmt
         .query_map([root_id], map_chapter_row)?
         .collect::<Result<Vec<_>, _>>()?;
@@ -976,7 +1263,7 @@ pub fn browse_directory_tree(
     let mut work_path_to_id: HashMap<String, i64> = HashMap::new();
     {
         let mut wstmt = conn.prepare(
-            "SELECT rel_path, id FROM works WHERE root_id = ?1 AND deleted_at IS NULL",
+            "SELECT rel_path, id FROM works WHERE root_id = ?1 AND deleted_at IS NULL AND hidden_at IS NULL",
         )?;
         let rows = wstmt.query_map([root_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
         for pair in rows.flatten() {
@@ -1142,20 +1429,7 @@ pub fn patch_chapter(
         )?;
     }
 
-    let item = conn.query_row(
-        "SELECT c.id, c.sync_uid, c.work_id, w.root_id,
-                COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS work_title,
-                c.rel_path, c.source_type, c.original_title, c.translated_title,
-                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS display_title,
-                c.page_count, c.read_page, c.is_read, c.last_read_at,
-                c.file_size, c.file_mtime, c.updated_at
-         FROM chapters c
-         JOIN works w ON w.id = c.work_id
-         WHERE c.id = ?1",
-        [chapter_id],
-        map_chapter_row,
-    )?;
-    Ok(item)
+    get_chapter_item(conn, chapter_id)
 }
 
 // ============================================================
@@ -1184,7 +1458,7 @@ pub fn list_tags(
                 COUNT(DISTINCT w.id) AS work_count
          FROM tags t
          LEFT JOIN work_tags wt ON wt.tag_id = t.id
-         LEFT JOIN works w ON w.id = wt.work_id AND w.deleted_at IS NULL
+         LEFT JOIN works w ON w.id = wt.work_id AND w.deleted_at IS NULL AND w.hidden_at IS NULL
          WHERE {}
          GROUP BY t.id
          HAVING work_count > 0
@@ -1311,7 +1585,7 @@ pub fn list_collections(conn: &Connection) -> CoreResult<Vec<CollectionItem>> {
                 COUNT(DISTINCT w.id) AS work_count
          FROM collections c
          LEFT JOIN collection_items ci ON ci.collection_id = c.id
-         LEFT JOIN works w ON w.id = ci.work_id AND w.deleted_at IS NULL
+         LEFT JOIN works w ON w.id = ci.work_id AND w.deleted_at IS NULL AND w.hidden_at IS NULL
          WHERE c.deleted_at IS NULL
          GROUP BY c.id
          ORDER BY c.sort_order ASC, c.id ASC",
@@ -1577,71 +1851,333 @@ pub fn save_page_meta_cache(
     Ok(())
 }
 
+/// 记录篇目被阅读器打开（仅刷新 `last_opened_at`，绝不误改 `is_read` / `read_page` / `在看`）。
+pub fn touch_chapter_opened(conn: &Connection, chapter_id: i64) -> CoreResult<ChapterItem> {
+    let now = now_unix_ms();
+    let affected = conn.execute(
+        "UPDATE chapters SET last_opened_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+        params![now, chapter_id],
+    )?;
+    if affected == 0 {
+        return Err(CoreError::NotFound(format!("未找到篇目 id={chapter_id}")));
+    }
+    get_chapter_item(conn, chapter_id)
+}
+
+/// 严格对齐 Mihon Vienna 的阅读进度与完结口径：
+/// - 后端绝不擅自因为 `read_page + 1 >= page_count` 就自动置 `is_read = 1`；
+/// - 仅当调用方显式声明 `completed == Some(true)` 或手动 `is_read == Some(true)` 时才完结并锁定 `marked_read_at`；
+/// - 已读篇目复读时保留原 `marked_read_at`；
+/// - 仅在 `is_read == 1 || read_page >= 2` 时刷新 `last_read_at`（刚打开第 1~2 页不误进「在看」）。
 pub fn update_chapter_progress(
     conn: &Connection,
     chapter_id: i64,
     read_page: i64,
     is_read: Option<bool>,
+    completed: Option<bool>,
 ) -> CoreResult<ChapterItem> {
-    let page_count: i64 = conn
+    let (page_count, current_is_read): (i64, bool) = conn
         .query_row(
-            "SELECT page_count FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT page_count, is_read FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
             [chapter_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
         )
         .optional()?
         .ok_or_else(|| CoreError::NotFound(format!("未找到篇目 id={chapter_id}")))?;
 
-    let clamped_page = read_page.max(0);
-    let computed_is_read = is_read.unwrap_or_else(|| page_count > 0 && clamped_page + 1 >= page_count);
+    let max_idx = if page_count > 0 { page_count - 1 } else { read_page.max(0) };
+    let clamped_page = read_page.max(0).min(max_idx);
     let now = now_unix_ms();
 
-    conn.execute(
-        "UPDATE chapters
-         SET read_page = ?1,
-             is_read = CASE WHEN ?2 = 1 THEN 1 ELSE is_read END,
-             last_read_at = ?3,
-             updated_at = ?3
-         WHERE id = ?4",
-        params![clamped_page, i64::from(computed_is_read), now, chapter_id],
-    )?;
-    // 若显式传入 is_read = Some(false)，允许用户重置未读状态
     if is_read == Some(false) {
-        conn.execute(
-            "UPDATE chapters SET is_read = 0, updated_at = ?1 WHERE id = ?2",
-            params![now, chapter_id],
-        )?;
+        // 显式标为未读：清空已读状态与完成时间戳；若页码归零同时清空 last_read_at
+        if clamped_page == 0 {
+            conn.execute(
+                "UPDATE chapters
+                 SET read_page = 0,
+                     is_read = 0,
+                     marked_read_at = NULL,
+                     last_read_at = NULL,
+                     updated_at = ?1
+                 WHERE id = ?2",
+                params![now, chapter_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE chapters
+                 SET read_page = ?1,
+                     is_read = 0,
+                     marked_read_at = NULL,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![clamped_page, now, chapter_id],
+            )?;
+        }
+    } else {
+        let should_complete = is_read == Some(true) || completed == Some(true);
+        if should_complete {
+            let final_page = if page_count > 0 { page_count - 1 } else { clamped_page };
+            conn.execute(
+                "UPDATE chapters
+                 SET read_page = ?1,
+                     is_read = 1,
+                     marked_read_at = COALESCE(marked_read_at, ?2),
+                     last_read_at = ?2,
+                     last_opened_at = ?2,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![final_page, now, chapter_id],
+            )?;
+        } else if current_is_read {
+            // 已读篇目复读：保留原 marked_read_at 与 is_read = 1
+            conn.execute(
+                "UPDATE chapters
+                 SET read_page = ?1,
+                     last_opened_at = ?2,
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![clamped_page, now, chapter_id],
+            )?;
+        } else {
+            // 未读篇目正常翻页：始终刷新 last_opened_at，仅读过第 2 页（read_page >= 2）才写 last_read_at
+            let update_last_read = clamped_page >= 2;
+            if update_last_read {
+                conn.execute(
+                    "UPDATE chapters
+                     SET read_page = ?1,
+                         last_read_at = ?2,
+                         last_opened_at = ?2,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![clamped_page, now, chapter_id],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE chapters
+                     SET read_page = ?1,
+                         last_opened_at = ?2,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![clamped_page, now, chapter_id],
+                )?;
+            }
+        }
     }
 
-    let item = conn.query_row(
-        "SELECT c.id, c.sync_uid, c.work_id, w.root_id,
-                COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS work_title,
-                c.rel_path, c.source_type, c.original_title, c.translated_title,
-                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS display_title,
-                c.page_count, c.read_page, c.is_read, c.last_read_at,
-                c.file_size, c.file_mtime, c.updated_at
-         FROM chapters c
-         JOIN works w ON w.id = c.work_id
-         WHERE c.id = ?1",
-        [chapter_id],
-        map_chapter_row,
-    )?;
+    get_chapter_item(conn, chapter_id)
+}
 
-    Ok(item)
+/// 一键将整部作品的所有活跃篇目标为已读或未读。
+pub fn set_work_chapters_read(
+    conn: &Connection,
+    work_id: i64,
+    is_read: bool,
+) -> CoreResult<WorkDetailResponse> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM works WHERE id = ?1 AND deleted_at IS NULL",
+            [work_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+    }
+
+    let now = now_unix_ms();
+    if is_read {
+        conn.execute(
+            "UPDATE chapters
+             SET is_read = 1,
+                 read_page = CASE WHEN page_count > 0 THEN page_count - 1 ELSE read_page END,
+                 marked_read_at = COALESCE(marked_read_at, ?1),
+                 last_read_at = COALESCE(last_read_at, ?1),
+                 updated_at = ?1
+             WHERE work_id = ?2 AND deleted_at IS NULL",
+            params![now, work_id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE chapters
+             SET is_read = 0,
+                 read_page = 0,
+                 marked_read_at = NULL,
+                 last_read_at = NULL,
+                 updated_at = ?1
+             WHERE work_id = ?2 AND deleted_at IS NULL",
+            params![now, work_id],
+        )?;
+    }
+    get_work_detail(conn, work_id)
+}
+
+// ============================================================
+// 好本子（good_doujins）、标记（chapter_flags）与作品前端隐藏
+// ============================================================
+
+pub fn set_chapter_good_doujin(
+    conn: &Connection,
+    chapter_id: i64,
+    active: bool,
+) -> CoreResult<ChapterItem> {
+    let work_id: i64 = conn
+        .query_row(
+            "SELECT work_id FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+            [chapter_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::NotFound(format!("未找到篇目 id={chapter_id}")))?;
+
+    let now = now_unix_ms();
+    if active {
+        conn.execute(
+            "INSERT INTO good_doujins (chapter_id, work_id, marked_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(chapter_id) DO UPDATE SET work_id = excluded.work_id, marked_at = excluded.marked_at",
+            params![chapter_id, work_id, now],
+        )?;
+    } else {
+        conn.execute("DELETE FROM good_doujins WHERE chapter_id = ?1", [chapter_id])?;
+    }
+    get_chapter_item(conn, chapter_id)
+}
+
+pub fn set_chapter_flag(
+    conn: &Connection,
+    chapter_id: i64,
+    active: bool,
+) -> CoreResult<ChapterItem> {
+    let work_id: i64 = conn
+        .query_row(
+            "SELECT work_id FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+            [chapter_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::NotFound(format!("未找到篇目 id={chapter_id}")))?;
+
+    let now = now_unix_ms();
+    if active {
+        conn.execute(
+            "INSERT INTO chapter_flags (chapter_id, work_id, marked_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(chapter_id) DO UPDATE SET work_id = excluded.work_id, marked_at = excluded.marked_at",
+            params![chapter_id, work_id, now],
+        )?;
+    } else {
+        conn.execute("DELETE FROM chapter_flags WHERE chapter_id = ?1", [chapter_id])?;
+    }
+    get_chapter_item(conn, chapter_id)
+}
+
+pub fn set_work_good_doujin(
+    conn: &Connection,
+    work_id: i64,
+    active: bool,
+) -> CoreResult<WorkDetailResponse> {
+    let chapters = list_chapters_for_work(conn, work_id)?;
+    if chapters.is_empty() {
+        return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+    }
+    let now = now_unix_ms();
+    if active {
+        // 优先标当前未读首篇（单篇作品即唯一篇目）
+        let target = chapters
+            .iter()
+            .find(|c| !c.is_read)
+            .unwrap_or(&chapters[0]);
+        conn.execute(
+            "INSERT INTO good_doujins (chapter_id, work_id, marked_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(chapter_id) DO UPDATE SET work_id = excluded.work_id, marked_at = excluded.marked_at",
+            params![target.id, work_id, now],
+        )?;
+    } else {
+        conn.execute("DELETE FROM good_doujins WHERE work_id = ?1", [work_id])?;
+    }
+    get_work_detail(conn, work_id)
+}
+
+pub fn set_work_flag(
+    conn: &Connection,
+    work_id: i64,
+    active: bool,
+) -> CoreResult<WorkDetailResponse> {
+    let chapters = list_chapters_for_work(conn, work_id)?;
+    if chapters.is_empty() {
+        return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+    }
+    let now = now_unix_ms();
+    if active {
+        let target = chapters
+            .iter()
+            .find(|c| !c.is_read)
+            .unwrap_or(&chapters[0]);
+        conn.execute(
+            "INSERT INTO chapter_flags (chapter_id, work_id, marked_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(chapter_id) DO UPDATE SET work_id = excluded.work_id, marked_at = excluded.marked_at",
+            params![target.id, work_id, now],
+        )?;
+    } else {
+        conn.execute("DELETE FROM chapter_flags WHERE work_id = ?1", [work_id])?;
+    }
+    get_work_detail(conn, work_id)
+}
+
+pub fn set_work_hidden(conn: &Connection, work_id: i64, hidden: bool) -> CoreResult<()> {
+    let now = now_unix_ms();
+    let hidden_val = if hidden { Some(now) } else { None };
+    let affected = conn.execute(
+        "UPDATE works SET hidden_at = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+        params![hidden_val, now, work_id],
+    )?;
+    if affected == 0 {
+        return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+    }
+    Ok(())
+}
+
+pub fn list_hidden_works(conn: &Connection) -> CoreResult<Vec<HiddenWorkItem>> {
+    let mut stmt = conn.prepare(
+        "SELECT w.id, w.root_id, r.name, w.rel_path,
+                COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS display_title,
+                (SELECT COUNT(1) FROM chapters c WHERE c.work_id = w.id AND c.deleted_at IS NULL) AS chapter_count,
+                w.hidden_at
+         FROM works w
+         JOIN library_roots r ON r.id = w.root_id
+         WHERE w.deleted_at IS NULL AND w.hidden_at IS NOT NULL
+         ORDER BY w.hidden_at DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(HiddenWorkItem {
+                id: r.get(0)?,
+                root_id: r.get(1)?,
+                root_name: r.get(2)?,
+                rel_path: r.get(3)?,
+                display_title: r.get(4)?,
+                chapter_count: r.get(5)?,
+                hidden_at: r.get(6)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 pub fn get_work_cover_target(
     conn: &Connection,
     work_id: i64,
-) -> CoreResult<(Option<String>, Option<i64>)> {
-    let custom: Option<Option<String>> = conn
+) -> CoreResult<(Option<String>, Option<String>, Option<i64>)> {
+    let row: Option<(Option<String>, Option<String>)> = conn
         .query_row(
-            "SELECT custom_cover_path FROM works WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT custom_cover_path, local_cover_path FROM works WHERE id = ?1 AND deleted_at IS NULL",
             [work_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    let Some(custom_cover) = custom else {
+    let Some((custom_cover, local_cover)) = row else {
         return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
     };
 
@@ -1655,7 +2191,7 @@ pub fn get_work_cover_target(
         )
         .optional()?;
 
-    Ok((custom_cover, first_chapter_id))
+    Ok((custom_cover, local_cover, first_chapter_id))
 }
 
 pub fn set_work_custom_cover(conn: &Connection, work_id: i64, cover_path: &str) -> CoreResult<()> {
@@ -1671,7 +2207,7 @@ pub fn set_work_custom_cover(conn: &Connection, work_id: i64, cover_path: &str) 
 }
 
 // ============================================================
-// 随机「看缘分」（1 小时持久化冷却池 + 两级等概率抽取）
+// Mihon Vienna 双随机池 + 50 部 / 1 小时作品级智能冷却池
 // ============================================================
 
 #[derive(Debug, Clone)]
@@ -1682,67 +2218,112 @@ struct RandomCandidate {
     chapter_title: String,
     read_page: i64,
     page_count: i64,
+    is_read: bool,
 }
 
-fn query_random_candidates(
+fn query_in_work_candidates(conn: &Connection, work_id: i64) -> CoreResult<Vec<RandomCandidate>> {
+    let mut stmt = conn.prepare(
+        "SELECT w.id, c.id,
+                COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title),
+                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title),
+                c.read_page, c.page_count, c.is_read
+         FROM chapters c
+         JOIN works w ON w.id = c.work_id
+         WHERE w.id = ?1 AND w.deleted_at IS NULL AND c.deleted_at IS NULL",
+    )?;
+    let rows = stmt
+        .query_map([work_id], |row| {
+            Ok(RandomCandidate {
+                work_id: row.get(0)?,
+                chapter_id: row.get(1)?,
+                work_title: row.get(2)?,
+                chapter_title: row.get(3)?,
+                read_page: row.get(4)?,
+                page_count: row.get(5)?,
+                is_read: row.get::<_, i64>(6)? != 0,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn query_good_doujin_candidates(
+    conn: &Connection,
+    root_id: Option<i64>,
+) -> CoreResult<Vec<RandomCandidate>> {
+    let (where_root, bind): (&str, Vec<Value>) = match root_id {
+        Some(rid) => ("AND w.root_id = ?", vec![Value::Integer(rid)]),
+        None => ("", vec![]),
+    };
+    let sql = format!(
+        "SELECT w.id, c.id,
+                COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title),
+                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title),
+                c.read_page, c.page_count, c.is_read
+         FROM good_doujins gd
+         JOIN chapters c ON c.id = gd.chapter_id AND c.deleted_at IS NULL
+         JOIN works w ON w.id = c.work_id AND w.deleted_at IS NULL AND w.hidden_at IS NULL
+         WHERE 1 = 1 {where_root}"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(bind.iter()), |row| {
+            Ok(RandomCandidate {
+                work_id: row.get(0)?,
+                chapter_id: row.get(1)?,
+                work_title: row.get(2)?,
+                chapter_title: row.get(3)?,
+                read_page: row.get(4)?,
+                page_count: row.get(5)?,
+                is_read: row.get::<_, i64>(6)? != 0,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
+fn query_filtered_candidates(
     conn: &Connection,
     req: &RandomPickRequest,
-    restrict_to_work: Option<i64>,
 ) -> CoreResult<Vec<RandomCandidate>> {
-    if let Some(work_id) = restrict_to_work {
-        let mut stmt = conn.prepare(
-            "SELECT w.id, c.id,
-                    COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title),
-                    COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title),
-                    c.read_page, c.page_count
-             FROM chapters c
-             JOIN works w ON w.id = c.work_id
-             WHERE w.id = ?1 AND w.deleted_at IS NULL AND c.deleted_at IS NULL",
-        )?;
-        let rows = stmt
-            .query_map([work_id], |row| {
-                Ok(RandomCandidate {
-                    work_id: row.get(0)?,
-                    chapter_id: row.get(1)?,
-                    work_title: row.get(2)?,
-                    chapter_title: row.get(3)?,
-                    read_page: row.get(4)?,
-                    page_count: row.get(5)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(rows);
-    }
-
     let works_query = WorksQuery {
         q: req.q.clone(),
         status: req.status,
+        mark_mode: req.mark_mode,
         favorite_only: req.favorite_only,
         root_id: req.root_id,
         artist: req.artist.clone(),
         tag_id: req.tag_id,
         collection_id: req.collection_id,
         min_rating: req.min_rating,
-        sort: WorkSort::UpdatedDesc,
+        sort: WorkSort::Updated,
+        sort_dir: None,
         limit: Some(5000),
         offset: Some(0),
     };
     let (cte, bind_values) = work_scope_cte_and_params(&works_query, true);
     let status_clause = match req.status {
         ReadStatusFilter::All => "",
-        ReadStatusFilter::Unread => "AND cl.read_status = 'unread'",
-        ReadStatusFilter::Reading => "AND cl.read_status = 'reading'",
-        ReadStatusFilter::Read => "AND cl.read_status = 'read'",
+        ReadStatusFilter::Remaining => "AND cl.read_status != 'finished'",
+        ReadStatusFilter::InProgress => "AND cl.read_status = 'in_progress'",
+        ReadStatusFilter::Finished => "AND cl.read_status = 'finished'",
+    };
+    let chapter_mark_clause = match req.mark_mode {
+        MarkFilterMode::None => "",
+        MarkFilterMode::GoodDoujin => "AND gd.chapter_id IS NOT NULL",
+        MarkFilterMode::Flagged => "AND cf.chapter_id IS NOT NULL",
     };
 
     let sql = format!(
         "{cte}
          SELECT cl.id, c.id, cl.display_title,
                 COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title),
-                c.read_page, c.page_count
+                c.read_page, c.page_count, c.is_read
          FROM classified cl
          JOIN chapters c ON c.work_id = cl.id AND c.deleted_at IS NULL
-         WHERE 1 = 1 {status_clause}"
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         WHERE 1 = 1 {status_clause} {chapter_mark_clause}"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
@@ -1754,6 +2335,7 @@ fn query_random_candidates(
                 chapter_title: row.get(3)?,
                 read_page: row.get(4)?,
                 page_count: row.get(5)?,
+                is_read: row.get::<_, i64>(6)? != 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -1767,98 +2349,191 @@ pub fn pick_random_chapter(
     let now = now_unix_ms();
     let cutoff = now - RANDOM_COOLDOWN_WINDOW_MS;
 
-    // 清理过期冷却记录
+    // 清理过期冷却记录（超过 1 小时）
     conn.execute("DELETE FROM random_cooldown WHERE picked_at < ?1", [cutoff])?;
 
-    // 1) 构造候选池（详情页优先当前 work_id，若排除当前本后为空则自动回退全库）
-    let mut candidates = if let Some(target_work_id) = req.work_id {
-        let in_work: Vec<RandomCandidate> = query_random_candidates(conn, req, Some(target_work_id))?
-            .into_iter()
-            .filter(|c| Some(c.chapter_id) != req.exclude_chapter_id)
-            .collect();
-        if in_work.is_empty() {
-            query_random_candidates(conn, req, None)?
-        } else {
+    let effective_pool = if req.pool == RandomPoolKind::GoodDoujin {
+        RandomPoolKind::GoodDoujin
+    } else if req.pool == RandomPoolKind::InWork || req.work_id.is_some() {
+        RandomPoolKind::InWork
+    } else {
+        RandomPoolKind::Filtered
+    };
+
+    // 1) 构造原始候选篇目集合
+    let mut candidates = match effective_pool {
+        RandomPoolKind::InWork => {
+            let wid = req.work_id.ok_or_else(|| {
+                CoreError::InvalidInput("作品内随机抽取需要提供 work_id".to_string())
+            })?;
+            let in_work: Vec<RandomCandidate> = query_in_work_candidates(conn, wid)?
+                .into_iter()
+                .filter(|c| Some(c.chapter_id) != req.exclude_chapter_id)
+                .collect();
+            if in_work.is_empty() {
+                return Err(CoreError::NotFound("当前作品内没有可抽取的其他篇目".to_string()));
+            }
             in_work
         }
-    } else {
-        query_random_candidates(conn, req, None)?
+        RandomPoolKind::GoodDoujin => query_good_doujin_candidates(conn, req.root_id)?,
+        RandomPoolKind::Filtered => query_filtered_candidates(conn, req)?,
     };
 
-    // 永不抽到当前正在看的篇目
+    // 永不抽到当前正在阅读的同一篇
     candidates.retain(|c| Some(c.chapter_id) != req.exclude_chapter_id);
 
-    // 若有多部作品可选，优先排除当前作品以提升换本体验
-    if req.work_id.is_none() {
-        if let Some(ex_w) = req.exclude_work_id {
-            if candidates.iter().any(|c| c.work_id != ex_w) {
-                candidates.retain(|c| c.work_id != ex_w);
-            }
-        }
-    }
-
     if candidates.is_empty() {
-        return Err(CoreError::NotFound(
-            "当前筛选池内没有可随机抽取的其他作品或篇目".to_string(),
-        ));
+        let msg = if effective_pool == RandomPoolKind::GoodDoujin {
+            "还没有标记「好本子」，请先给喜欢的篇目点亮红心"
+        } else {
+            "当前筛选池内没有可随机抽取的其他作品或篇目"
+        };
+        return Err(CoreError::NotFound(msg.to_string()));
     }
 
-    // 2) 读取持久化冷却池（最近 1 小时且最多最新 10 条）
-    let mut cooled_chapters: HashSet<i64> = HashSet::new();
-    let mut cooled_works: HashSet<i64> = HashSet::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT work_id, chapter_id FROM random_cooldown
-             WHERE picked_at >= ?1
-             ORDER BY picked_at DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![cutoff, RANDOM_COOLDOWN_MAX_ENTRIES], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
-        })?;
-        for pair in rows.flatten() {
-            cooled_works.insert(pair.0);
-            if let Some(cid) = pair.1 {
-                cooled_chapters.insert(cid);
-            }
-        }
+    // 2) 作品内随机：直接优先从未读篇抽取，不污染跨作品冷却表
+    if effective_pool == RandomPoolKind::InWork {
+        let unread_only: Vec<RandomCandidate> =
+            candidates.iter().filter(|c| !c.is_read).cloned().collect();
+        let final_choices = if unread_only.is_empty() {
+            candidates
+        } else {
+            unread_only
+        };
+        let mut rng = rand::rng();
+        let picked = final_choices
+            .choose(&mut rng)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound("没有可抽取的篇目".to_string()))?;
+        return Ok(RandomPickResponse {
+            pool: RandomPoolKind::InWork,
+            work_id: picked.work_id,
+            chapter_id: picked.chapter_id,
+            work_title: picked.work_title,
+            chapter_title: picked.chapter_title,
+            read_page: picked.read_page,
+            page_count: picked.page_count,
+            cooldown_reset: false,
+            candidate_works: 1,
+        });
     }
 
-    // 3) 应用冷却池过滤；若候选耗尽则释放整池重投
-    let mut cooldown_reset = false;
-    let filtered: Vec<RandomCandidate> = if req.work_id.is_some() {
-        candidates
-            .iter()
-            .filter(|c| !cooled_chapters.contains(&c.chapter_id))
-            .cloned()
-            .collect()
-    } else {
-        candidates
-            .iter()
-            .filter(|c| !cooled_chapters.contains(&c.chapter_id) && !cooled_works.contains(&c.work_id))
-            .cloned()
-            .collect()
-    };
+    // 3) 按作品分组，并按 Mihon 逻辑在作品内优先挑选未读篇目
+    let prefer_unread_chapters = effective_pool == RandomPoolKind::GoodDoujin
+        || req.status != ReadStatusFilter::Finished;
 
-    let active_pool = if filtered.is_empty() {
-        conn.execute("DELETE FROM random_cooldown", [])?;
-        cooldown_reset = true;
-        candidates
-    } else {
-        filtered
-    };
-
-    // 4) 两级等概率抽取：先对候选 Work 等概率抽取，再在 Work 内对候选 Chapter 等概率抽取
     let mut by_work: HashMap<i64, Vec<RandomCandidate>> = HashMap::new();
-    for item in active_pool {
+    for item in candidates {
         by_work.entry(item.work_id).or_default().push(item);
     }
+    if prefer_unread_chapters {
+        for chs in by_work.values_mut() {
+            if chs.iter().any(|c| !c.is_read) {
+                chs.retain(|c| !c.is_read);
+            }
+        }
+    }
 
-    let work_ids: Vec<i64> = by_work.keys().copied().collect();
-    let candidate_works = work_ids.len();
+    let pool_work_ids: HashSet<i64> = by_work.keys().copied().collect();
+    let pool_size = pool_work_ids.len();
 
+    // 4) 读取当前 1 小时内最新 50 部作品冷却记录（按 picked_at DESC）
+    let mut cooldown_entries: Vec<(i64, i64)> = {
+        let mut stmt = conn.prepare(
+            "SELECT work_id, picked_at FROM random_cooldown
+             WHERE picked_at >= ?1
+             ORDER BY picked_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![cutoff, RANDOM_COOLDOWN_MAX_ENTRIES], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    let cooled_set: HashSet<i64> = cooldown_entries.iter().map(|(wid, _)| *wid).collect();
+
+    // 若候选池有多部作品，优先避免立刻抽到当前正在看的同一作品
+    let exclude_current_work = if pool_size > 1 {
+        req.exclude_work_id
+    } else {
+        None
+    };
+
+    let mut available_works: Vec<i64> = pool_work_ids
+        .iter()
+        .copied()
+        .filter(|wid| !cooled_set.contains(wid) && Some(*wid) != exclude_current_work)
+        .collect();
+
+    // 5) 对齐 Mihon RandomSelectionCooldown.resolvePool：
+    // 要求可用池 >= min(2, pool_size) 避免池子退化为固定 1 本乒乓；
+    // 耗尽时仅释放本池内除「最新 1 部」之外的冷却记录，绝不清空其他池！
+    let mut cooldown_reset = false;
+    let min_available = pool_size.min(2);
+    if available_works.len() < min_available {
+        let newest_in_pool: Option<i64> = cooldown_entries
+            .iter()
+            .find(|(wid, _)| pool_work_ids.contains(wid))
+            .map(|(wid, _)| *wid);
+
+        let keep_wid = if pool_size >= 2 {
+            newest_in_pool.or(exclude_current_work)
+        } else {
+            None
+        };
+
+        let to_release: Vec<i64> = cooldown_entries
+            .iter()
+            .filter(|(wid, _)| pool_work_ids.contains(wid) && Some(*wid) != keep_wid)
+            .map(|(wid, _)| *wid)
+            .collect();
+
+        if !to_release.is_empty() {
+            let tx = conn.transaction()?;
+            for wid in &to_release {
+                tx.execute("DELETE FROM random_cooldown WHERE work_id = ?1", [wid])?;
+            }
+            tx.commit()?;
+            cooldown_entries.retain(|(wid, _)| !to_release.contains(wid));
+            cooldown_reset = true;
+        } else if pool_size == 1 {
+            // 仅剩 1 部作品且在冷却中：直接释放以允许重看
+            let only_wid = *pool_work_ids.iter().next().unwrap();
+            let removed =
+                conn.execute("DELETE FROM random_cooldown WHERE work_id = ?1", [only_wid])?;
+            if removed > 0 {
+                cooldown_reset = true;
+            }
+            cooldown_entries.retain(|(wid, _)| *wid != only_wid);
+        }
+
+        let refreshed_cooled: HashSet<i64> =
+            cooldown_entries.iter().map(|(wid, _)| *wid).collect();
+        available_works = pool_work_ids
+            .iter()
+            .copied()
+            .filter(|wid| !refreshed_cooled.contains(wid) && Some(*wid) != exclude_current_work)
+            .collect();
+
+        if available_works.is_empty() {
+            available_works = pool_work_ids
+                .iter()
+                .copied()
+                .filter(|wid| Some(*wid) != exclude_current_work)
+                .collect();
+            if available_works.is_empty() {
+                available_works = pool_work_ids.iter().copied().collect();
+            }
+        }
+    }
+
+    // 6) 两级等概率抽取：先抽作品，再在作品内抽篇目
+    let candidate_works = available_works.len();
     let mut rng = rand::rng();
-    let picked_work_id = *work_ids
+    let picked_work_id = *available_works
         .choose(&mut rng)
         .ok_or_else(|| CoreError::NotFound("没有可抽取的候选作品".to_string()))?;
     let picked = by_work
@@ -1867,9 +2542,11 @@ pub fn pick_random_chapter(
         .cloned()
         .ok_or_else(|| CoreError::NotFound("没有可抽取的候选篇目".to_string()))?;
 
-    // 5) 记录进冷却池并限制保留最新 10 条
+    // 7) 作品级 UPSERT 写入冷却池并维持最新 50 部上限
     conn.execute(
-        "INSERT INTO random_cooldown (work_id, chapter_id, picked_at) VALUES (?1, ?2, ?3)",
+        "INSERT INTO random_cooldown (work_id, chapter_id, picked_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(work_id) DO UPDATE SET chapter_id = excluded.chapter_id, picked_at = excluded.picked_at",
         params![picked.work_id, picked.chapter_id, now],
     )?;
     conn.execute(
@@ -1881,6 +2558,7 @@ pub fn pick_random_chapter(
     )?;
 
     Ok(RandomPickResponse {
+        pool: effective_pool,
         work_id: picked.work_id,
         chapter_id: picked.chapter_id,
         work_title: picked.work_title,
@@ -1912,7 +2590,7 @@ mod tests {
         let mut work_ids = Vec::new();
         let mut chapter_ids = Vec::new();
 
-        for idx in 1..=3 {
+        for idx in 1..=4 {
             conn.execute(
                 "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, favorite, created_at, updated_at)
                  VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?6)",
@@ -1930,9 +2608,10 @@ mod tests {
             work_ids.push(wid);
 
             let (read_page, is_read) = match idx {
-                1 => (0, 0),  // unread
-                2 => (3, 0),  // reading
-                _ => (10, 1), // read
+                1 => (0, 0),  // 未看（页0）
+                2 => (1, 0),  // 刚翻到第2页（< 门槛，仍属未在看，仅在剩余池）
+                3 => (3, 0),  // 读过第2页 → 在看（也在剩余池）
+                _ => (9, 1),  // 看完
             };
             conn.execute(
                 "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, created_at, updated_at)
@@ -1955,50 +2634,140 @@ mod tests {
     }
 
     #[test]
-    fn filter_counts_match_visible_list_strictly() {
+    fn mihon_filter_counts_strictly_follow_read_page_threshold_and_hide() {
         let tmp = tempdir().unwrap();
         let db = Database::open(tmp.path().join("mienna.db")).unwrap();
-        seed_sample_library(&db);
+        let (_, work_ids, chapter_ids) = seed_sample_library(&db);
 
         let conn = db.get_conn().unwrap();
         let all = list_works(&conn, &WorksQuery::default()).unwrap();
-        assert_eq!(all.counts.all, 3);
-        assert_eq!(all.counts.unread, 1);
-        assert_eq!(all.counts.reading, 1);
-        assert_eq!(all.counts.read, 1);
+        assert_eq!(all.counts.all, 4);
+        assert_eq!(all.counts.remaining, 3); // Book1 + Book2 + Book3 均未看完
+        assert_eq!(all.counts.in_progress, 1); // 仅 Book3（read_page >= 2）算在看
+        assert_eq!(all.counts.finished, 1); // Book4
         assert_eq!(all.counts.favorite, 1);
-        assert_eq!(all.items.len(), 3);
+        assert_eq!(all.items.len(), 4);
 
-        let reading = list_works(
+        // 标记 Book1 为好本子、Book3 为标记
+        set_chapter_good_doujin(&conn, chapter_ids[0], true).unwrap();
+        set_chapter_flag(&conn, chapter_ids[2], true).unwrap();
+
+        let gd = list_works(
             &conn,
             &WorksQuery {
-                status: ReadStatusFilter::Reading,
+                mark_mode: MarkFilterMode::GoodDoujin,
                 ..Default::default()
             },
         )
         .unwrap();
-        assert_eq!(reading.total, reading.counts.reading);
-        assert_eq!(reading.items.len(), 1);
-        assert_eq!(reading.items[0].original_title, "Book 2");
+        assert_eq!(gd.total, 1);
+        assert_eq!(gd.counts.good_doujin, 1);
+        assert_eq!(gd.counts.flagged, 1);
+        assert_eq!(gd.items[0].id, work_ids[0]);
+
+        // 隐藏 Book2 后全计数同步减少，取消隐藏后原样恢复
+        set_work_hidden(&conn, work_ids[1], true).unwrap();
+        let after_hide = list_works(&conn, &WorksQuery::default()).unwrap();
+        assert_eq!(after_hide.counts.all, 3);
+        assert_eq!(after_hide.counts.remaining, 2);
+        assert_eq!(list_hidden_works(&conn).unwrap().len(), 1);
+
+        set_work_hidden(&conn, work_ids[1], false).unwrap();
+        assert_eq!(list_works(&conn, &WorksQuery::default()).unwrap().counts.all, 4);
     }
 
     #[test]
-    fn random_cooldown_avoids_repeats_and_resets_when_exhausted() {
+    fn progress_update_does_not_auto_complete_without_explicit_completion() {
         let tmp = tempdir().unwrap();
         let db = Database::open(tmp.path().join("mienna.db")).unwrap();
-        seed_sample_library(&db);
+        let (_, _, chapter_ids) = seed_sample_library(&db);
+        let conn = db.get_conn().unwrap();
 
+        // 仅打开不触发在看或已读
+        let opened = touch_chapter_opened(&conn, chapter_ids[0]).unwrap();
+        assert!(!opened.is_read);
+        assert!(opened.last_opened_at.is_some());
+        assert!(opened.last_read_at.is_none());
+
+        // 传入末页但未声明 completed=true，后端绝不擅自标已读
+        let not_done =
+            update_chapter_progress(&conn, chapter_ids[0], 9, None, Some(false)).unwrap();
+        assert!(!not_done.is_read);
+        assert!(not_done.marked_read_at.is_none());
+
+        // 显式 completed=true 才标已读并锁定 marked_read_at
+        let done = update_chapter_progress(&conn, chapter_ids[0], 9, None, Some(true)).unwrap();
+        assert!(done.is_read);
+        let first_marked = done.marked_read_at.expect("marked_read_at should be set");
+
+        // 复读已读篇目不篡改原 marked_read_at
+        let reread = update_chapter_progress(&conn, chapter_ids[0], 2, None, Some(false)).unwrap();
+        assert!(reread.is_read);
+        assert_eq!(reread.marked_read_at, Some(first_marked));
+    }
+
+    #[test]
+    fn dual_random_pools_and_smart_pool_cooldown_isolation() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let (_, work_ids, chapter_ids) = seed_sample_library(&db);
         let mut conn = db.get_conn().unwrap();
-        let mut seen = HashSet::new();
 
+        // 把 Book1 和 Book2 设为好本子
+        set_chapter_good_doujin(&conn, chapter_ids[0], true).unwrap();
+        set_chapter_good_doujin(&conn, chapter_ids[1], true).unwrap();
+
+        // 先在普通池抽中 Book3 / Book4（塞入冷却）
+        let mut filtered_seen = HashSet::new();
         for _ in 0..3 {
-            let pick = pick_random_chapter(&mut conn, &RandomPickRequest::default()).unwrap();
+            let pick = pick_random_chapter(
+                &mut conn,
+                &RandomPickRequest {
+                    pool: RandomPoolKind::Filtered,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
             assert!(!pick.cooldown_reset);
-            assert!(seen.insert(pick.work_id), "在冷却池耗尽前不应重复抽到同一作品");
+            assert!(filtered_seen.insert(pick.work_id));
         }
 
-        // 第 4 次池已耗尽，应自动清空冷却池并重投
-        let fourth = pick_random_chapter(&mut conn, &RandomPickRequest::default()).unwrap();
-        assert!(fourth.cooldown_reset);
+        // 好本子池仅抽取 Book1 / Book2，耗尽时不清空普通池无关记录
+        let g1 = pick_random_chapter(
+            &mut conn,
+            &RandomPickRequest {
+                pool: RandomPoolKind::GoodDoujin,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(g1.work_id == work_ids[0] || g1.work_id == work_ids[1]);
+
+        let g2 = pick_random_chapter(
+            &mut conn,
+            &RandomPickRequest {
+                pool: RandomPoolKind::GoodDoujin,
+                exclude_work_id: Some(g1.work_id),
+                exclude_chapter_id: Some(g1.chapter_id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(g2.work_id, g1.work_id);
+        assert!(g2.work_id == work_ids[0] || g2.work_id == work_ids[1]);
+    }
+
+    #[test]
+    fn create_root_blocks_nested_subfolders() {
+        let tmp = tempdir().unwrap();
+        let parent = tmp.path().join("MihonLocal");
+        let child = parent.join("(A)C (Yoshi Yoshiyuki)");
+        std::fs::create_dir_all(&child).unwrap();
+
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let conn = db.get_conn().unwrap();
+        create_root(&conn, &parent.display().to_string(), None, true).unwrap();
+        let err = create_root(&conn, &child.display().to_string(), None, true).unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(_)));
     }
 }

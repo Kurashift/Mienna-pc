@@ -2,12 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowLeftRight,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Columns2,
   Copy,
   Crop,
+  Dices,
   Download,
+  Flag,
+  Grid2x2,
   Heart,
   Image as ImageIcon,
+  Images,
+  ListVideo,
   Maximize2,
   Minimize2,
   RotateCcw,
@@ -15,24 +23,35 @@ import {
   Shuffle,
   SlidersHorizontal,
   Square,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import {
+  chapterCoverUrl,
   chapterPageUrl,
   exportChapterPageWithDialog,
   fetchChapterPages,
+  openChapter,
   patchWork,
+  setChapterFlag,
+  setChapterGoodDoujin,
   setChapterPageAsCover,
   toggleAppFullscreen,
   updateChapterProgress,
+  type ChapterItem,
   type ChapterPagesResponse,
+  type RandomPoolKind,
 } from "../api/client";
 import {
   analyzeImageElement,
   copyImageUrlToClipboard,
   type PageVisualAnalysis,
 } from "../reader/imageEffects";
+import {
+  ChapterReadingSession,
+  computeChapterProgressUi,
+} from "../reader/readingSession";
 import {
   buildSpreads,
   findSpreadIndexForPage,
@@ -42,6 +61,7 @@ import {
   type ReadingDirection,
   type ReadingMode,
 } from "../reader/smartSpread";
+import { CoverImage } from "./CoverImage";
 
 export interface RandomHistoryEntry {
   chapterId: number;
@@ -50,18 +70,25 @@ export interface RandomHistoryEntry {
 
 type CanvasBgMode = "black" | "gray" | "adaptive";
 type SingleFitMode = "height" | "width" | "original";
+type SpreadDividerMode = "spine" | "line" | "none";
 
 interface ReaderViewProps {
   chapterId: number;
   initialPage?: number;
   canStepBackRandom: boolean;
   onClose: () => void;
-  onRandomNext: (currentWorkId: number, currentChapterId: number, currentPage: number) => void;
+  onSelectChapter: (chapterId: number, initialPage?: number) => void;
+  onRandomNext: (
+    pool: RandomPoolKind,
+    currentWorkId: number,
+    currentChapterId: number,
+    currentPage: number,
+  ) => void;
   onRandomBack: () => void;
   onCoverUpdated: () => void;
 }
 
-interface ContextMenuState {
+interface PageContextMenuState {
   x: number;
   y: number;
   pageIndex: number;
@@ -71,6 +98,8 @@ interface ContextMenuState {
 const DIRECTION_STORAGE_KEY = "mienna.reader.direction";
 const BG_STORAGE_KEY = "mienna.reader.bg";
 const CROP_STORAGE_KEY = "mienna.reader.autoCrop";
+const DIVIDER_STORAGE_KEY = "mienna.reader.spreadDivider";
+const THUMB_PINNED_STORAGE_KEY = "mienna.reader.thumbStripPinned";
 
 function loadStored<T extends string>(key: string, fallback: T): T {
   try {
@@ -86,6 +115,7 @@ export function ReaderView({
   initialPage,
   canStepBackRandom,
   onClose,
+  onSelectChapter,
   onRandomNext,
   onRandomBack,
   onCoverUpdated,
@@ -99,7 +129,14 @@ export function ReaderView({
   const [direction, setDirection] = useState<ReadingDirection>(() =>
     loadStored<ReadingDirection>(DIRECTION_STORAGE_KEY, "rtl"),
   );
-  const [favorite, setFavorite] = useState(false);
+  const [dividerMode, setDividerMode] = useState<SpreadDividerMode>(() =>
+    loadStored<SpreadDividerMode>(DIVIDER_STORAGE_KEY, "spine"),
+  );
+
+  // 当前篇目好本子 / 标记状态（随切篇同步）
+  const [isGoodDoujin, setIsGoodDoujin] = useState(false);
+  const [isFlagged, setIsFlagged] = useState(false);
+  const [workChapters, setWorkChapters] = useState<ChapterItem[]>([]);
 
   const [currentPage, setCurrentPage] = useState<number>(initialPage ?? 0);
   const [singleFit, setSingleFit] = useState<SingleFitMode>("height");
@@ -125,14 +162,22 @@ export function ReaderView({
   );
   const [brightness, setBrightness] = useState<number>(100);
   const [warmth, setWarmth] = useState<number>(0);
-  const [pageVisuals, setPageVisuals] = useState<Record<number, PageVisualAnalysis>>({});
+  const [pageVisuals, setPageVisuals] = useState<
+    Record<number, PageVisualAnalysis>
+  >({});
 
-  // 浮层、缩略图条、设置面板、右键菜单与轻提示
+  // 浮层、缩略图条（可锁定）、全局缩略页网格、选集抽屉、设置面板、右键菜单与轻提示
   const [hudVisible, setHudVisible] = useState(true);
-  const [thumbStripOpen, setThumbStripOpen] = useState(false);
+  const [thumbStripPinned, setThumbStripPinned] = useState<boolean>(
+    () => loadStored<"0" | "1">(THUMB_PINNED_STORAGE_KEY, "1") === "1",
+  );
+  const [overviewOpen, setOverviewOpen] = useState(false);
+  const [episodesOpen, setEpisodesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [contextMenu, setContextMenu] = useState<PageContextMenuState | null>(
+    null,
+  );
   const [toast, setToast] = useState<string | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
@@ -140,6 +185,12 @@ export function ReaderView({
   const progressTimerRef = useRef<number | null>(null);
   const webtoonContainerRef = useRef<HTMLDivElement>(null);
   const thumbStripRef = useRef<HTMLDivElement>(null);
+  const activeEpisodeRef = useRef<HTMLButtonElement>(null);
+
+  // Mihon Vienna 严格阅读会话机（防刚打开就误标已读/在看）
+  const readingSessionRef = useRef<ChapterReadingSession | null>(null);
+  const latestReportedPageRef = useRef<number>(0);
+  const activeChapterIdRef = useRef<number>(chapterId);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -147,7 +198,23 @@ export function ReaderView({
     toastTimerRef.current = window.setTimeout(() => setToast(null), 1800);
   }, []);
 
-  // 加载篇目页尺寸列表
+  // 结算当前篇退出进度（遵循 Mihon 末尾收尾区完结判定）
+  const flushExitProgress = useCallback(() => {
+    if (progressTimerRef.current) {
+      window.clearTimeout(progressTimerRef.current);
+      progressTimerRef.current = null;
+    }
+    const session = readingSessionRef.current;
+    if (!session) return;
+    const decision = session.onExit(latestReportedPageRef.current);
+    if (!decision) return;
+    const cid = activeChapterIdRef.current;
+    void updateChapterProgress(cid, decision.pageIndex, {
+      completed: decision.completed,
+    }).catch(() => {});
+  }, []);
+
+  // 加载篇目页尺寸列表与同作品选集列表
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -156,6 +223,9 @@ export function ReaderView({
     setPan({ x: 0, y: 0 });
     setPageVisuals({});
     setContextMenu(null);
+    setOverviewOpen(false);
+    readingSessionRef.current = null;
+    activeChapterIdRef.current = chapterId;
 
     void fetchChapterPages(chapterId)
       .then((res) => {
@@ -163,7 +233,10 @@ export function ReaderView({
         setPayload(res);
         setMode(res.work_reading_mode || "smart_spread");
         setSpreadOffset(res.work_spread_offset);
-        setFavorite(res.work_favorite);
+        setIsGoodDoujin(res.chapter.is_good_doujin);
+        setIsFlagged(res.chapter.is_flagged);
+        setWorkChapters(res.work_chapters);
+
         const startPage =
           initialPage !== undefined
             ? initialPage
@@ -175,6 +248,14 @@ export function ReaderView({
           Math.min(startPage, Math.max(0, res.pages.length - 1)),
         );
         setCurrentPage(clamped);
+        latestReportedPageRef.current = clamped;
+        readingSessionRef.current = new ChapterReadingSession(
+          res.pages.length,
+          res.chapter.is_read,
+        );
+
+        // 仅记录最近打开时间（绝不提前标记已读或在看）
+        void openChapter(res.chapter.id).catch(() => {});
       })
       .catch((err) => {
         if (!cancelled) {
@@ -190,6 +271,13 @@ export function ReaderView({
     };
   }, [chapterId, initialPage]);
 
+  // 组件卸载时兜底结算退出进度
+  useEffect(() => {
+    return () => {
+      flushExitProgress();
+    };
+  }, [flushExitProgress]);
+
   const pages = useMemo(() => payload?.pages ?? [], [payload]);
   const spreads = useMemo(
     () => buildSpreads(pages, spreadOffset),
@@ -202,23 +290,81 @@ export function ReaderView({
   );
   const activeSpread = spreads[currentSpreadIndex];
 
-  // 防抖持久化阅读进度
-  useEffect(() => {
-    if (!payload || pages.length === 0) return;
-    const reportedPage =
+  const reportedPage = useMemo(
+    () =>
       mode === "smart_spread" && activeSpread
         ? progressPageForSpread(activeSpread)
-        : currentPage;
+        : currentPage,
+    [mode, activeSpread, currentPage],
+  );
+
+  useEffect(() => {
+    latestReportedPageRef.current = reportedPage;
+  }, [reportedPage]);
+
+  // 当前篇目在作品选集中的位置（支持上一集 / 下一集）
+  const currentEpisodeIndex = useMemo(
+    () => workChapters.findIndex((c) => c.id === chapterId),
+    [workChapters, chapterId],
+  );
+  const prevEpisode =
+    currentEpisodeIndex > 0 ? workChapters[currentEpisodeIndex - 1] : null;
+  const nextEpisode =
+    currentEpisodeIndex >= 0 && currentEpisodeIndex + 1 < workChapters.length
+      ? workChapters[currentEpisodeIndex + 1]
+      : null;
+
+  // 防抖提交已交互的翻页停稳进度（走 ChapterReadingSession 严格门禁）
+  useEffect(() => {
+    if (!payload || pages.length === 0) return;
+    const session = readingSessionRef.current;
+    if (!session || !session.hasInteracted()) return;
 
     if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
     progressTimerRef.current = window.setTimeout(() => {
-      void updateChapterProgress(payload.chapter.id, reportedPage);
-    }, 300);
+      const decision = session.onSettled(reportedPage);
+      if (!decision) return;
+      void updateChapterProgress(payload.chapter.id, decision.pageIndex, {
+        completed: decision.completed,
+      })
+        .then((updated) => {
+          setWorkChapters((prev) =>
+            prev.map((c) => (c.id === updated.id ? updated : c)),
+          );
+        })
+        .catch(() => {});
+    }, 280);
 
     return () => {
-      if (progressTimerRef.current) window.clearTimeout(progressTimerRef.current);
+      if (progressTimerRef.current)
+        window.clearTimeout(progressTimerRef.current);
     };
-  }, [payload, pages.length, mode, activeSpread, currentPage]);
+  }, [payload, pages.length, reportedPage]);
+
+  // 打开选集抽屉时自动将当前集滚入视野
+  useEffect(() => {
+    if (episodesOpen) {
+      window.setTimeout(() => {
+        activeEpisodeRef.current?.scrollIntoView({
+          block: "center",
+          behavior: "smooth",
+        });
+      }, 60);
+    }
+  }, [episodesOpen, chapterId]);
+
+  // 底部缩略图条自动追踪当前页居中
+  useEffect(() => {
+    if (!thumbStripPinned || !thumbStripRef.current) return;
+    const activeNode = thumbStripRef.current.querySelector(
+      '[data-thumb-active="1"]',
+    );
+    activeNode?.scrollIntoView({
+      inline: "center",
+      block: "nearest",
+      behavior: "smooth",
+    });
+  }, [thumbStripPinned, currentSpreadIndex, currentPage, mode]);
 
   // 双向预加载队列（始终维持当前屏前后各 4 屏预解码）
   useEffect(() => {
@@ -255,19 +401,30 @@ export function ReaderView({
     };
   }, [payload, pages.length, mode, spreads, currentSpreadIndex, currentPage]);
 
-  // 条漫模式监听当前可视页
+  // 条漫模式监听当前可视页（仅在用户真实滚动后标记交互）
   useEffect(() => {
-    if (mode !== "webtoon" || !webtoonContainerRef.current || pages.length === 0) {
+    if (
+      mode !== "webtoon" ||
+      !webtoonContainerRef.current ||
+      pages.length === 0
+    ) {
       return;
     }
     const container = webtoonContainerRef.current;
+    const onScroll = () => {
+      readingSessionRef.current?.markUserInteraction();
+    };
+    container.addEventListener("scroll", onScroll, { passive: true });
+
     const observer = new IntersectionObserver(
       (entries) => {
         let bestIdx = -1;
         let bestRatio = 0;
         for (const entry of entries) {
           if (entry.isIntersecting && entry.intersectionRatio > bestRatio) {
-            const idx = Number((entry.target as HTMLElement).dataset.pageIndex);
+            const idx = Number(
+              (entry.target as HTMLElement).dataset.pageIndex,
+            );
             if (!Number.isNaN(idx)) {
               bestRatio = entry.intersectionRatio;
               bestIdx = idx;
@@ -283,7 +440,10 @@ export function ReaderView({
 
     const nodes = container.querySelectorAll("[data-page-index]");
     nodes.forEach((n) => observer.observe(n));
-    return () => observer.disconnect();
+    return () => {
+      container.removeEventListener("scroll", onScroll);
+      observer.disconnect();
+    };
   }, [mode, pages.length, chapterId]);
 
   const resetZoom = useCallback(() => {
@@ -291,9 +451,27 @@ export function ReaderView({
     setPan({ x: 0, y: 0 });
   }, []);
 
+  const jumpToPageByUser = useCallback(
+    (targetPageIndex: number) => {
+      if (pages.length === 0) return;
+      const clamped = Math.max(0, Math.min(pages.length - 1, targetPageIndex));
+      readingSessionRef.current?.markUserInteraction();
+      setCurrentPage(clamped);
+      resetZoom();
+      if (mode === "webtoon" && webtoonContainerRef.current) {
+        const target = webtoonContainerRef.current.querySelector(
+          `[data-page-index="${clamped}"]`,
+        );
+        target?.scrollIntoView({ behavior: "smooth" });
+      }
+    },
+    [pages.length, mode, resetZoom],
+  );
+
   const stepPage = useCallback(
     (delta: 1 | -1) => {
       if (pages.length === 0) return;
+      readingSessionRef.current?.markUserInteraction();
       resetZoom();
 
       if (mode === "smart_spread") {
@@ -313,6 +491,43 @@ export function ReaderView({
     },
     [pages.length, mode, spreads, currentSpreadIndex, resetZoom],
   );
+
+  const handleCloseSafely = useCallback(() => {
+    flushExitProgress();
+    onClose();
+  }, [flushExitProgress, onClose]);
+
+  const handleSwitchEpisode = useCallback(
+    (target: ChapterItem) => {
+      if (target.id === chapterId) {
+        setEpisodesOpen(false);
+        return;
+      }
+      flushExitProgress();
+      setEpisodesOpen(false);
+      onSelectChapter(target.id, target.is_read ? 0 : target.read_page);
+    },
+    [chapterId, flushExitProgress, onSelectChapter],
+  );
+
+  const handleTriggerRandom = useCallback(
+    (pool: RandomPoolKind) => {
+      if (!payload) return;
+      flushExitProgress();
+      onRandomNext(
+        pool,
+        payload.chapter.work_id,
+        payload.chapter.id,
+        latestReportedPageRef.current,
+      );
+    },
+    [payload, flushExitProgress, onRandomNext],
+  );
+
+  const handleTriggerRandomBack = useCallback(() => {
+    flushExitProgress();
+    onRandomBack();
+  }, [flushExitProgress, onRandomBack]);
 
   const cycleMode = useCallback(() => {
     const order: ReadingMode[] = ["smart_spread", "single", "webtoon"];
@@ -346,10 +561,31 @@ export function ReaderView({
     try {
       localStorage.setItem(DIRECTION_STORAGE_KEY, next);
     } catch {
-      // 忽略存储异常
+      // 忽略
     }
     showToast(next === "rtl" ? "从右到左 (日漫 RTL)" : "从左到右 (LTR)");
   }, [direction, showToast]);
+
+  const updateDividerMode = (next: SpreadDividerMode) => {
+    setDividerMode(next);
+    try {
+      localStorage.setItem(DIVIDER_STORAGE_KEY, next);
+    } catch {
+      // 忽略
+    }
+  };
+
+  const toggleThumbStripPinned = useCallback(() => {
+    setThumbStripPinned((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(THUMB_PINNED_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // 忽略
+      }
+      return next;
+    });
+  }, []);
 
   const handleToggleFullscreen = useCallback(async () => {
     try {
@@ -360,16 +596,35 @@ export function ReaderView({
     }
   }, []);
 
-  const handleToggleFavorite = useCallback(async () => {
+  const handleToggleGoodDoujin = useCallback(async () => {
     if (!payload) return;
-    const next = !favorite;
-    setFavorite(next);
+    const next = !isGoodDoujin;
+    setIsGoodDoujin(next);
     try {
-      await patchWork(payload.chapter.work_id, { favorite: next });
+      const updated = await setChapterGoodDoujin(payload.chapter.id, next);
+      setWorkChapters((prev) =>
+        prev.map((c) => (c.id === updated.id ? updated : c)),
+      );
+      showToast(next ? "已加入「好本子」" : "已移出「好本子」");
     } catch {
-      setFavorite(!next);
+      setIsGoodDoujin(!next);
     }
-  }, [payload, favorite]);
+  }, [payload, isGoodDoujin, showToast]);
+
+  const handleToggleFlag = useCallback(async () => {
+    if (!payload) return;
+    const next = !isFlagged;
+    setIsFlagged(next);
+    try {
+      const updated = await setChapterFlag(payload.chapter.id, next);
+      setWorkChapters((prev) =>
+        prev.map((c) => (c.id === updated.id ? updated : c)),
+      );
+      showToast(next ? "已添加标记" : "已取消标记");
+    } catch {
+      setIsFlagged(!next);
+    }
+  }, [payload, isFlagged, showToast]);
 
   // 全键鼠快捷键
   useEffect(() => {
@@ -386,6 +641,14 @@ export function ReaderView({
           setContextMenu(null);
           return;
         }
+        if (overviewOpen) {
+          setOverviewOpen(false);
+          return;
+        }
+        if (episodesOpen) {
+          setEpisodesOpen(false);
+          return;
+        }
         if (settingsOpen) {
           setSettingsOpen(false);
           return;
@@ -394,11 +657,11 @@ export function ReaderView({
           void handleToggleFullscreen();
           return;
         }
-        onClose();
+        handleCloseSafely();
         return;
       }
 
-      if (mode !== "webtoon") {
+      if (!overviewOpen && mode !== "webtoon") {
         const goNext = () => stepPage(1);
         const goPrev = () => stepPage(-1);
 
@@ -443,18 +706,37 @@ export function ReaderView({
       } else if (e.key === "m" || e.key === "M") {
         e.preventDefault();
         cycleMode();
+      } else if (e.key === "t" || e.key === "T") {
+        e.preventDefault();
+        toggleThumbStripPinned();
+      } else if (e.key === "v" || e.key === "V") {
+        e.preventDefault();
+        setOverviewOpen((v) => !v);
+      } else if (e.key === "c" || e.key === "C") {
+        e.preventDefault();
+        setEpisodesOpen((v) => !v);
+      } else if (e.key === "[" && prevEpisode) {
+        e.preventDefault();
+        handleSwitchEpisode(prevEpisode);
+      } else if (e.key === "]" && nextEpisode) {
+        e.preventDefault();
+        handleSwitchEpisode(nextEpisode);
+      } else if (e.key === "b" || e.key === "B") {
+        e.preventDefault();
+        void handleToggleGoodDoujin();
+      } else if (e.key === "k" || e.key === "K") {
+        e.preventDefault();
+        void handleToggleFlag();
       } else if (e.key === "r" && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
         e.preventDefault();
-        if (payload) {
-          onRandomNext(payload.chapter.work_id, payload.chapter.id, currentPage);
-        }
-      } else if (
-        (e.key === "R" && e.shiftKey) ||
-        e.key === "Backspace"
-      ) {
+        handleTriggerRandom("filtered");
+      } else if (e.key === "g" && !e.ctrlKey && !e.metaKey) {
+        e.preventDefault();
+        handleTriggerRandom("good_doujin");
+      } else if ((e.key === "R" && e.shiftKey) || e.key === "Backspace") {
         if (canStepBackRandom) {
           e.preventDefault();
-          onRandomBack();
+          handleTriggerRandomBack();
         }
       }
     };
@@ -463,29 +745,39 @@ export function ReaderView({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     contextMenu,
+    overviewOpen,
+    episodesOpen,
     settingsOpen,
     isFullscreen,
     mode,
     direction,
-    payload,
-    currentPage,
+    prevEpisode,
+    nextEpisode,
     canStepBackRandom,
     stepPage,
     resetZoom,
     handleToggleFullscreen,
     toggleSpreadOffset,
     cycleMode,
-    onClose,
-    onRandomNext,
-    onRandomBack,
+    toggleThumbStripPinned,
+    handleSwitchEpisode,
+    handleToggleGoodDoujin,
+    handleToggleFlag,
+    handleCloseSafely,
+    handleTriggerRandom,
+    handleTriggerRandomBack,
   ]);
 
   // 滚轮翻页 & Ctrl+滚轮缩放
   const handleWheel = (e: React.WheelEvent) => {
+    if (overviewOpen || episodesOpen) return;
+
     if (e.ctrlKey) {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 0.15 : -0.15;
-      setZoom((z) => Math.max(0.5, Math.min(4, Number((z + factor).toFixed(2)))));
+      setZoom((z) =>
+        Math.max(0.5, Math.min(4, Number((z + factor).toFixed(2)))),
+      );
       return;
     }
 
@@ -654,12 +946,18 @@ export function ReaderView({
       ? visualOrderForSpread(activeSpread, direction)
       : [currentPage];
 
+  const isDualSpreadActive =
+    mode === "smart_spread" && visibleSpreadPages.length === 2;
+
   return (
     <div
       className={`fixed inset-0 z-50 flex flex-col overflow-hidden text-on-surface select-none ${bgClass}`}
       style={
         bgMode === "adaptive" && adaptiveColor
-          ? { backgroundColor: adaptiveColor, transition: "background-color 280ms ease" }
+          ? {
+              backgroundColor: adaptiveColor,
+              transition: "background-color 280ms ease",
+            }
           : undefined
       }
       onClick={() => setContextMenu(null)}
@@ -669,14 +967,16 @@ export function ReaderView({
     >
       {/* 顶部悬浮工具栏 */}
       <header
-        className={`absolute top-0 right-0 left-0 z-30 flex h-13 items-center justify-between gap-4 bg-surface-container-lowest/85 px-4 backdrop-blur-md transition-transform duration-200 ${
-          hudVisible ? "translate-y-0" : "-translate-y-full"
+        className={`absolute top-0 right-0 left-0 z-30 flex h-13 items-center justify-between gap-3 bg-surface-container-lowest/88 px-4 backdrop-blur-md transition-transform duration-200 ${
+          hudVisible || overviewOpen || episodesOpen
+            ? "translate-y-0"
+            : "-translate-y-full"
         }`}
       >
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseSafely}
             className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface hover:bg-surface-container-high"
             title="返回 (Esc)"
           >
@@ -698,6 +998,77 @@ export function ReaderView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {/* 选集 + 上/下一集（多篇时显示快捷翻集） */}
+          {workChapters.length > 0 && (
+            <div className="flex items-center rounded-full bg-surface-container p-0.5">
+              {workChapters.length > 1 && (
+                <button
+                  type="button"
+                  disabled={!prevEpisode}
+                  onClick={() => prevEpisode && handleSwitchEpisode(prevEpisode)}
+                  title="上一集 ([)"
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:text-on-surface disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setOverviewOpen(false);
+                  setSettingsOpen(false);
+                  setEpisodesOpen((v) => !v);
+                }}
+                title="选集目录 (C)"
+                className={`flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors ${
+                  episodesOpen
+                    ? "bg-secondary-container text-on-secondary-container"
+                    : "text-on-surface hover:bg-surface-container-high"
+                }`}
+              >
+                <ListVideo className="h-3.5 w-3.5" />
+                <span>
+                  选集
+                  {workChapters.length > 1 && currentEpisodeIndex >= 0
+                    ? ` ${currentEpisodeIndex + 1}/${workChapters.length}`
+                    : ""}
+                </span>
+              </button>
+              {workChapters.length > 1 && (
+                <button
+                  type="button"
+                  disabled={!nextEpisode}
+                  onClick={() => nextEpisode && handleSwitchEpisode(nextEpisode)}
+                  title="下一集 (])"
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:text-on-surface disabled:cursor-not-allowed disabled:opacity-35"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 全局缩略页网格总览开关 */}
+          {pages.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setEpisodesOpen(false);
+                setSettingsOpen(false);
+                setOverviewOpen((v) => !v);
+              }}
+              title="全局缩略页网格总览 (V)"
+              className={`flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors ${
+                overviewOpen
+                  ? "bg-secondary-container text-on-secondary-container"
+                  : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+              }`}
+            >
+              <Grid2x2 className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">缩略页</span>
+            </button>
+          )}
+
           {/* 模式切换 */}
           <div className="flex items-center rounded-full bg-surface-container p-0.5">
             {(
@@ -714,7 +1085,9 @@ export function ReaderView({
                   setMode(id);
                   resetZoom();
                   if (payload) {
-                    void patchWork(payload.chapter.work_id, { reading_mode: id });
+                    void patchWork(payload.chapter.work_id, {
+                      reading_mode: id,
+                    });
                   }
                 }}
                 className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
@@ -724,7 +1097,7 @@ export function ReaderView({
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
-                <span>{label}</span>
+                <span className="hidden xl:inline">{label}</span>
               </button>
             ))}
           </div>
@@ -735,7 +1108,7 @@ export function ReaderView({
                 type="button"
                 onClick={toggleSpreadOffset}
                 title="切换封面单独成页 / 修正跨页错位 (O)"
-                className={`cursor-pointer rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`cursor-pointer rounded-full px-2 py-1 text-xs font-medium transition-colors ${
                   spreadOffset === 1
                     ? "bg-surface-container-high text-on-surface"
                     : "bg-primary-container text-on-primary-container"
@@ -748,7 +1121,7 @@ export function ReaderView({
                 type="button"
                 onClick={toggleDirection}
                 title="切换翻页方向 RTL / LTR"
-                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-2.5 py-1 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
+                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-2 py-1 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
               >
                 <ArrowLeftRight className="h-3.5 w-3.5" />
                 {direction.toUpperCase()}
@@ -756,11 +1129,45 @@ export function ReaderView({
             </>
           )}
 
+          {/* Mihon 章节级 ❤️ 好本子 / 🚩 标记 */}
+          <button
+            type="button"
+            onClick={() => void handleToggleGoodDoujin()}
+            title={isGoodDoujin ? "移出好本子 (B)" : "标为好本子 (B)"}
+            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
+              isGoodDoujin
+                ? "bg-surface-container-highest text-good-doujin"
+                : "text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+            }`}
+          >
+            <Heart
+              className="h-4 w-4"
+              fill={isGoodDoujin ? "currentColor" : "none"}
+            />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleToggleFlag()}
+            title={isFlagged ? "取消标记 (K)" : "添加标记 (K)"}
+            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
+              isFlagged
+                ? "bg-surface-container-highest text-flag"
+                : "text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+            }`}
+          >
+            <Flag
+              className="h-3.5 w-3.5"
+              fill={isFlagged ? "currentColor" : "none"}
+            />
+          </button>
+
+          {/* 双随机池：普通筛选池 (R) + 好本子池 (G) + 回退 */}
           {canStepBackRandom && (
             <button
               type="button"
-              onClick={onRandomBack}
-              title="退回随机历史上一本 (Shift+R / Backspace)"
+              onClick={handleTriggerRandomBack}
+              title="退回上一随机 (Shift+R / Backspace)"
               className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -768,36 +1175,36 @@ export function ReaderView({
           )}
 
           {payload && (
-            <button
-              type="button"
-              onClick={() =>
-                onRandomNext(payload.chapter.work_id, payload.chapter.id, currentPage)
-              }
-              title="随机换下一本 (R)"
-              className="flex h-8 cursor-pointer items-center gap-1 rounded-full bg-primary px-3 text-xs font-medium text-on-primary hover:opacity-90"
-            >
-              <Shuffle className="h-3.5 w-3.5" />
-              换本
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={() => handleTriggerRandom("filtered")}
+                title="普通筛选池随机下一本 (R)"
+                className="flex h-8 cursor-pointer items-center gap-1 rounded-full bg-primary px-2.5 text-xs font-medium text-on-primary hover:opacity-90"
+              >
+                <Shuffle className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">换本</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleTriggerRandom("good_doujin")}
+                title="好本子随机池下一本 (G)"
+                className="flex h-8 cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-2.5 text-xs font-medium text-good-doujin hover:bg-surface-container-highest"
+              >
+                <Dices className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">好本</span>
+              </button>
+            </>
           )}
 
           <button
             type="button"
-            onClick={() => void handleToggleFavorite()}
-            title={favorite ? "取消收藏" : "收藏"}
-            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
-              favorite
-                ? "bg-primary-container text-on-primary-container"
-                : "text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
-            }`}
-          >
-            <Heart className="h-4 w-4" fill={favorite ? "currentColor" : "none"} />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSettingsOpen((v) => !v)}
-            title="画质与显示微调"
+            onClick={() => {
+              setOverviewOpen(false);
+              setEpisodesOpen(false);
+              setSettingsOpen((v) => !v);
+            }}
+            title="阅读显示与双页分界设置"
             className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
               settingsOpen
                 ? "bg-secondary-container text-on-secondary-container"
@@ -828,6 +1235,34 @@ export function ReaderView({
           onClick={(e) => e.stopPropagation()}
           className="absolute top-15 right-4 z-40 flex w-72 flex-col gap-4 rounded-2xl border border-outline-variant/60 bg-surface-container-high/95 p-4 text-xs shadow-xl backdrop-blur-md"
         >
+          {mode === "smart_spread" && (
+            <div>
+              <div className="mb-2 text-on-surface-variant">双页中缝分界感</div>
+              <div className="grid grid-cols-3 gap-1.5">
+                {(
+                  [
+                    { id: "none", label: "无" },
+                    { id: "line", label: "细线" },
+                    { id: "spine", label: "书脊阴影" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => updateDividerMode(opt.id)}
+                    className={`cursor-pointer rounded-lg py-1.5 font-medium transition-colors ${
+                      dividerMode === opt.id
+                        ? "bg-secondary-container text-on-secondary-container"
+                        : "bg-surface-container text-on-surface-variant hover:text-on-surface"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div>
             <div className="mb-2 text-on-surface-variant">画布背景</div>
             <div className="grid grid-cols-3 gap-1.5">
@@ -889,7 +1324,9 @@ export function ReaderView({
             <div>
               <div className="mb-1.5 flex justify-between text-on-surface-variant">
                 <span>条漫最大宽度</span>
-                <span className="font-mono text-on-surface">{webtoonMaxWidth}px</span>
+                <span className="font-mono text-on-surface">
+                  {webtoonMaxWidth}px
+                </span>
               </div>
               <input
                 type="range"
@@ -952,11 +1389,15 @@ export function ReaderView({
           </div>
 
           <div className="flex items-center justify-between border-t border-outline-variant/40 pt-3">
-            <span className="text-on-surface-variant">缩放 {Math.round(zoom * 100)}%</span>
+            <span className="text-on-surface-variant">
+              缩放 {Math.round(zoom * 100)}%
+            </span>
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                onClick={() =>
+                  setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))
+                }
                 className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg bg-surface-container text-on-surface"
               >
                 <ZoomOut className="h-3.5 w-3.5" />
@@ -970,7 +1411,9 @@ export function ReaderView({
               </button>
               <button
                 type="button"
-                onClick={() => setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))}
+                onClick={() =>
+                  setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))
+                }
                 className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg bg-surface-container text-on-surface"
               >
                 <ZoomIn className="h-3.5 w-3.5" />
@@ -978,6 +1421,201 @@ export function ReaderView({
             </div>
           </div>
         </aside>
+      )}
+
+      {/* 选集侧滑抽屉（作品内全部篇目，带缩略封面/进度/标记） */}
+      {episodesOpen && payload && (
+        <div
+          onClick={() => setEpisodesOpen(false)}
+          className="fixed inset-0 top-13 z-40 flex justify-end bg-surface-container-lowest/55 backdrop-blur-xs"
+        >
+          <aside
+            onClick={(e) => e.stopPropagation()}
+            className="flex h-full w-96 max-w-full flex-col border-l border-outline-variant/60 bg-surface-container/98 shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-outline-variant/50 px-4 py-3">
+              <div className="min-w-0">
+                <div className="truncate text-sm font-semibold text-on-surface">
+                  选集（{workChapters.length}）
+                </div>
+                <div className="truncate text-[11px] text-on-surface-variant">
+                  {payload.chapter.work_title}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEpisodesOpen(false)}
+                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
+              <div className="flex flex-col gap-1.5">
+                {workChapters.map((ch, idx) => {
+                  const active = ch.id === chapterId;
+                  const prog = computeChapterProgressUi(
+                    ch.read_page,
+                    ch.page_count,
+                    ch.is_read,
+                    Boolean(ch.last_read_at),
+                  );
+                  return (
+                    <button
+                      key={ch.id}
+                      ref={active ? activeEpisodeRef : undefined}
+                      type="button"
+                      onClick={() => handleSwitchEpisode(ch)}
+                      className={`flex w-full cursor-pointer items-center gap-3 rounded-xl p-2 text-left transition-colors ${
+                        active
+                          ? "bg-secondary-container/80 ring-1 ring-primary"
+                          : "bg-surface-container-low hover:bg-surface-container-high"
+                      }`}
+                    >
+                      <div className="relative h-16 w-11 shrink-0 overflow-hidden rounded-md">
+                        <CoverImage
+                          src={chapterCoverUrl(ch.id, ch.updated_at)}
+                          alt={ch.display_title}
+                          className={`h-full w-full ${
+                            ch.is_read && !active ? "opacity-55" : ""
+                          }`}
+                        />
+                        <span className="absolute top-0.5 left-0.5 rounded bg-cover-badge-bg px-1 font-mono text-[9px] text-cover-badge-fg">
+                          {idx + 1}
+                        </span>
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`line-clamp-2 text-xs leading-snug font-medium ${
+                            ch.is_read && !active
+                              ? "text-on-surface-variant"
+                              : "text-on-surface"
+                          }`}
+                        >
+                          {ch.display_title}
+                        </div>
+
+                        <div className="mt-1 flex items-center gap-2 text-[10px] text-on-surface-variant">
+                          {prog ? (
+                            <span className="font-mono">
+                              {prog.readPages}/{prog.totalPages} 页
+                            </span>
+                          ) : (
+                            <span className="uppercase">{ch.source_type}</span>
+                          )}
+                          {ch.is_read && (
+                            <CheckCircle2 className="h-3 w-3 text-tertiary" />
+                          )}
+                          {ch.is_good_doujin && (
+                            <Heart
+                              className="h-3 w-3 text-good-doujin"
+                              fill="currentColor"
+                            />
+                          )}
+                          {ch.is_flagged && (
+                            <Flag
+                              className="h-3 w-3 text-flag"
+                              fill="currentColor"
+                            />
+                          )}
+                        </div>
+
+                        {prog && prog.percent > 0 && (
+                          <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-surface-container-highest">
+                            <div
+                              className={`h-full ${
+                                ch.is_read ? "bg-tertiary" : "bg-primary"
+                              }`}
+                              style={{ width: `${prog.percent}%` }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* 全局缩略页网格总览浮层（多列铺开全部页面，点击直达） */}
+      {overviewOpen && payload && pages.length > 0 && (
+        <div
+          onClick={() => setOverviewOpen(false)}
+          className="fixed inset-0 top-13 z-40 flex flex-col bg-surface-container-lowest/94 backdrop-blur-md"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex items-center justify-between border-b border-outline-variant/50 px-6 py-3"
+          >
+            <div className="flex items-center gap-3 text-xs">
+              <span className="text-sm font-semibold text-on-surface">
+                缩略页总览
+              </span>
+              <span className="font-mono text-on-surface-variant">
+                当前第 {currentPage + 1} / {pages.length} 页
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setOverviewOpen(false)}
+              className="flex h-8 cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-3 text-xs text-on-surface hover:bg-surface-container-highest"
+            >
+              <X className="h-3.5 w-3.5" />
+              关闭 (V)
+            </button>
+          </div>
+
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="min-h-0 flex-1 overflow-y-auto p-6"
+          >
+            <div className="mx-auto grid max-w-7xl grid-cols-[repeat(auto-fill,minmax(136px,1fr))] gap-3.5">
+              {pages.map((p) => {
+                const isActive =
+                  mode === "smart_spread" && activeSpread
+                    ? activeSpread.pages.includes(p.index)
+                    : p.index === currentPage;
+                return (
+                  <button
+                    key={p.index}
+                    type="button"
+                    onClick={() => {
+                      jumpToPageByUser(p.index);
+                      setOverviewOpen(false);
+                    }}
+                    className={`group relative flex cursor-pointer flex-col overflow-hidden rounded-lg bg-surface-container p-1.5 transition-all ${
+                      isActive
+                        ? "bg-primary-container/60 ring-2 ring-primary"
+                        : "hover:bg-surface-container-high"
+                    }`}
+                  >
+                    <div className="relative flex aspect-[2/3] w-full items-center justify-center overflow-hidden rounded bg-surface-container-lowest">
+                      <img
+                        src={chapterPageUrl(payload.chapter.id, p.index, true)}
+                        alt={`第 ${p.index + 1} 页`}
+                        loading="lazy"
+                        className="h-full w-full object-contain transition-transform duration-200 group-hover:scale-[1.03]"
+                      />
+                      <span className="absolute top-1 left-1 rounded bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] font-medium text-cover-badge-fg">
+                        {p.index + 1}
+                      </span>
+                      {p.is_landscape && (
+                        <span className="absolute right-1 bottom-1 rounded bg-cover-badge-bg px-1 py-0.5 text-[9px] text-cover-badge-fg">
+                          跨页
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* 主画布区域 */}
@@ -994,7 +1632,7 @@ export function ReaderView({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCloseSafely}
             className="cursor-pointer rounded-full bg-surface-container-high px-4 py-1.5 text-xs text-on-surface"
           >
             返回
@@ -1027,39 +1665,64 @@ export function ReaderView({
             style={{
               transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
               transformOrigin: "center center",
-              transition: dragRef.current.active ? "none" : "transform 120ms ease-out",
+              transition: dragRef.current.active
+                ? "none"
+                : "transform 120ms ease-out",
             }}
           >
-            {mode === "smart_spread" && visibleSpreadPages.length === 2 ? (
-              <div className="flex h-full w-full items-center justify-center gap-0">
+            {isDualSpreadActive ? (
+              <div
+                className={`flex h-full w-full items-center justify-center ${
+                  dividerMode === "spine" ? "gap-[6px]" : "gap-0"
+                }`}
+              >
                 {visibleSpreadPages.map((pageIdx, pos) => {
                   const pageMeta = pages[pageIdx];
                   const url = chapterPageUrl(payload.chapter.id, pageIdx, false);
                   return (
                     <div
                       key={`${payload.chapter.id}-${pageIdx}`}
-                      className={`flex h-full max-w-[50%] items-center overflow-hidden ${
+                      className={`flex h-full max-w-[calc(50%-3px)] items-center overflow-hidden ${
                         pos === 0 ? "justify-end" : "justify-start"
                       }`}
                     >
-                      <img
-                        src={url}
-                        alt={pageMeta?.entry_name ?? `第 ${pageIdx + 1} 页`}
-                        crossOrigin="anonymous"
-                        draggable={false}
-                        onLoad={(e) =>
-                          handlePageImageLoad(pageIdx, url, e.currentTarget)
-                        }
-                        onContextMenu={(e) =>
-                          openPageContextMenu(
-                            e,
-                            pageIdx,
-                            pageMeta?.entry_name ?? `page_${pageIdx + 1}.png`,
-                          )
-                        }
-                        className="max-h-full max-w-full object-contain"
-                        style={getCropStyle(pageIdx)}
-                      />
+                      {/* 包裹层贴合图片实际尺寸，以便书脊内侧微阴影精准贴在纸页边缘 */}
+                      <div className="relative flex h-full max-h-full items-center">
+                        <img
+                          src={url}
+                          alt={pageMeta?.entry_name ?? `第 ${pageIdx + 1} 页`}
+                          crossOrigin="anonymous"
+                          draggable={false}
+                          onLoad={(e) =>
+                            handlePageImageLoad(pageIdx, url, e.currentTarget)
+                          }
+                          onContextMenu={(e) =>
+                            openPageContextMenu(
+                              e,
+                              pageIdx,
+                              pageMeta?.entry_name ?? `page_${pageIdx + 1}.png`,
+                            )
+                          }
+                          className="max-h-full max-w-full object-contain"
+                          style={getCropStyle(pageIdx)}
+                        />
+                        {dividerMode === "spine" && (
+                          <div
+                            aria-hidden="true"
+                            className={`pointer-events-none absolute top-0 bottom-0 w-7 ${
+                              pos === 0
+                                ? "right-0 reader-spine-shadow-left"
+                                : "left-0 reader-spine-shadow-right"
+                            }`}
+                          />
+                        )}
+                        {dividerMode === "line" && pos === 0 && (
+                          <div
+                            aria-hidden="true"
+                            className="pointer-events-none absolute top-0 right-0 bottom-0 w-px bg-reader-spine-line"
+                          />
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -1150,23 +1813,23 @@ export function ReaderView({
         </div>
       )}
 
-      {/* 底部热区：鼠标移到底边自动呼出缩略图条 */}
-      <div
-        className="fixed right-0 bottom-0 left-0 z-20 h-6"
-        onMouseEnter={() => setThumbStripOpen(true)}
-      />
-
-      {/* 底部进度条与悬浮缩略图条 */}
+      {/* 底部进度条与可锁定缩略图条 */}
       <footer
-        onMouseLeave={() => setThumbStripOpen(false)}
-        className={`absolute right-0 bottom-0 left-0 z-30 flex flex-col bg-surface-container-lowest/90 backdrop-blur-md transition-transform duration-200 ${
-          hudVisible || thumbStripOpen ? "translate-y-0" : "translate-y-full"
+        onClick={(e) => e.stopPropagation()}
+        className={`absolute right-0 bottom-0 left-0 z-30 flex flex-col bg-surface-container-lowest/92 backdrop-blur-md transition-transform duration-200 ${
+          hudVisible && !overviewOpen ? "translate-y-0" : "translate-y-full"
         }`}
       >
-        {thumbStripOpen && payload && pages.length > 0 && (
+        {thumbStripPinned && payload && pages.length > 0 && (
           <div
             ref={thumbStripRef}
-            className="flex gap-2 overflow-x-auto border-b border-outline-variant/40 px-4 py-2.5"
+            onWheel={(e) => {
+              if (Math.abs(e.deltaY) > 0 && thumbStripRef.current) {
+                e.stopPropagation();
+                thumbStripRef.current.scrollLeft += e.deltaY;
+              }
+            }}
+            className="flex gap-2 overflow-x-auto border-b border-outline-variant/40 px-4 py-2"
           >
             {mode === "smart_spread"
               ? spreads.map((slot) => {
@@ -1176,10 +1839,8 @@ export function ReaderView({
                     <button
                       key={slot.spreadIndex}
                       type="button"
-                      onClick={() => {
-                        setCurrentPage(slot.pages[0]);
-                        resetZoom();
-                      }}
+                      data-thumb-active={isCurrent ? "1" : "0"}
+                      onClick={() => jumpToPageByUser(slot.pages[0])}
                       className={`flex shrink-0 cursor-pointer flex-col items-center gap-1 rounded-lg p-1 transition-colors ${
                         isCurrent
                           ? "bg-primary-container ring-1 ring-primary"
@@ -1209,16 +1870,8 @@ export function ReaderView({
                     <button
                       key={p.index}
                       type="button"
-                      onClick={() => {
-                        setCurrentPage(p.index);
-                        resetZoom();
-                        if (mode === "webtoon" && webtoonContainerRef.current) {
-                          const target = webtoonContainerRef.current.querySelector(
-                            `[data-page-index="${p.index}"]`,
-                          );
-                          target?.scrollIntoView({ behavior: "smooth" });
-                        }
-                      }}
+                      data-thumb-active={isCurrent ? "1" : "0"}
+                      onClick={() => jumpToPageByUser(p.index)}
                       className={`flex shrink-0 cursor-pointer flex-col items-center gap-1 rounded-lg p-1 transition-colors ${
                         isCurrent
                           ? "bg-primary-container ring-1 ring-primary"
@@ -1240,18 +1893,25 @@ export function ReaderView({
           </div>
         )}
 
-        {/* 进度滑条 */}
+        {/* 进度滑条与快捷开关 */}
         {payload && pages.length > 0 && (
-          <div className="flex h-11 items-center gap-4 px-5">
+          <div className="flex h-11 items-center gap-3 px-4">
             <button
               type="button"
-              onClick={() => setThumbStripOpen((v) => !v)}
-              className="shrink-0 cursor-pointer font-mono text-xs text-on-surface hover:text-primary"
-              title="展开/收起缩略图导航条"
+              onClick={toggleThumbStripPinned}
+              className={`flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors ${
+                thumbStripPinned
+                  ? "bg-secondary-container text-on-secondary-container"
+                  : "bg-surface-container-high text-on-surface-variant hover:text-on-surface"
+              }`}
+              title="展开/收起底部缩略图条 (T)"
             >
-              {mode === "smart_spread" && activeSpread
-                ? `${formatSpreadLabel(activeSpread)} / ${pages.length}`
-                : `${currentPage + 1} / ${pages.length}`}
+              <Images className="h-3.5 w-3.5" />
+              <span className="font-mono">
+                {mode === "smart_spread" && activeSpread
+                  ? `${formatSpreadLabel(activeSpread)} / ${pages.length}`
+                  : `${currentPage + 1} / ${pages.length}`}
+              </span>
             </button>
 
             <input
@@ -1267,22 +1927,26 @@ export function ReaderView({
                 const v = Number(e.target.value);
                 if (mode === "smart_spread") {
                   const target = spreads[v];
-                  if (target) setCurrentPage(target.pages[0]);
+                  if (target) jumpToPageByUser(target.pages[0]);
                 } else {
-                  setCurrentPage(v);
-                  if (mode === "webtoon" && webtoonContainerRef.current) {
-                    const node = webtoonContainerRef.current.querySelector(
-                      `[data-page-index="${v}"]`,
-                    );
-                    node?.scrollIntoView();
-                  }
+                  jumpToPageByUser(v);
                 }
               }}
               className="flex-1 accent-primary"
             />
 
-            <span className="hidden shrink-0 text-[11px] text-on-surface-variant md:inline">
-              M 切模式 · O 纠偏 · R 换本 · F 全屏 · 右键设封面
+            <button
+              type="button"
+              onClick={() => setOverviewOpen(true)}
+              title="展开全局多列缩略页网格 (V)"
+              className="flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-2.5 text-[11px] font-medium text-on-surface hover:bg-surface-container-highest"
+            >
+              <Grid2x2 className="h-3 w-3" />
+              全局页
+            </button>
+
+            <span className="hidden shrink-0 text-[11px] text-on-surface-variant xl:inline">
+              T 缩略条 · V 总览 · C 选集 · R/G 随机 · B 好本子
             </span>
           </div>
         )}

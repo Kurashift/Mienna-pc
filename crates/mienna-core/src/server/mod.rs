@@ -117,26 +117,46 @@ fn is_allowed_local_origin(origin: &HeaderValue) -> bool {
 /// 本机桌面与局域网/手机 Mihon 共享的核心阅读、书库与双向同步路由（API 单一事实来源）。
 fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
     Router::new()
-        // 书库浏览、同源筛选与标签/合集查看
+        // 书库浏览、同源筛选、标记与标签/合集查看
         .route("/works", get(library::list_works_handler))
+        .route("/works/hidden", get(library::list_hidden_works_handler))
         .route(
             "/works/{id}",
             get(library::get_work_detail_handler).patch(library::patch_work_handler),
         )
         .route("/works/{id}/chapters", get(library::list_work_chapters_handler))
+        .route(
+            "/works/{id}/read-state",
+            post(library::set_work_read_state_handler),
+        )
+        .route(
+            "/works/{id}/good-doujin",
+            post(library::set_work_good_doujin_handler),
+        )
+        .route("/works/{id}/flag", post(library::set_work_flag_handler))
+        .route("/works/{id}/hide", post(library::set_work_hidden_handler))
         .route("/chapters", get(library::list_chapters_handler))
         .route("/chapters/{id}", patch(organize::patch_chapter_handler))
+        .route(
+            "/chapters/{id}/good-doujin",
+            post(library::set_chapter_good_doujin_handler),
+        )
+        .route(
+            "/chapters/{id}/flag",
+            post(library::set_chapter_flag_handler),
+        )
         .route("/authors", get(library::list_authors_handler))
         .route("/history", get(library::list_history_handler))
         .route("/tree", get(library::browse_tree_handler))
         .route("/tags", get(organize::list_tags_handler))
         .route("/collections", get(organize::list_collections_handler))
-        // 阅读器页面流（含移动端缩放）、进度回写、封面与随机看缘分
+        // 阅读器页面流（含移动端缩放）、打开/进度回写、封面与双随机池
         .route("/chapters/{id}/pages", get(reader::get_chapter_pages_handler))
         .route(
             "/chapters/{id}/pages/{index}",
             get(reader::get_chapter_page_image_handler),
         )
+        .route("/chapters/{id}/open", post(reader::open_chapter_handler))
         .route("/chapters/{id}/progress", post(reader::update_progress_handler))
         .route("/chapters/{id}/cover", post(reader::set_cover_handler))
         .route("/covers/{work_id}", get(reader::get_work_cover_handler))
@@ -220,10 +240,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/ops/chapters/move", post(ops::move_chapters_handler))
         .route("/ops/works/{id}/rename", post(ops::rename_work_handler))
+        .route("/ops/works/{id}/trash", post(ops::trash_work_handler))
         .route(
             "/ops/chapters/{id}/rename",
             post(ops::rename_chapter_handler),
         )
+        .route("/ops/chapters/{id}/trash", post(ops::trash_chapter_handler))
         .route("/ops/duplicates", get(ops::find_duplicates_handler))
         .route("/ops/duplicates/merge", post(ops::merge_duplicates_handler))
         .route("/ops/journal", get(ops::list_journal_handler))
@@ -414,7 +436,7 @@ mod tests {
         assert_eq!(json["database"]["connected"], true);
         assert_eq!(json["database"]["journal_mode"], "wal");
         assert_eq!(json["database"]["foreign_keys"], true);
-        assert_eq!(json["database"]["schema_version"], 2);
+        assert_eq!(json["database"]["schema_version"], 3);
     }
 
     #[tokio::test]
@@ -584,7 +606,7 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let works_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(works_json["total"], 1);
-        assert_eq!(works_json["counts"]["unread"], 1);
+        assert_eq!(works_json["counts"]["remaining"], 1);
         let chapter_id = works_json["items"][0]["first_chapter_id"].as_i64().unwrap();
         let work_id = works_json["items"][0]["id"].as_i64().unwrap();
 
@@ -625,7 +647,7 @@ mod tests {
                     .method("POST")
                     .uri(format!("/api/v1/chapters/{chapter_id}/progress"))
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"read_page": 1}"#))
+                    .body(Body::from(r#"{"read_page": 1, "completed": true}"#))
                     .unwrap(),
             )
             .await
@@ -634,6 +656,7 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let prog_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(prog_json["is_read"], true);
+        assert!(prog_json["marked_read_at"].is_i64());
 
         let resp = app
             .oneshot(

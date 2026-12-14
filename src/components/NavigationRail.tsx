@@ -1,14 +1,6 @@
-import {
-  BookOpen,
-  Clock,
-  FolderTree,
-  Moon,
-  Settings,
-  Sun,
-  Wrench,
-} from "lucide-react";
+import { BookOpen, Clock, Moon, Settings, Sun } from "lucide-react";
 
-export type NavTab = "library" | "browse" | "history" | "manage" | "settings";
+export type NavTab = "library" | "history" | "settings";
 export type ThemeId = "mihon-dark" | "mihon-light";
 
 interface NavigationRailProps {
@@ -24,9 +16,7 @@ const NAV_ITEMS: Array<{
   icon: typeof BookOpen;
 }> = [
   { id: "library", label: "书架", icon: BookOpen },
-  { id: "browse", label: "目录", icon: FolderTree },
   { id: "history", label: "历史", icon: Clock },
-  { id: "manage", label: "整理", icon: Wrench },
   { id: "settings", label: "设置", icon: Settings },
 ];
 
@@ -46,7 +36,10 @@ export function NavigationRail({
           M
         </div>
 
-        <nav className="flex w-full flex-col items-center gap-2" aria-label="主导航">
+        <nav
+          className="flex w-full flex-col items-center gap-2"
+          aria-label="主导航"
+        >
           {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
             const active = activeTab === id;
             return (
@@ -64,7 +57,10 @@ export function NavigationRail({
                       : "text-on-surface-variant group-hover:bg-surface-container-high group-hover:text-on-surface"
                   }`}
                 >
-                  <Icon className="h-[18px] w-[18px]" strokeWidth={active ? 2.2 : 1.8} />
+                  <Icon
+                    className="h-[18px] w-[18px]"
+                    strokeWidth={active ? 2.2 : 1.8}
+                  />
                 </span>
                 <span
                   className={`text-[11px] font-medium ${

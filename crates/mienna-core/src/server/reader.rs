@@ -33,6 +33,7 @@ pub struct ChapterPagesResponse {
     pub work_reading_mode: String,
     pub work_spread_offset: i64,
     pub work_favorite: bool,
+    pub work_chapters: Vec<ChapterItem>,
     pub pages: Vec<PageItemResponse>,
 }
 
@@ -64,6 +65,7 @@ where
 pub struct ProgressUpdateRequest {
     pub read_page: i64,
     pub is_read: Option<bool>,
+    pub completed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,10 +134,11 @@ pub async fn get_chapter_pages_handler(
         let conn = st.db.get_conn()?;
         let loc = queries::get_chapter_disk_location(&conn, chapter_id)?;
         let work_detail = queries::get_work_detail(&conn, loc.work_id)?;
-        let chapter = work_detail
-            .chapters
-            .into_iter()
+        let work_chapters = work_detail.chapters;
+        let chapter = work_chapters
+            .iter()
             .find(|c| c.id == chapter_id)
+            .cloned()
             .ok_or_else(|| CoreError::NotFound(format!("未找到篇目 id={chapter_id}")))?;
 
         let page_items = pages
@@ -157,6 +160,7 @@ pub async fn get_chapter_pages_handler(
             work_reading_mode: work_detail.work.reading_mode,
             work_spread_offset: work_detail.work.spread_offset,
             work_favorite: work_detail.work.favorite,
+            work_chapters,
             pages: page_items,
         })
     })
@@ -257,6 +261,19 @@ pub async fn get_chapter_page_image_handler(
     Ok(image_response(bytes, content_type, "public, max-age=86400"))
 }
 
+pub async fn open_chapter_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+) -> CoreResult<Json<ChapterItem>> {
+    let db = state.db.clone();
+    let updated = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::touch_chapter_opened(&conn, chapter_id)
+    })
+    .await??;
+    Ok(Json(updated))
+}
+
 pub async fn update_progress_handler(
     State(state): State<Arc<AppState>>,
     Path(chapter_id): Path<i64>,
@@ -265,7 +282,13 @@ pub async fn update_progress_handler(
     let db = state.db.clone();
     let updated = tokio::task::spawn_blocking(move || {
         let conn = db.get_conn()?;
-        queries::update_chapter_progress(&conn, chapter_id, req.read_page, req.is_read)
+        queries::update_chapter_progress(
+            &conn,
+            chapter_id,
+            req.read_page,
+            req.is_read,
+            req.completed,
+        )
     })
     .await??;
     Ok(Json(updated))
@@ -339,11 +362,12 @@ pub async fn get_work_cover_handler(
 ) -> CoreResult<Response> {
     let st = Arc::clone(&state);
     let bytes = tokio::task::spawn_blocking(move || {
-        let (custom_path, first_chapter_id) = {
+        let (custom_path, local_cover_path, first_chapter_id) = {
             let conn = st.db.get_conn()?;
             queries::get_work_cover_target(&conn, work_id)?
         };
 
+        // 1) 最高优先级：用户在阅读器手动设定的自定义封面
         if let Some(custom) = custom_path {
             let p = std::path::PathBuf::from(custom);
             if p.exists() {
@@ -355,6 +379,25 @@ pub async fn get_work_cover_handler(
             }
         }
 
+        // 2) 次高优先级：Mihon Local Source 作品目录根下自带的 cover.* 文件
+        if let Some(local_cover) = local_cover_path {
+            let p = std::path::PathBuf::from(&local_cover);
+            if p.exists() && p.is_file() {
+                let mtime = crate::archive::file_mtime_secs(&p);
+                let cache_key = format!("work_local_{work_id}_{mtime}");
+                let cache_path = st.thumb_cache.cover_cache_path(&cache_key);
+                if let Ok(webp) = st.thumb_cache.get_or_generate(&cache_path, 380, 570, || {
+                    let raw = std::fs::read(&p)?;
+                    Ok(raw)
+                }) {
+                    if !webp.is_empty() {
+                        return Ok(webp);
+                    }
+                }
+            }
+        }
+
+        // 3) 兜底：首篇第 1 页
         let chapter_id = first_chapter_id
             .ok_or_else(|| CoreError::NotFound(format!("作品 id={work_id} 没有可用篇目封面")))?;
         load_chapter_cover_webp(&st, chapter_id)

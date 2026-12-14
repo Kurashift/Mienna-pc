@@ -186,7 +186,14 @@ struct DiscoveredWork {
     is_single_chapter: bool,
     original_title: String,
     artist: Option<String>,
+    local_cover_path: Option<String>,
     chapters: Vec<DiscoveredChapter>,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredLibrary {
+    chapters: Vec<DiscoveredChapter>,
+    dir_covers: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -251,6 +258,17 @@ fn is_hidden_entry(entry: &walkdir::DirEntry) -> bool {
         .unwrap_or(false)
 }
 
+/// 判定是否为 Mihon Local Source 作品封面文件（如 cover.jpg / cover.png / cover.webp）。
+pub fn is_cover_image_path(path: &Path) -> bool {
+    if !is_image_path(path) {
+        return false;
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(|stem| stem.eq_ignore_ascii_case("cover"))
+        .unwrap_or(false)
+}
+
 fn dir_images_size_and_count(dir: &Path) -> (i64, i64) {
     let Ok(entries) = list_dir_image_entries(dir) else {
         return (0, 0);
@@ -264,7 +282,7 @@ fn dir_images_size_and_count(dir: &Path) -> (i64, i64) {
     (total_size, entries.len() as i64)
 }
 
-fn discover_chapters(root_path: &Path) -> CoreResult<Vec<DiscoveredChapter>> {
+fn discover_library(root_path: &Path) -> CoreResult<DiscoveredLibrary> {
     if !root_path.exists() || !root_path.is_dir() {
         return Err(CoreError::NotFound(format!(
             "书库根目录不存在或不可访问: {}",
@@ -273,7 +291,10 @@ fn discover_chapters(root_path: &Path) -> CoreResult<Vec<DiscoveredChapter>> {
     }
 
     let mut chapters = Vec::new();
-    let mut dir_has_direct_images: HashSet<PathBuf> = HashSet::new();
+    let mut container_dirs: HashSet<PathBuf> = HashSet::new();
+    let mut dir_covers_abs: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut dir_non_cover_image_counts: HashMap<PathBuf, usize> = HashMap::new();
+    let mut dir_any_image_dirs: HashSet<PathBuf> = HashSet::new();
 
     for entry in WalkDir::new(root_path)
         .follow_links(false)
@@ -299,19 +320,54 @@ fn discover_chapters(root_path: &Path) -> CoreResult<Vec<DiscoveredChapter>> {
                         file_mtime,
                         initial_page_count: 0,
                     });
+                    // 归档所在目录及其祖先目录均为作品容器目录，不可再被误识别为散图章节
+                    let mut cur = path.parent();
+                    while let Some(dir) = cur {
+                        if dir == root_path {
+                            break;
+                        }
+                        container_dirs.insert(dir.to_path_buf());
+                        cur = dir.parent();
+                    }
                 }
             } else if is_image_path(path) {
                 if let Some(parent) = path.parent() {
                     if parent != root_path {
-                        dir_has_direct_images.insert(parent.to_path_buf());
+                        dir_any_image_dirs.insert(parent.to_path_buf());
+                        if is_cover_image_path(path) {
+                            dir_covers_abs
+                                .entry(parent.to_path_buf())
+                                .or_insert_with(|| path.to_path_buf());
+                        } else {
+                            *dir_non_cover_image_counts
+                                .entry(parent.to_path_buf())
+                                .or_insert(0) += 1;
+                        }
                     }
                 }
             }
         }
     }
 
-    // 处理所有包含直接图片的文件夹
-    for dir_path in dir_has_direct_images {
+    // 自深到浅识别纯散图章节目录：若子目录已是散图章节，则其祖先目录同样视为容器目录
+    let mut candidate_img_dirs: Vec<PathBuf> = dir_any_image_dirs.into_iter().collect();
+    candidate_img_dirs.sort_by(|a, b| {
+        b.components()
+            .count()
+            .cmp(&a.components().count())
+            .then_with(|| natural_cmp(&a.display().to_string(), &b.display().to_string()))
+    });
+
+    for dir_path in candidate_img_dirs {
+        // 容器目录（下含归档或子散图章节）绝不把目录自身当作 1 页散图篇目
+        if container_dirs.contains(&dir_path) {
+            continue;
+        }
+        // 目录下只有 cover.*（例如空壳作品目录），绝不建假 1 页篇目
+        let non_cover_count = dir_non_cover_image_counts.get(&dir_path).copied().unwrap_or(0);
+        if non_cover_count == 0 {
+            continue;
+        }
         if let Some(rel_path) = normalize_rel_path(root_path, &dir_path) {
             let (file_size, page_count) = dir_images_size_and_count(&dir_path);
             if page_count > 0 {
@@ -323,16 +379,40 @@ fn discover_chapters(root_path: &Path) -> CoreResult<Vec<DiscoveredChapter>> {
                     file_mtime: file_mtime_secs(&dir_path),
                     initial_page_count: page_count,
                 });
+                let mut cur = dir_path.parent();
+                while let Some(anc) = cur {
+                    if anc == root_path {
+                        break;
+                    }
+                    container_dirs.insert(anc.to_path_buf());
+                    cur = anc.parent();
+                }
             }
         }
     }
 
+    let mut dir_covers: HashMap<String, String> = HashMap::new();
+    for (dir_abs, cover_abs) in dir_covers_abs {
+        if let Some(rel) = normalize_rel_path(root_path, &dir_abs) {
+            dir_covers.insert(rel, cover_abs.display().to_string());
+        }
+    }
+
     chapters.sort_by(|a, b| natural_cmp(&a.rel_path, &b.rel_path));
-    Ok(chapters)
+    Ok(DiscoveredLibrary {
+        chapters,
+        dir_covers,
+    })
 }
 
-/// 按 docs/architecture.md 3.1 节确定性两层映射规则将篇目归组为作品。
-fn group_chapters_into_works(chapters: Vec<DiscoveredChapter>) -> Vec<DiscoveredWork> {
+/// 按两层映射与 Mihon Local Source 规范将篇目归组为作品：
+/// - 根目录直接裸放的归档/散图目录各自为单篇作品；
+/// - 根目录下的作品容器目录（多篇，或含 cover.* / 单归档的 Mihon 作品目录）统一归为 1 部作品，杜绝重复；
+/// - 归组结束后统一按实际章节数计算 `is_single_chapter`，绝不遗留脏标志。
+fn group_chapters_into_works(
+    chapters: Vec<DiscoveredChapter>,
+    dir_covers: &HashMap<String, String>,
+) -> Vec<DiscoveredWork> {
     let mut subtree_counts: HashMap<String, usize> = HashMap::new();
     for ch in &chapters {
         let mut cursor = parent_rel(&ch.rel_path);
@@ -346,7 +426,8 @@ fn group_chapters_into_works(chapters: Vec<DiscoveredChapter>) -> Vec<Discovered
 
     for ch in chapters {
         let mut group_dir: Option<String> = None;
-        let mut cursor = parent_rel(&ch.rel_path);
+        let direct_parent = parent_rel(&ch.rel_path);
+        let mut cursor = direct_parent;
         while !cursor.is_empty() {
             if subtree_counts.get(cursor).copied().unwrap_or(0) > 1 {
                 group_dir = Some(cursor.to_string());
@@ -355,35 +436,52 @@ fn group_chapters_into_works(chapters: Vec<DiscoveredChapter>) -> Vec<Discovered
             cursor = parent_rel(cursor);
         }
 
+        // Mihon Local Source 兼容：单篇目录（如 `<root>/<作者或作品目录>/cover.jpg + 1个.cbz`）
+        // 直接以该作品目录为 Work，不再丢弃目录名或产生孤立重复条目。
+        if group_dir.is_none() && !direct_parent.is_empty() {
+            let is_top_level_dir = !direct_parent.contains('/');
+            if dir_covers.contains_key(direct_parent)
+                || (is_top_level_dir && ch.source_type != SourceType::Dir)
+            {
+                group_dir = Some(direct_parent.to_string());
+            }
+        }
+
         if let Some(dir_rel) = group_dir {
             let dir_title = leaf_name(&dir_rel).to_string();
+            let local_cover = dir_covers.get(&dir_rel).cloned();
             let entry = work_map.entry(dir_rel.clone()).or_insert_with(|| DiscoveredWork {
                 rel_path: dir_rel,
                 is_single_chapter: false,
                 original_title: dir_title.clone(),
                 artist: Some(dir_title),
+                local_cover_path: local_cover,
                 chapters: Vec::new(),
             });
             entry.chapters.push(ch);
         } else {
             let work_title = title_from_chapter(&ch.rel_path, ch.source_type);
             let work_rel = ch.rel_path.clone();
-            work_map.insert(
-                work_rel.clone(),
-                DiscoveredWork {
-                    rel_path: work_rel,
-                    is_single_chapter: true,
-                    original_title: work_title,
-                    artist: None,
-                    chapters: vec![ch],
-                },
-            );
+            let local_cover = dir_covers.get(&work_rel).cloned();
+            let entry = work_map.entry(work_rel.clone()).or_insert_with(|| DiscoveredWork {
+                rel_path: work_rel,
+                is_single_chapter: true,
+                original_title: work_title,
+                artist: None,
+                local_cover_path: local_cover,
+                chapters: Vec::new(),
+            });
+            entry.chapters.push(ch);
         }
     }
 
     let mut works: Vec<DiscoveredWork> = work_map.into_values().collect();
     for w in &mut works {
         w.chapters.sort_by(|a, b| natural_cmp(&a.rel_path, &b.rel_path));
+        w.is_single_chapter = w.chapters.len() == 1;
+        if w.local_cover_path.is_none() {
+            w.local_cover_path = dir_covers.get(&w.rel_path).cloned();
+        }
     }
     works.sort_by(|a, b| natural_cmp(&a.rel_path, &b.rel_path));
     works
@@ -408,8 +506,8 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
         }
     };
 
-    let discovered_chapters = discover_chapters(&root_path)?;
-    let discovered_works = group_chapters_into_works(discovered_chapters);
+    let discovered = discover_library(&root_path)?;
+    let discovered_works = group_chapters_into_works(discovered.chapters, &discovered.dir_covers);
 
     // 读取该 root 下已有 works 与 chapters（含软删记录，支持路径回归/认领）
     let mut conn = db.get_conn()?;
@@ -545,20 +643,22 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
     let mut chapters_reclaimed = 0usize;
 
     for w in &discovered_works {
-        // 1) 解析或认领 Work
+        // 1) 解析或认领 Work（严格保留既有 hidden_at / translated_title / favorite / custom_cover_path）
         let work_id = if let Some(existing_w) = work_by_rel.get(&w.rel_path) {
             tx.execute(
                 "UPDATE works
                  SET is_single_chapter = ?1,
                      original_title = ?2,
                      artist = COALESCE(artist, ?3),
+                     local_cover_path = ?4,
                      deleted_at = NULL,
-                     updated_at = ?4
-                 WHERE id = ?5",
+                     updated_at = ?5
+                 WHERE id = ?6",
                 params![
                     i64::from(w.is_single_chapter),
                     &w.original_title,
                     &w.artist,
+                    &w.local_cover_path,
                     now,
                     existing_w.id
                 ],
@@ -593,13 +693,15 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                      SET rel_path = ?1,
                          is_single_chapter = ?2,
                          original_title = ?3,
+                         local_cover_path = ?4,
                          deleted_at = NULL,
-                         updated_at = ?4
-                     WHERE id = ?5",
+                         updated_at = ?5
+                     WHERE id = ?6",
                     params![
                         &w.rel_path,
                         i64::from(w.is_single_chapter),
                         &w.original_title,
+                        &w.local_cover_path,
                         now,
                         old_work_id
                     ],
@@ -610,8 +712,8 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                 tx.execute(
                     "INSERT INTO works (
                         sync_uid, root_id, rel_path, is_single_chapter,
-                        original_title, artist, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                        original_title, artist, local_cover_path, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
                     params![
                         sync_uid,
                         root_id,
@@ -619,6 +721,7 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                         i64::from(w.is_single_chapter),
                         &w.original_title,
                         &w.artist,
+                        &w.local_cover_path,
                         now
                     ],
                 )?;
@@ -679,6 +782,17 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                             existing_ch.id
                         ],
                     )?;
+                    // 同步迁移该篇目挂在旧 work_id 下的好本子 / 标记归属，避免合集重组后标记失效
+                    if existing_ch.work_id != work_id {
+                        tx.execute(
+                            "UPDATE good_doujins SET work_id = ?1 WHERE chapter_id = ?2",
+                            params![work_id, existing_ch.id],
+                        )?;
+                        tx.execute(
+                            "UPDATE chapter_flags SET work_id = ?1 WHERE chapter_id = ?2",
+                            params![work_id, existing_ch.id],
+                        )?;
+                    }
                     // 若源文件 mtime/size 变动，清理过期页宽高缓存以便重新探测
                     if existing_ch.file_mtime != ch.file_mtime
                         || existing_ch.file_size != ch.file_size
@@ -734,6 +848,16 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                             old_ch.id
                         ],
                     )?;
+                    if old_ch.work_id != work_id {
+                        tx.execute(
+                            "UPDATE good_doujins SET work_id = ?1 WHERE chapter_id = ?2",
+                            params![work_id, old_ch.id],
+                        )?;
+                        tx.execute(
+                            "UPDATE chapter_flags SET work_id = ?1 WHERE chapter_id = ?2",
+                            params![work_id, old_ch.id],
+                        )?;
+                    }
                     active_chapter_ids.insert(old_ch.id);
                 } else {
                     let sync_uid = new_sync_uid();
@@ -956,5 +1080,85 @@ mod tests {
         assert_eq!(favorite, 1);
         assert_eq!(read_page, 5);
         assert_eq!(is_read, 1);
+    }
+
+    #[test]
+    fn mihon_local_source_cover_files_do_not_create_fake_chapters_or_duplicates() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("local");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. 多篇目录 + cover.jpg（标准 Mihon 结构）
+        let multi_dir = root.join("(A)C (Yoshi Yoshiyuki)");
+        std::fs::create_dir_all(&multi_dir).unwrap();
+        std::fs::write(multi_dir.join("cover.jpg"), make_png(600, 900, [10, 20, 30])).unwrap();
+        write_cbz(
+            &multi_dir.join("Book1.cbz"),
+            &[
+                ("01.png", make_png(600, 900, [40, 50, 60])),
+                ("02.png", make_png(600, 900, [45, 55, 65])),
+            ],
+        );
+        write_cbz(
+            &multi_dir.join("Book2.cbz"),
+            &[("01.png", make_png(600, 900, [70, 80, 90]))],
+        );
+
+        // 2. 单篇目录 + cover.webp（不应拆成 2 个重复作品）
+        let single_dir = root.join("Aineko");
+        std::fs::create_dir_all(&single_dir).unwrap();
+        std::fs::write(single_dir.join("cover.webp"), make_png(600, 900, [11, 22, 33])).unwrap();
+        write_cbz(
+            &single_dir.join("OnlyOne.cbz"),
+            &[("01.png", make_png(600, 900, [88, 77, 66]))],
+        );
+
+        // 3. 仅有 cover.jpg 的空壳目录（应被忽略，绝不建 1 页假作品）
+        let empty_dir = root.join("EmptyCoverOnly");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(empty_dir.join("cover.jpg"), make_png(600, 900, [99, 99, 99])).unwrap();
+
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let root_id: i64 = {
+            let conn = db.get_conn().unwrap();
+            let now = now_unix_ms();
+            conn.execute(
+                "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+                 VALUES (?1, 'local', 1, ?2, ?2)",
+                params![root.display().to_string(), now],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        let report = scan_root(&db, root_id).unwrap();
+        // 严格只有 2 部作品、3 篇真 .cbz（绝无 cover.* 假章节或两两重复）
+        assert_eq!(report.works_total, 2);
+        assert_eq!(report.chapters_total, 3);
+
+        let conn = db.get_conn().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT rel_path, is_single_chapter, local_cover_path,
+                        (SELECT COUNT(1) FROM chapters c WHERE c.work_id = w.id AND c.deleted_at IS NULL)
+                 FROM works w WHERE w.deleted_at IS NULL ORDER BY rel_path ASC",
+            )
+            .unwrap();
+        let works: Vec<(String, i64, Option<String>, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert_eq!(works.len(), 2);
+        assert_eq!(works[0].0, "(A)C (Yoshi Yoshiyuki)");
+        assert_eq!(works[0].1, 0, "多篇作品必须 is_single_chapter = 0");
+        assert!(works[0].2.as_deref().unwrap_or("").ends_with("cover.jpg"));
+        assert_eq!(works[0].3, 2);
+
+        assert_eq!(works[1].0, "Aineko");
+        assert_eq!(works[1].1, 1, "单篇目录应保持唯一作品且 is_single_chapter = 1");
+        assert!(works[1].2.as_deref().unwrap_or("").ends_with("cover.webp"));
+        assert_eq!(works[1].3, 1);
     }
 }

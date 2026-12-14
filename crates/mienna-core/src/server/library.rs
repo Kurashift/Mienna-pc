@@ -9,11 +9,26 @@ use serde::Deserialize;
 use crate::{
     db::queries::{
         self, AuthorGroupItem, ChapterItem, ChaptersListResponse, DirectoryTreeResponse,
-        WorkDetailResponse, WorkPatchRequest, WorksListResponse, WorksQuery,
+        HiddenWorkItem, WorkDetailResponse, WorkPatchRequest, WorksListResponse, WorksQuery,
     },
     error::CoreResult,
     server::AppState,
 };
+
+#[derive(Debug, Deserialize)]
+pub struct ToggleActiveRequest {
+    pub active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetReadStateRequest {
+    pub is_read: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SetHiddenRequest {
+    pub hidden: bool,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct TreeQuery {
@@ -131,4 +146,100 @@ pub async fn browse_tree_handler(
     })
     .await??;
     Ok(Json(resp))
+}
+
+pub async fn list_hidden_works_handler(
+    State(state): State<Arc<AppState>>,
+) -> CoreResult<Json<Vec<HiddenWorkItem>>> {
+    let db = state.db.clone();
+    let items = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::list_hidden_works(&conn)
+    })
+    .await??;
+    Ok(Json(items))
+}
+
+pub async fn set_work_hidden_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    Json(req): Json<SetHiddenRequest>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let db = state.db.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::set_work_hidden(&conn, work_id, req.hidden)
+    })
+    .await??;
+    Ok(Json(serde_json::json!({ "work_id": work_id, "hidden": req.hidden })))
+}
+
+pub async fn set_work_read_state_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    Json(req): Json<SetReadStateRequest>,
+) -> CoreResult<Json<WorkDetailResponse>> {
+    let db = state.db.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::set_work_chapters_read(&conn, work_id, req.is_read)
+    })
+    .await??;
+    Ok(Json(detail))
+}
+
+pub async fn set_work_good_doujin_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    Json(req): Json<ToggleActiveRequest>,
+) -> CoreResult<Json<WorkDetailResponse>> {
+    let db = state.db.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::set_work_good_doujin(&conn, work_id, req.active)
+    })
+    .await??;
+    Ok(Json(detail))
+}
+
+pub async fn set_work_flag_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    Json(req): Json<ToggleActiveRequest>,
+) -> CoreResult<Json<WorkDetailResponse>> {
+    let db = state.db.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::set_work_flag(&conn, work_id, req.active)
+    })
+    .await??;
+    Ok(Json(detail))
+}
+
+pub async fn set_chapter_good_doujin_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+    Json(req): Json<ToggleActiveRequest>,
+) -> CoreResult<Json<ChapterItem>> {
+    let db = state.db.clone();
+    let item = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::set_chapter_good_doujin(&conn, chapter_id, req.active)
+    })
+    .await??;
+    Ok(Json(item))
+}
+
+pub async fn set_chapter_flag_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+    Json(req): Json<ToggleActiveRequest>,
+) -> CoreResult<Json<ChapterItem>> {
+    let db = state.db.clone();
+    let item = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::set_chapter_flag(&conn, chapter_id, req.active)
+    })
+    .await??;
+    Ok(Json(item))
 }

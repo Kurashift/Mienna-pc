@@ -149,7 +149,7 @@ mod tests {
         assert!(health.connected);
         assert_eq!(health.journal_mode, "wal");
         assert!(health.foreign_keys);
-        assert_eq!(health.schema_version, 2);
+        assert_eq!(health.schema_version, 3);
 
         // 验证核心表全部存在
         let conn = db.get_conn().expect("get conn");
@@ -168,6 +168,8 @@ mod tests {
             "op_journal",
             "app_settings",
             "sync_clients",
+            "good_doujins",
+            "chapter_flags",
         ];
         for table in expected_tables {
             let exists: i64 = conn
@@ -186,6 +188,6 @@ mod tests {
         let db_reopened = Database::open(&db_path).expect("reopen database");
         let health2 = db_reopened.check_health().expect("check health after reopen");
         assert_eq!(health2.journal_mode, "wal");
-        assert_eq!(health2.schema_version, 2);
+        assert_eq!(health2.schema_version, 3);
     }
 }

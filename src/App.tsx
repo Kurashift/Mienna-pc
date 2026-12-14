@@ -10,13 +10,14 @@ import {
   pickRandomChapter,
   triggerScan,
   type LibraryRootItem,
+  type MarkFilterMode,
   type RandomPickRequest,
+  type RandomPoolKind,
   type TagItem,
 } from "./api/client";
 import type { HealthState } from "./components/BackendStatusPanel";
 import { HistoryView } from "./components/HistoryView";
 import { ImportModal } from "./components/ImportModal";
-import { LibraryToolsView } from "./components/LibraryToolsView";
 import { LibraryView } from "./components/LibraryView";
 import {
   NavigationRail,
@@ -36,6 +37,11 @@ interface ReaderSession {
   randomScope: RandomPickRequest;
 }
 
+interface SelectedWorkState {
+  workId: number;
+  markFilter?: MarkFilterMode;
+}
+
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("library");
   const [theme, setTheme] = useState<ThemeId>("mihon-dark");
@@ -44,15 +50,21 @@ export function App() {
   const [scanning, setScanning] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
 
-  const [selectedWorkId, setSelectedWorkId] = useState<number | null>(null);
+  const [selectedWork, setSelectedWork] = useState<SelectedWorkState | null>(
+    null,
+  );
   const [activeTagFilter, setActiveTagFilter] = useState<TagItem | null>(null);
-  const [readerSession, setReaderSession] = useState<ReaderSession | null>(null);
+  const [readerSession, setReaderSession] = useState<ReaderSession | null>(
+    null,
+  );
   const [randomStack, setRandomStack] = useState<RandomHistoryEntry[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
 
   // 拖放导入与导入弹窗
   const [dragHovering, setDragHovering] = useState(false);
-  const [importModalPaths, setImportModalPaths] = useState<string[] | null>(null);
+  const [importModalPaths, setImportModalPaths] = useState<string[] | null>(
+    null,
+  );
 
   const bumpRefresh = useCallback(() => {
     setRefreshSignal((n) => n + 1);
@@ -62,13 +74,35 @@ export function App() {
     setNotice(msg);
     window.setTimeout(
       () => setNotice((curr) => (curr === msg ? null : curr)),
-      2600,
+      2400,
     );
   }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  // 全局屏蔽无意义的浏览器原生右键菜单（输入框与纯文本选中场景除外）
+  useEffect(() => {
+    const onGlobalContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (
+        target.tagName === "INPUT" ||
+        target.tagName === "TEXTAREA" ||
+        target.isContentEditable
+      ) {
+        return;
+      }
+      const selection = window.getSelection()?.toString().trim();
+      if (selection && target.closest(".select-text")) {
+        return;
+      }
+      e.preventDefault();
+    };
+    window.addEventListener("contextmenu", onGlobalContextMenu);
+    return () => window.removeEventListener("contextmenu", onGlobalContextMenu);
+  }, []);
 
   const checkHealth = useCallback(async (signal?: AbortSignal) => {
     setHealth({ status: "loading" });
@@ -183,6 +217,17 @@ export function App() {
     [],
   );
 
+  const handleSelectChapterInReader = useCallback(
+    (chapterId: number, initialPage?: number) => {
+      setReaderSession((prev) => ({
+        chapterId,
+        initialPage,
+        randomScope: prev?.randomScope ?? {},
+      }));
+    },
+    [],
+  );
+
   const handleRandomPickFromShelf = useCallback(
     async (scope: RandomPickRequest) => {
       try {
@@ -194,7 +239,7 @@ export function App() {
           randomScope: scope,
         });
         if (picked.cooldown_reset) {
-          showNotice("冷却池已自动释放重投");
+          showNotice("本池冷却已自动重置");
         }
       } catch (err) {
         showNotice(err instanceof Error ? err.message : "没有可抽取的作品");
@@ -205,17 +250,29 @@ export function App() {
 
   const handleRandomNextInReader = useCallback(
     async (
+      pool: RandomPoolKind,
       currentWorkId: number,
       currentChapterId: number,
       currentPage: number,
     ) => {
-      const scope = readerSession?.randomScope ?? {};
+      const baseScope = readerSession?.randomScope ?? {};
+      const requestScope: RandomPickRequest =
+        pool === "good_doujin"
+          ? {
+              pool: "good_doujin",
+              root_id: baseScope.root_id,
+              exclude_work_id: currentWorkId,
+              exclude_chapter_id: currentChapterId,
+            }
+          : {
+              ...baseScope,
+              pool: baseScope.work_id ? "in_work" : "filtered",
+              exclude_work_id: baseScope.work_id ? undefined : currentWorkId,
+              exclude_chapter_id: currentChapterId,
+            };
+
       try {
-        const picked = await pickRandomChapter({
-          ...scope,
-          exclude_work_id: scope.work_id ? undefined : currentWorkId,
-          exclude_chapter_id: currentChapterId,
-        });
+        const picked = await pickRandomChapter(requestScope);
         setRandomStack((prev) => [
           ...prev,
           { chapterId: currentChapterId, pageIndex: currentPage },
@@ -223,8 +280,18 @@ export function App() {
         setReaderSession({
           chapterId: picked.chapter_id,
           initialPage: picked.read_page,
-          randomScope: scope,
+          randomScope:
+            pool === "good_doujin"
+              ? { pool: "good_doujin", root_id: baseScope.root_id }
+              : baseScope,
         });
+        if (picked.cooldown_reset) {
+          showNotice(
+            pool === "good_doujin"
+              ? "好本子随机池已开启新一轮"
+              : "本池冷却已自动重置",
+          );
+        }
       } catch (err) {
         showNotice(err instanceof Error ? err.message : "没有更多候选本子");
       }
@@ -252,7 +319,7 @@ export function App() {
   }, [bumpRefresh]);
 
   const handleSelectTab = (tab: NavTab) => {
-    setSelectedWorkId(null);
+    setSelectedWork(null);
     setActiveTab(tab);
   };
 
@@ -270,36 +337,43 @@ export function App() {
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {selectedWorkId !== null ? (
+        {selectedWork !== null ? (
           <WorkDetailView
-            workId={selectedWorkId}
+            workId={selectedWork.workId}
+            initialMarkFilter={selectedWork.markFilter}
             onBack={() => {
-              setSelectedWorkId(null);
+              setSelectedWork(null);
+              void loadRoots();
               bumpRefresh();
             }}
             onOpenReader={handleOpenReader}
             onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
             onFilterByTag={(tag) => {
               setActiveTagFilter(tag);
-              setSelectedWorkId(null);
+              setSelectedWork(null);
               setActiveTab("library");
             }}
             onNotify={showNotice}
             refreshSignal={refreshSignal}
           />
-        ) : activeTab === "library" || activeTab === "browse" ? (
+        ) : activeTab === "library" ? (
           <LibraryView
             roots={roots}
             scanning={scanning}
             onScanAll={() => void handleScanAll()}
             onOpenAddRoot={() => void handleOpenAddRoot()}
-            onOpenImport={handleOpenImport}
-            onOpenWork={(id) => setSelectedWorkId(id)}
+            onOpenWork={(workId, markFilter) =>
+              setSelectedWork({ workId, markFilter })
+            }
             onOpenReader={handleOpenReader}
             onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
             activeTagFilter={activeTagFilter}
             onClearTagFilter={() => setActiveTagFilter(null)}
-            initialViewMode={activeTab === "browse" ? "tree" : "works"}
+            onNotify={showNotice}
+            onLibraryChanged={() => {
+              void loadRoots();
+              bumpRefresh();
+            }}
             refreshSignal={refreshSignal}
           />
         ) : activeTab === "history" ? (
@@ -307,16 +381,9 @@ export function App() {
             onOpenReader={(chapterId, page) =>
               handleOpenReader(chapterId, page)
             }
-            refreshSignal={refreshSignal}
-          />
-        ) : activeTab === "manage" ? (
-          <LibraryToolsView
-            onOpenImport={handleOpenImport}
-            onDataChanged={() => {
-              void loadRoots();
-              bumpRefresh();
-            }}
+            onOpenWork={(workId) => setSelectedWork({ workId })}
             onNotify={showNotice}
+            refreshSignal={refreshSignal}
           />
         ) : (
           <SettingsView
@@ -327,6 +394,9 @@ export function App() {
               void loadRoots();
               bumpRefresh();
             }}
+            onOpenImport={handleOpenImport}
+            onNotify={showNotice}
+            refreshSignal={refreshSignal}
           />
         )}
       </div>
@@ -363,8 +433,9 @@ export function App() {
           initialPage={readerSession.initialPage}
           canStepBackRandom={randomStack.length > 0}
           onClose={handleCloseReader}
-          onRandomNext={(wid, cid, page) =>
-            void handleRandomNextInReader(wid, cid, page)
+          onSelectChapter={handleSelectChapterInReader}
+          onRandomNext={(pool, wid, cid, page) =>
+            void handleRandomNextInReader(pool, wid, cid, page)
           }
           onRandomBack={handleRandomBackInReader}
           onCoverUpdated={bumpRefresh}
