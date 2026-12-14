@@ -1,0 +1,60 @@
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::Serialize;
+use thiserror::Error;
+
+pub type CoreResult<T> = Result<T, CoreError>;
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("数据库错误: {0}")]
+    Database(#[from] rusqlite::Error),
+
+    #[error("数据库连接池错误: {0}")]
+    Pool(#[from] r2d2::Error),
+
+    #[error("数据库迁移失败（v{version} {name}）: {source}")]
+    Migration {
+        version: i64,
+        name: &'static str,
+        #[source]
+        source: rusqlite::Error,
+    },
+
+    #[error("IO 错误: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("内部任务执行错误: {0}")]
+    TaskJoin(#[from] tokio::task::JoinError),
+
+    #[error("配置或参数无效: {0}")]
+    InvalidInput(String),
+}
+
+#[derive(Debug, Serialize)]
+struct ErrorBody {
+    error: String,
+    message: String,
+}
+
+impl IntoResponse for CoreError {
+    fn into_response(self) -> Response {
+        let (status, code) = match &self {
+            CoreError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
+            CoreError::Database(_)
+            | CoreError::Pool(_)
+            | CoreError::Migration { .. }
+            | CoreError::Io(_)
+            | CoreError::TaskJoin(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        };
+
+        let body = ErrorBody {
+            error: code.to_string(),
+            message: self.to_string(),
+        };
+        (status, Json(body)).into_response()
+    }
+}

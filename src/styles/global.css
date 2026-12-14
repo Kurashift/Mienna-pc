@@ -1,0 +1,45 @@
+@import "tailwindcss";
+@import "./theme.css";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--md-background);
+    color: var(--md-on-surface);
+    font-family:
+      "Segoe UI Variable Text",
+      "Segoe UI",
+      "Microsoft YaHei UI",
+      system-ui,
+      -apple-system,
+      sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--md-outline-variant);
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background-color: var(--md-outline-variant);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--md-outline);
+  }
+}
