@@ -10,6 +10,40 @@
 
 ---
 
+## 1.5 视觉与主题系统（沿用 Mihon Material 3 体系）
+
+主题颜色、表面层级与组件语言直接复用 Mihon 的 Material 3 语义色板（源自 `TachiyomiColorScheme`），前端统一通过语义 CSS 变量驱动，便于后续零成本扩展 Mihon 的其他内置主题（Midnight Dusk / Nord / Catppuccin / Tokyo Night / Monochrome 等）与浅色模式。
+
+### 默认深色语义色板（Mihon Default Dark）
+
+| 语义 Token（CSS 变量） | 色值 | 用途 |
+| --- | --- | --- |
+| `--md-background` / `--md-surface` | `#1B1B1F` | 窗口与书架主背景 |
+| `--md-surface-container-lowest` | `#1A181D` | 最底层面板 / 凹槽 |
+| `--md-surface-container-low` | `#1E1C22` | 侧边面板 / 次级卡片 |
+| `--md-surface-container` | `#211F26` | 左侧导航栏 / 工具栏背景 |
+| `--md-surface-container-high` | `#292730` | 悬浮卡片 / 弹出菜单 / 搜索框 |
+| `--md-surface-container-highest` | `#302E38` | 选中态底色 / 输入高亮 |
+| `--md-on-surface` | `#E3E2E6` | 主文字与标题 |
+| `--md-on-surface-variant` | `#C5C6D0` | 次级文字、作者名、计数 |
+| `--md-primary` | `#B0C6FF` | 主强调色、活跃按钮与链接 |
+| `--md-on-primary` | `#002D6E` | 主按钮文字 |
+| `--md-primary-container` | `#00429B` | 主强调容器 / 选中态高亮 |
+| `--md-on-primary-container` | `#D9E2FF` | 主强调容器内文字 |
+| `--md-secondary` / `--md-on-secondary` | `#B0C6FF` / `#002D6E` | 未读数角标与文字 |
+| `--md-secondary-container` / `--md-on-secondary-container` | `#00429B` / `#D9E2FF` | 导航栏选中胶囊与图标 |
+| `--md-tertiary` / `--md-on-tertiary` | `#7ADC77` / `#003909` | 本地/已归档/状态徽标 |
+| `--md-error` / `--md-error-container` | `#FFB4AB` / `#93000A` | 危险与错误提示 |
+| `--md-outline` / `--md-outline-variant` | `#8F9099` / `#44464F` | 描边与细分割线 |
+
+### 桌面端视觉适配规则
+- **导航布局**：将手机端底部导航栏映射为桌面左侧窄导航栏（Navigation Rail），选中态沿用 Mihon 胶囊样式（`secondary-container`）。
+- **封面卡片**：沿用 Mihon 2:3 封面比例、克制圆角、左上未读/状态角标；补足桌面端鼠标悬停微亮与快捷入口（如一键续读 / 收藏）。
+- **阅读器画布**：独立于书架主题色，支持纯黑（`#000000`）、深灰（`#1B1B1F`）或页面边缘自适应取色。
+- **可选浅色与多套预设**：保留对应浅色表（背景 `#FEFBFF`、主色 `#0058CA`、导航底 `#F3EDF7`）与主题切换槽位，颜色全部走 CSS 变量不硬编码。
+
+---
+
 ## 2. 总体技术架构
 
 选型：**Tauri v2（Rust 核心引擎 + 内嵌 Axum 本地/局域网 HTTP 服务 + SQLite）+ React / TypeScript 前端（Vite + Tailwind CSS + pnpm）**。
