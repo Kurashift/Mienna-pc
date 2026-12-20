@@ -48,7 +48,7 @@
 
 选型：**Tauri v2（Rust 核心引擎 + 内嵌 Axum 本地/局域网 HTTP 服务 + SQLite）+ React / TypeScript 前端（Vite + Tailwind CSS + pnpm）**。
 
-> 本机工具链状态：`git`、`node`、`pnpm`、`rustc`、`cargo` 均已就绪，可直接进入 P0 脚手架初始化。
+> 本机工具链状态：`git`、`node`、`pnpm`、`rustc`、`cargo` 均已就绪，P0–P3 核心功能均已落地。
 
 ```mermaid
 flowchart TD
@@ -58,7 +58,7 @@ flowchart TD
     end
 
     subgraph Mobile["手机端联动 (P3)"]
-        C["Mihon / Mihon Vienna 插件"]
+        C["Mihon Vienna 内置源 (MiennaSource) + 同步服务"]
     end
 
     subgraph Core["Rust 核心引擎 (Tauri Backend)"]
@@ -221,7 +221,7 @@ flowchart TD
 
 ---
 
-## 8. 局域网 API 与手机 Mihon 联动演进
+## 8. 局域网 API 与手机 Mihon Vienna 联动演进
 
 - **P1/P2 阶段（本地接口打底）**：Axum 默认只监听 `127.0.0.1:<port>`，提供干净的版本化 REST API：
   - `GET /api/v1/works`（筛选、搜索、分页、排序）
@@ -230,10 +230,15 @@ flowchart TD
   - `GET /api/v1/chapters/{id}/pages/{index}`（原图/可选缩放 WebP 流）
   - `GET /api/v1/covers/{work_id}`
   - `POST /api/v1/chapters/{id}/progress`
-- **P3 阶段（局域网 & 手机 Mihon 插件联动）**：
-  - 设置页提供开关「允许局域网访问 + Bearer Token / 二维码配对」（仅内网启用）。
-  - 编写配套 **Mihon Extension（或 Mihon Vienna 原生局域网源）**：手机在 Wi-Fi 下直接浏览电脑完整本子库、串流看图或按需下载到手机离线看，阅读进度实时回写电脑。
-  - **二期双向同步**：基于 `sync_uid` + `content_hash` + `updated_at` 实现手机与电脑间进度、已读、收藏、译名的增量双向合并。
+  - `POST /api/v1/lan/pair/verify`（设备配对校验与登记）
+  - `GET /api/v1/sync/changes` / `POST /api/v1/sync/merge`（基于 `sync_uid` / `content_hash` / `updated_at` 的增量拉取与双向合并接口，详见 `docs/lan-sync-protocol.md`）
+- **P3 阶段（局域网 & Mihon Vienna 原生内置联动，已定型为方案 C）**：
+  - **为什么不采用独立 Extension APK**：Mihon 的标准 `HttpSource` 外部插件只支持拉取作品/章节/图片，无法回写阅读进度，也无法同步中文译名壳（`translated_title`）等专属元数据；原生 Tracker 又必须编译进 App 本体。鉴于手机端本身是自维护的 **Mihon Vienna（`d:\DATA\mihon`）**，直接在其本体内置联动模块体验最完整。
+  - **PC 端能力**：设置页提供「允许局域网访问」开关与 **Bearer Token / 二维码一键配对**（仅内网启用），并提供移动端适配的图片缩放流与增量同步接口。
+  - **手机端（Mihon Vienna 内置）**：
+    1. **内置 `MiennaSource`**（参考 `AndroidSourceManager` 注册内置 `LocalSource` 的方式）：免装外部插件 APK，扫码配对后即可在 Wi-Fi 下直接浏览电脑完整本子库、在线串流看图，或复用 Mihon 原生下载器缓存到手机离线阅读。
+    2. **内置 Mienna 双向同步服务**：基于 `sync_uid` + `content_hash` + `updated_at`（软删除走 `deleted_at`），实现手机 ↔ 电脑间的**页级阅读进度、已读状态、收藏、中文译名壳（`translated_title`）与自定义元数据**的增量双向合并。
+  - **未来可选扩展**：若后续需要兼容未改源码的原版 Mihon，可在 PC 端 `Axum` 额外挂载轻量 Komga 兼容路由或提供独立 Extension APK，与内置方案互不冲突。
 
 ---
 
@@ -255,7 +260,6 @@ flowchart TD
 - 评分、命名空间标签、多分类书架与自定义合集。
 - 事务化本地库管理：拖放导入、图片文件夹打包 CBZ、跨作品移动篇目、重命名、重复项合并（带操作日志与回收站安全兜底）。
 
-### P3：局域网访问与手机 Mihon 联动
-- 开启局域网安全配对（Token / 扫码）、完善 REST API 与移动端适配的图流缩放。
-- 开发手机端 Mihon 联动插件，实现局域网直连看电脑库与进度回传。
-- 基于 `sync_uid` / `content_hash` 实现手机 ↔ 电脑双向进度、收藏、译名同步。
+### P3：局域网访问与手机 Mihon Vienna 原生联动
+- PC 端（已完成）：局域网安全配对（Bearer Token / 二维码扫码）、REST API、移动端适配 WebP 缩放图流、`/api/v1/sync/changes` 与 `/api/v1/sync/merge` 双向同步接口，以及 `integrations/mihon-lan-source/` 下的参考源码。
+- 手机端（已在 `d:\DATA\mihon` 分支 `feat/mienna-pc-lan-sync` 完成内置接入）：内置 `MiennaLanSource`（免外部插件 APK）、`MiennaSyncClient` 与 `MiennaSyncService`、`mienna://pair` 扫码深链接配对、`SettingsMiennaScreen` 设置与同步页，以及阅读器实时进度回写与页级进度/收藏/中文译名壳双向增量合并。
