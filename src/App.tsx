@@ -679,6 +679,20 @@ export function App() {
     });
   }, [bumpRefresh]);
 
+  const handleOpenWorkDetailFromReader = useCallback(
+    (workId: number) => {
+      setReaderSession(null);
+      setRandomStack([]);
+      setActiveTab("library");
+      setSelectedWork({ workId });
+      bumpRefresh();
+      void triggerSilentRelaySync(3_000).then((synced) => {
+        if (synced) bumpRefresh();
+      });
+    },
+    [bumpRefresh],
+  );
+
   const handleSelectTab = (tab: NavTab) => {
     setSelectedWork(null);
     setActiveTab(tab);
@@ -767,6 +781,7 @@ export function App() {
               handleOpenReader(chapterId, page)
             }
             onOpenWork={(workId) => setSelectedWork({ workId })}
+            onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
             onNotify={showNotice}
             refreshSignal={refreshSignal}
           />
@@ -830,6 +845,7 @@ export function App() {
           initialPage={readerSession.initialPage}
           canStepBackRandom={randomStack.length > 0}
           onClose={handleCloseReader}
+          onOpenWorkDetail={handleOpenWorkDetailFromReader}
           onSelectChapter={handleSelectChapterInReader}
           onRandomNext={(pool, wid, cid, page) =>
             void handleRandomNextInReader(pool, wid, cid, page)

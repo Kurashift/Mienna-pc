@@ -408,10 +408,11 @@ pub fn list_personal_list_items(
         "SELECT i.id, i.list_id, l.name, l.color_key, l.icon_key,
                 w.id,
                 COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS work_title,
-                w.updated_at, w.rel_path,
+                MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0)) AS work_cover_version, w.rel_path,
                 i.chapter_id,
                 CASE WHEN c.id IS NOT NULL THEN COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) ELSE NULL END AS chapter_title,
-                c.read_page, c.page_count, c.is_read, c.updated_at,
+                c.read_page, c.page_count, c.is_read,
+                CASE WHEN c.id IS NOT NULL THEN MAX(c.updated_at, COALESCE(c.custom_cover_updated_at, 0)) ELSE NULL END AS chapter_cover_version,
                 i.note, i.added_at
          FROM personal_list_items i
          JOIN personal_lists l ON l.id = i.list_id
@@ -490,6 +491,28 @@ pub fn get_chapter_personal_list_ids(
         .map(|(_, n)| n.clone())
         .unwrap_or_default();
     Ok((pairs.into_iter().map(|(id, _)| id).collect(), note))
+}
+
+/// 检查当前篇目或其所属作品是否已被加入任一活跃个人清单（供阅读器顶栏指示点使用）。
+pub fn is_chapter_or_work_in_personal_lists(
+    conn: &Connection,
+    work_id: i64,
+    chapter_id: i64,
+) -> CoreResult<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM personal_list_items i
+             JOIN personal_lists l ON l.id = i.list_id
+             WHERE i.deleted_at IS NULL
+               AND l.deleted_at IS NULL
+               AND ((i.work_id = ?1 AND i.chapter_key = 0) OR i.chapter_key = ?2)
+             LIMIT 1",
+            params![work_id, chapter_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
 }
 
 pub fn set_work_personal_lists(

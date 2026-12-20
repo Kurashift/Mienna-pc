@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(json["database"]["connected"], true);
         assert_eq!(json["database"]["journal_mode"], "wal");
         assert_eq!(json["database"]["foreign_keys"], true);
-        assert_eq!(json["database"]["schema_version"], 6);
+        assert_eq!(json["database"]["schema_version"], 7);
     }
 
     #[tokio::test]

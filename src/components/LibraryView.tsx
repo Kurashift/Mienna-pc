@@ -1,28 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
+  ArrowDownAZ,
   ArrowUp,
   BookOpen,
-  BookmarkPlus,
+  Calendar,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Circle,
   Clock,
   Cloud,
-  Dices,
   Edit3,
   Flag,
   FolderOpen,
   FolderPlus,
+  Hash,
   Heart,
+  History,
   LayoutGrid,
   List,
+  ListPlus,
   Play,
   Plus,
   RefreshCw,
   Rows3,
   Search,
-  Shuffle,
-  Tags,
+  Tag,
   Trash2,
   X,
 } from "lucide-react";
@@ -50,6 +56,19 @@ import {
   type WorkSort,
   type WorkSummary,
 } from "../api/client";
+import {
+  dateAxisFullLabel,
+  dateBucketLabel,
+  datesAvailableFor,
+  followSortOnFilterChange,
+  getRememberedSortDir,
+  isDateSort,
+  normalizeDateSort,
+  saveRememberedSortDir,
+  sortShortLabel,
+  workDateValueForSort,
+  type DateSortKey,
+} from "../utils/localDateAxis";
 import { CategoryPickerModal } from "./CategoryPickerModal";
 import {
   ConfirmDialog,
@@ -58,7 +77,9 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
+import { DiceHeartIcon, DiceIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
+import { getPersonalListColor, getPersonalListIcon } from "./personalListTheme";
 import {
   formatShortcutLabel,
   matchesShortcut,
@@ -127,20 +148,38 @@ const STATUS_TABS: Array<{ id: ReadStatusFilter; label: string }> = [
   { id: "finished", label: "看完" },
 ];
 
-const SORT_OPTIONS: Array<{
-  id: WorkSort;
-  label: string;
-  defaultDir: SortDirection;
-}> = [
-  { id: "last_opened", label: "最近打开", defaultDir: "desc" },
-  { id: "last_read", label: "最近在看", defaultDir: "desc" },
-  { id: "updated", label: "导入/更新", defaultDir: "desc" },
-  { id: "title", label: "标题", defaultDir: "asc" },
-  { id: "chapters", label: "篇数", defaultDir: "desc" },
-  { id: "finished_at", label: "看完时间", defaultDir: "desc" },
-  { id: "good_doujin_at", label: "好本时间", defaultDir: "desc" },
-  { id: "flagged_at", label: "标记时间", defaultDir: "desc" },
-];
+function DateAxisGlyph({
+  axis,
+  className = "h-3.5 w-3.5",
+}: {
+  axis: DateSortKey;
+  className?: string;
+}) {
+  switch (axis) {
+    case "updated":
+      return <Calendar className={className} />;
+    case "last_opened":
+      return <History className={className} />;
+    case "finished_at":
+      return <Check className={className} />;
+    case "flagged_at":
+      return <Flag className={className} />;
+    case "good_doujin_at":
+      return <Heart className={className} />;
+  }
+}
+
+function SortKeyGlyph({
+  sort,
+  className = "h-3.5 w-3.5",
+}: {
+  sort: WorkSort;
+  className?: string;
+}) {
+  if (sort === "title") return <ArrowDownAZ className={className} />;
+  if (sort === "chapters") return <Hash className={className} />;
+  return <DateAxisGlyph axis={normalizeDateSort(sort)} className={className} />;
+}
 
 function loadDisplayMode(): ShelfDisplayMode {
   try {
@@ -202,15 +241,23 @@ export function LibraryView({
   );
   const setStatusFilter = useCallback(
     (next: ReadStatusFilter) =>
-      onChangeFilter((prev) => ({ ...prev, statusFilter: next })),
-    [onChangeFilter],
-  );
-  const setMarkMode = useCallback(
-    (updater: (m: MarkFilterMode) => MarkFilterMode) =>
-      onChangeFilter((prev) => ({
-        ...prev,
-        markMode: updater(prev.markMode),
-      })),
+      onChangeFilter((prev) => {
+        const available = datesAvailableFor(
+          next,
+          prev.markMode,
+          prev.selectedPersonalListId,
+        );
+        const followed = followSortOnFilterChange(prev.sort, available);
+        return {
+          ...prev,
+          statusFilter: next,
+          sort: followed,
+          sortDir:
+            followed !== prev.sort
+              ? getRememberedSortDir(followed)
+              : prev.sortDir,
+        };
+      }),
     [onChangeFilter],
   );
   const setSelectedRootId = useCallback(
@@ -223,16 +270,73 @@ export function LibraryView({
       onChangeFilter((prev) => ({ ...prev, selectedCategoryId: next })),
     [onChangeFilter],
   );
-  const setSelectedPersonalListId = useCallback(
-    (next: number | undefined) =>
-      onChangeFilter((prev) => ({ ...prev, selectedPersonalListId: next })),
+  const applyMarkSelection = useCallback(
+    (nextMark: MarkFilterMode, nextPersonalListId: number | undefined) =>
+      onChangeFilter((prev) => {
+        const available = datesAvailableFor(
+          prev.statusFilter,
+          nextMark,
+          nextPersonalListId,
+        );
+        const followed = followSortOnFilterChange(prev.sort, available);
+        return {
+          ...prev,
+          markMode: nextMark,
+          selectedPersonalListId: nextPersonalListId,
+          sort: followed,
+          sortDir:
+            followed !== prev.sort
+              ? getRememberedSortDir(followed)
+              : prev.sortDir,
+        };
+      }),
     [onChangeFilter],
   );
-  const setSortDir = useCallback(
-    (updater: (d: SortDirection) => SortDirection) =>
-      onChangeFilter((prev) => ({ ...prev, sortDir: updater(prev.sortDir) })),
-    [onChangeFilter],
+  const toggleSortDirection = useCallback(() => {
+    onChangeFilter((prev) => {
+      const nextDir: SortDirection = prev.sortDir === "desc" ? "asc" : "desc";
+      saveRememberedSortDir(prev.sort, nextDir);
+      return { ...prev, sortDir: nextDir };
+    });
+  }, [onChangeFilter]);
+
+  const [openMenu, setOpenMenu] = useState<
+    null | "root" | "personal_list" | "sort"
+  >(null);
+  const [sortMenuSubpage, setSortMenuSubpage] = useState<"root" | "dates">(
+    "root",
   );
+  const rootMenuRef = useRef<HTMLDivElement>(null);
+  const plMenuRef = useRef<HTMLDivElement>(null);
+  const sortMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        (openMenu === "root" && rootMenuRef.current?.contains(target)) ||
+        (openMenu === "personal_list" && plMenuRef.current?.contains(target)) ||
+        (openMenu === "sort" && sortMenuRef.current?.contains(target))
+      ) {
+        return;
+      }
+      setOpenMenu(null);
+      setSortMenuSubpage("root");
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenMenu(null);
+        setSortMenuSubpage("root");
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [openMenu]);
 
   const [categories, setCategories] = useState<CollectionItem[]>([]);
   const [personalLists, setPersonalLists] = useState<PersonalListSummary[]>([]);
@@ -292,13 +396,44 @@ export function LibraryView({
   };
 
   const handleSelectSort = (nextSort: WorkSort) => {
-    const meta = SORT_OPTIONS.find((o) => o.id === nextSort);
+    const dir = getRememberedSortDir(nextSort);
     onChangeFilter((prev) => ({
       ...prev,
       sort: nextSort,
-      sortDir: meta?.defaultDir ?? "desc",
+      sortDir: dir,
     }));
+    setOpenMenu(null);
+    setSortMenuSubpage("root");
   };
+
+  const availableDateAxes = useMemo(
+    () => datesAvailableFor(statusFilter, markMode, selectedPersonalListId),
+    [statusFilter, markMode, selectedPersonalListId],
+  );
+
+  const activePersonalList = useMemo(
+    () =>
+      selectedPersonalListId !== undefined
+        ? (personalLists.find((p) => p.id === selectedPersonalListId) ?? null)
+        : null,
+    [personalLists, selectedPersonalListId],
+  );
+
+  const groupedByDate = useMemo(() => {
+    if (!isDateSort(sort)) return null;
+    const groups: Array<{ label: string; items: WorkSummary[] }> = [];
+    for (const w of works) {
+      const ts = workDateValueForSort(w, sort);
+      const label = dateBucketLabel(ts);
+      const last = groups[groups.length - 1];
+      if (last && last.label === label) {
+        last.items.push(w);
+      } else {
+        groups.push({ label, items: [w] });
+      }
+    }
+    return groups;
+  }, [works, sort]);
 
   const loadCategories = useCallback(async () => {
     try {
@@ -481,15 +616,15 @@ export function LibraryView({
       {
         type: "item",
         id: "categories",
-        label: "设置分类…",
-        icon: Tags,
+        label: "设置书架分类…",
+        icon: Tag,
         onSelect: () => setCategoryPickerWork(work),
       },
       {
         type: "item",
         id: "personal_lists",
         label: "加入个人清单…",
-        icon: BookmarkPlus,
+        icon: ListPlus,
         onSelect: () => setPersonalListPickerWork(work),
       },
       {
@@ -546,14 +681,14 @@ export function LibraryView({
     {
       type: "item",
       id: "rename",
-      label: "重命名分类",
+      label: "重命名书架分类",
       icon: Edit3,
       onSelect: () => setRenamingCategory(cat),
     },
     {
       type: "item",
       id: "delete",
-      label: "删除分类（不动作品与文件）",
+      label: "删除书架分类（不动作品与文件）",
       icon: Trash2,
       danger: true,
       onSelect: () => {
@@ -578,7 +713,7 @@ export function LibraryView({
         </div>
         <div className="text-center">
           <p className="text-base font-medium text-on-surface">
-            还没有本地书库目录
+            本库还没有作品
           </p>
           <p className="mt-1 text-xs text-on-surface-variant">
             选择存放漫画或 Mihon Local 本子的目录即可秒建索引
@@ -590,7 +725,7 @@ export function LibraryView({
           className="flex cursor-pointer items-center gap-2 rounded-full bg-primary px-5 py-2.5 text-sm font-medium text-on-primary transition-opacity hover:opacity-90"
         >
           <FolderPlus className="h-4 w-4" />
-          添加书库目录
+          添加本库目录
         </button>
       </div>
     );
@@ -647,22 +782,68 @@ export function LibraryView({
             )}
 
             {roots.length > 1 && (
-              <select
-                value={selectedRootId ?? ""}
-                onChange={(e) =>
-                  setSelectedRootId(
-                    e.target.value ? Number(e.target.value) : undefined,
-                  )
-                }
-                className="h-8 rounded-full bg-surface-container-high px-3 text-xs text-on-surface focus:outline-none"
-              >
-                <option value="">全部根目录</option>
-                {roots.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name}
-                  </option>
-                ))}
-              </select>
+              <div ref={rootMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpenMenu((m) => (m === "root" ? null : "root"))
+                  }
+                  className={`flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
+                    selectedRootId !== undefined
+                      ? "bg-secondary-container text-on-secondary-container"
+                      : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                  }`}
+                >
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  <span className="max-w-28 truncate">
+                    {roots.find((r) => r.id === selectedRootId)?.name ??
+                      "全部根目录"}
+                  </span>
+                  <ChevronDown className="h-3 w-3 opacity-70" />
+                </button>
+                {openMenu === "root" && (
+                  <div className="absolute top-10 left-0 z-40 min-w-44 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedRootId(undefined);
+                        setOpenMenu(null);
+                      }}
+                      className={`flex w-full cursor-pointer items-center justify-between px-3.5 py-2 text-left text-xs transition-colors ${
+                        selectedRootId === undefined
+                          ? "bg-secondary-container font-medium text-on-secondary-container"
+                          : "text-on-surface hover:bg-surface-container-highest"
+                      }`}
+                    >
+                      <span>全部根目录</span>
+                      {selectedRootId === undefined && (
+                        <Check className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                    {roots.map((r) => {
+                      const active = selectedRootId === r.id;
+                      return (
+                        <button
+                          key={r.id}
+                          type="button"
+                          onClick={() => {
+                            setSelectedRootId(r.id);
+                            setOpenMenu(null);
+                          }}
+                          className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                            active
+                              ? "bg-secondary-container font-medium text-on-secondary-container"
+                              : "text-on-surface hover:bg-surface-container-highest"
+                          }`}
+                        >
+                          <span className="truncate">{r.name}</span>
+                          {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             )}
           </div>
 
@@ -670,10 +851,10 @@ export function LibraryView({
             <button
               type="button"
               onClick={() => onRandomPick(currentFilteredRandomScope())}
-              title={`按当前分类与筛选池随机开看 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
+              title={`按当前书架分类与筛选池随机开看 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
               className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90"
             >
-              <Shuffle className="h-3.5 w-3.5" />
+              <DiceIcon className="h-4 w-4" />
               随机
             </button>
 
@@ -683,7 +864,7 @@ export function LibraryView({
               title={`好本子随机池 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
               className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-good-doujin transition-colors hover:bg-surface-container-highest"
             >
-              <Dices className="h-4 w-4" />
+              <DiceHeartIcon className="h-[18px] w-[18px]" />
             </button>
 
             <div className="flex items-center rounded-full bg-surface-container p-0.5">
@@ -709,6 +890,20 @@ export function LibraryView({
                 </button>
               ))}
             </div>
+
+            {/* 对齐 Mihon #142 顶栏顺序：刷新本库在前、多端同步在后 */}
+            <button
+              type="button"
+              onClick={onScanAll}
+              disabled={scanning}
+              title="刷新本库"
+              aria-label="刷新本库"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`}
+              />
+            </button>
 
             {syncIndicator.status !== "off" && (
               <button
@@ -748,18 +943,6 @@ export function LibraryView({
                 )}
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={onScanAll}
-              disabled={scanning}
-              title="重新扫描书库"
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`}
-              />
-            </button>
           </div>
         </div>
 
@@ -848,15 +1031,17 @@ export function LibraryView({
               })}
             </div>
 
+            {/* 合并的「好本子 / 个人清单」筛选模式簇（对齐 Mihon ModeCluster） */}
             <div className="flex items-center gap-0.5 rounded-full bg-surface-container p-0.5">
               <button
                 type="button"
                 onClick={() =>
-                  setMarkMode((m) =>
-                    m === "good_doujin" ? "none" : "good_doujin",
+                  applyMarkSelection(
+                    markMode === "good_doujin" ? "none" : "good_doujin",
+                    undefined,
                   )
                 }
-                title="筛出含「好本子」篇目的作者"
+                title="筛出含「好本子」篇目的作品"
                 className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
                   markMode === "good_doujin"
                     ? "bg-surface-container-highest text-good-doujin"
@@ -872,93 +1057,273 @@ export function LibraryView({
                 </span>
               </button>
 
-              <button
-                type="button"
-                onClick={() =>
-                  setMarkMode((m) => (m === "flagged" ? "none" : "flagged"))
-                }
-                title="筛出含「标记」篇目的作者"
-                className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
-                  markMode === "flagged"
-                    ? "bg-surface-container-highest text-flag"
-                    : "text-on-surface-variant hover:text-on-surface"
-                }`}
-              >
-                <Flag
-                  className="h-3.5 w-3.5"
-                  fill={markMode === "flagged" ? "currentColor" : "none"}
-                />
-                <span className="font-mono text-[11px] opacity-85">
-                  {counts.flagged}
-                </span>
-              </button>
-            </div>
+              <div className="h-3.5 w-px bg-outline-variant/50" />
 
-            {personalLists.length > 0 && (
-              <select
-                value={selectedPersonalListId ?? ""}
-                onChange={(e) =>
-                  setSelectedPersonalListId(
-                    e.target.value ? Number(e.target.value) : undefined,
-                  )
-                }
-                title="按个人清单筛选书架"
-                className={`h-7 cursor-pointer rounded-full px-3 text-xs transition-colors focus:outline-none ${
-                  selectedPersonalListId !== undefined
-                    ? "bg-secondary-container font-medium text-on-secondary-container"
-                    : "bg-surface-container text-on-surface-variant hover:text-on-surface"
-                }`}
-              >
-                <option
-                  value=""
-                  className="bg-surface-container-high text-on-surface"
-                >
-                  全部清单
-                </option>
-                {personalLists.map((pl) => (
-                  <option
-                    key={pl.id}
-                    value={pl.id}
-                    className="bg-surface-container-high text-on-surface"
-                  >
-                    {pl.name} ({pl.item_count})
-                  </option>
-                ))}
-              </select>
-            )}
+              <div ref={plMenuRef} className="relative">
+                {(() => {
+                  const isFlagLegacy =
+                    markMode === "flagged" && !activePersonalList;
+                  const ActivePlIcon = activePersonalList
+                    ? getPersonalListIcon(activePersonalList.icon_key)
+                    : Flag;
+                  const activePlColor = activePersonalList
+                    ? getPersonalListColor(activePersonalList.color_key)
+                    : null;
+                  const isListActive = Boolean(activePersonalList) || isFlagLegacy;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenMenu((m) =>
+                          m === "personal_list" ? null : "personal_list",
+                        )
+                      }
+                      title="按个人清单筛选本库"
+                      className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+                        isListActive
+                          ? "bg-surface-container-highest text-on-surface"
+                          : "text-on-surface-variant hover:text-on-surface"
+                      }`}
+                    >
+                      <ActivePlIcon
+                        className={`h-3.5 w-3.5 ${
+                          activePlColor
+                            ? activePlColor.textClass
+                            : isFlagLegacy
+                              ? "text-flag"
+                              : ""
+                        }`}
+                        fill={isFlagLegacy ? "currentColor" : "none"}
+                      />
+                      <span className="max-w-24 truncate">
+                        {activePersonalList
+                          ? activePersonalList.name
+                          : isFlagLegacy
+                            ? "标记清单"
+                            : "清单"}
+                      </span>
+                      {!isListActive && counts.flagged > 0 && (
+                        <span className="font-mono text-[11px] opacity-75">
+                          {counts.flagged}
+                        </span>
+                      )}
+                      <ChevronDown className="h-3 w-3 opacity-70" />
+                    </button>
+                  );
+                })()}
+
+                {openMenu === "personal_list" && (
+                  <div className="absolute top-9 left-0 z-40 min-w-48 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        applyMarkSelection("none", undefined);
+                        setOpenMenu(null);
+                      }}
+                      className={`flex w-full cursor-pointer items-center justify-between px-3.5 py-2 text-left text-xs transition-colors ${
+                        markMode !== "flagged" &&
+                        selectedPersonalListId === undefined
+                          ? "bg-secondary-container font-medium text-on-secondary-container"
+                          : "text-on-surface hover:bg-surface-container-highest"
+                      }`}
+                    >
+                      <span>全部（不限清单）</span>
+                      {markMode !== "flagged" &&
+                        selectedPersonalListId === undefined && (
+                          <Check className="h-3.5 w-3.5" />
+                        )}
+                    </button>
+
+                    {personalLists.length > 0 && (
+                      <div className="my-1 h-px bg-outline-variant/40" />
+                    )}
+
+                    {personalLists.map((pl) => {
+                      const active = selectedPersonalListId === pl.id;
+                      const Icon = getPersonalListIcon(pl.icon_key);
+                      const color = getPersonalListColor(pl.color_key);
+                      return (
+                        <button
+                          key={pl.id}
+                          type="button"
+                          onClick={() => {
+                            applyMarkSelection(
+                              "none",
+                              active ? undefined : pl.id,
+                            );
+                            setOpenMenu(null);
+                          }}
+                          className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                            active
+                              ? "bg-secondary-container font-medium text-on-secondary-container"
+                              : "text-on-surface hover:bg-surface-container-highest"
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Icon
+                              className={`h-3.5 w-3.5 shrink-0 ${color.textClass}`}
+                            />
+                            <span className="truncate">{pl.name}</span>
+                          </span>
+                          <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] opacity-75">
+                            {pl.item_count}
+                            {active && <Check className="h-3.5 w-3.5" />}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <div className="flex items-center rounded-full bg-surface-container-high pr-1">
-              <select
-                value={sort}
-                onChange={(e) => handleSelectSort(e.target.value as WorkSort)}
-                className="h-7 cursor-pointer rounded-full bg-transparent pr-1 pl-3 text-xs text-on-surface focus:outline-none"
-              >
-                {SORT_OPTIONS.map((opt) => (
-                  <option
-                    key={opt.id}
-                    value={opt.id}
-                    className="bg-surface-container-high text-on-surface"
-                  >
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                onClick={() =>
-                  setSortDir((d) => (d === "desc" ? "asc" : "desc"))
-                }
-                title={sortDir === "desc" ? "降序" : "升序"}
-                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-              >
-                {sortDir === "desc" ? (
-                  <ArrowDown className="h-3 w-3" />
-                ) : (
-                  <ArrowUp className="h-3 w-3" />
-                )}
-              </button>
+            {/* Mihon 同款 Split Sort Pill（左侧 2 级排序菜单 | 竖线 | 右侧升降序切换） */}
+            <div ref={sortMenuRef} className="relative">
+              <div className="flex h-7 items-center rounded-full bg-surface-container-high">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSortMenuSubpage("root");
+                    setOpenMenu((m) => (m === "sort" ? null : "sort"));
+                  }}
+                  title="选择排序依据"
+                  className="flex h-full cursor-pointer items-center gap-1.5 rounded-l-full pr-2 pl-3 text-xs font-medium text-on-surface transition-colors hover:bg-surface-container-highest"
+                >
+                  <SortKeyGlyph sort={sort} className="h-3.5 w-3.5" />
+                  <span>{sortShortLabel(sort)}</span>
+                </button>
+                <div className="h-3.5 w-px bg-outline-variant/60" />
+                <button
+                  type="button"
+                  onClick={toggleSortDirection}
+                  title={sortDir === "desc" ? "当前降序，点击切为升序" : "当前升序，点击切为降序"}
+                  className="flex h-full w-7 cursor-pointer items-center justify-center rounded-r-full text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
+                >
+                  {sortDir === "desc" ? (
+                    <ArrowDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ArrowUp className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+
+              {openMenu === "sort" && (
+                <div className="absolute top-9 right-0 z-40 min-w-44 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                  {sortMenuSubpage === "root" ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectSort("title")}
+                        className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                          sort === "title"
+                            ? "bg-secondary-container font-medium text-on-secondary-container"
+                            : "text-on-surface hover:bg-surface-container-highest"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <ArrowDownAZ className="h-3.5 w-3.5" />
+                          标题
+                        </span>
+                        {sort === "title" && <Check className="h-3.5 w-3.5" />}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => handleSelectSort("chapters")}
+                        className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                          sort === "chapters"
+                            ? "bg-secondary-container font-medium text-on-secondary-container"
+                            : "text-on-surface hover:bg-surface-container-highest"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <Hash className="h-3.5 w-3.5" />
+                          篇数
+                        </span>
+                        {sort === "chapters" && (
+                          <Check className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+
+                      {availableDateAxes.length <= 1 ? (
+                        <button
+                          type="button"
+                          onClick={() => handleSelectSort("updated")}
+                          className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                            isDateSort(sort)
+                              ? "bg-secondary-container font-medium text-on-secondary-container"
+                              : "text-on-surface hover:bg-surface-container-highest"
+                          }`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <Calendar className="h-3.5 w-3.5" />
+                            导入日期
+                          </span>
+                          {isDateSort(sort) && (
+                            <Check className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setSortMenuSubpage("dates")}
+                          className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                            isDateSort(sort)
+                              ? "bg-secondary-container font-medium text-on-secondary-container"
+                              : "text-on-surface hover:bg-surface-container-highest"
+                          }`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <Calendar className="h-3.5 w-3.5" />
+                            日期
+                            {isDateSort(sort) && (
+                              <span className="text-[10px] opacity-75">
+                                · {dateAxisFullLabel(normalizeDateSort(sort))}
+                              </span>
+                            )}
+                          </span>
+                          <ChevronRight className="h-3.5 w-3.5 opacity-70" />
+                        </button>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setSortMenuSubpage("root")}
+                        className="flex w-full cursor-pointer items-center gap-1.5 border-b border-outline-variant/40 px-3 py-2 text-left text-xs font-medium text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        <span>按日期排序</span>
+                      </button>
+                      {availableDateAxes.map((axis) => {
+                        const active =
+                          isDateSort(sort) && normalizeDateSort(sort) === axis;
+                        return (
+                          <button
+                            key={axis}
+                            type="button"
+                            onClick={() => handleSelectSort(axis)}
+                            className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                              active
+                                ? "bg-secondary-container font-medium text-on-secondary-container"
+                                : "text-on-surface hover:bg-surface-container-highest"
+                            }`}
+                          >
+                            <span className="flex items-center gap-2">
+                              <DateAxisGlyph axis={axis} />
+                              {dateAxisFullLabel(axis)}
+                            </span>
+                            {active && <Check className="h-3.5 w-3.5" />}
+                          </button>
+                        );
+                      })}
+                    </>
+                  )}
+                </div>
+              )}
             </div>
 
             <span className="font-mono text-xs text-on-surface-variant">
@@ -972,170 +1337,225 @@ export function LibraryView({
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {works.length === 0 && !loading ? (
           <div className="flex h-64 items-center justify-center text-xs text-on-surface-variant">
-            当前分类与筛选下没有匹配作者
-          </div>
-        ) : displayMode === "list" ? (
-          <div className="mx-auto flex max-w-5xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-xl border border-outline-variant/50 bg-surface-container-low">
-            {works.map((work) => {
-              const isLatestOpened = work.id === latestOpenedWorkId;
-              return (
-                <div
-                  key={work.id}
-                  onClick={() => handleCardClick(work)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setContextMenu({ x: e.clientX, y: e.clientY, work });
-                  }}
-                  className="group flex h-16 cursor-pointer items-center gap-3.5 px-3.5 transition-colors hover:bg-surface-container-high"
-                >
-                  <CoverImage
-                    src={workCoverUrl(work.id, work.cover_version)}
-                    alt={work.display_title}
-                    className="h-12 w-8 shrink-0 rounded"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className={`truncate text-sm font-medium ${
-                          work.read_status === "finished"
-                            ? "text-on-surface-variant"
-                            : "text-on-surface"
-                        }`}
-                      >
-                        {work.display_title}
-                      </span>
-                      {work.good_doujin_count > 0 && (
-                        <Heart
-                          className="h-3.5 w-3.5 shrink-0 text-good-doujin"
-                          fill="currentColor"
-                        />
-                      )}
-                      {work.flagged_count > 0 && (
-                        <Flag
-                          className="h-3.5 w-3.5 shrink-0 text-flag"
-                          fill="currentColor"
-                        />
-                      )}
-                      {isLatestOpened && (
-                        <Clock className="h-3.5 w-3.5 shrink-0 text-primary" />
-                      )}
-                    </div>
-                  </div>
-                  <span
-                    className={`shrink-0 rounded px-2 py-0.5 font-mono text-xs ${
-                      work.read_status === "finished"
-                        ? "bg-tertiary/15 text-tertiary"
-                        : "bg-surface-container-highest text-on-surface-variant"
-                    }`}
-                  >
-                    {work.read_chapter_count}/{work.chapter_count}
-                  </span>
-                </div>
-              );
-            })}
+            没有匹配的作品
           </div>
         ) : (
-          <div className="grid grid-cols-[repeat(auto-fill,minmax(164px,1fr))] gap-3">
-            {works.map((work) => {
-              const isLatestOpened = work.id === latestOpenedWorkId;
-              const isFinished = work.read_status === "finished";
-              return (
-                <article
-                  key={work.id}
-                  onClick={() => handleCardClick(work)}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setContextMenu({ x: e.clientX, y: e.clientY, work });
-                  }}
-                  className="group relative flex cursor-pointer flex-col"
-                >
-                  <div className="relative aspect-[2/3] w-full overflow-hidden rounded-md bg-surface-container">
-                    <CoverImage
-                      src={workCoverUrl(work.id, work.cover_version)}
-                      alt={work.display_title}
-                      className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
-                    />
-
-                    {/* 左上角仅在名下有好本子/标记篇目时静默提示 */}
-                    {(work.good_doujin_count > 0 || work.flagged_count > 0) && (
-                      <div className="absolute top-1.5 left-1.5 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
-                        {work.good_doujin_count > 0 && (
-                          <Heart
-                            className="h-3 w-3 text-good-doujin"
-                            fill="currentColor"
-                          />
-                        )}
-                        {work.flagged_count > 0 && (
-                          <Flag
-                            className="h-3 w-3 text-flag"
-                            fill="currentColor"
-                          />
-                        )}
-                      </div>
-                    )}
-
-                    {/* 右上角 Mihon 同款深半透明「已读/总篇」角标 */}
+          (() => {
+            const renderWorkList = (items: WorkSummary[]) => (
+              <div className="mx-auto flex max-w-5xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-xl border border-outline-variant/50 bg-surface-container-low">
+                {items.map((work) => {
+                  const isLatestOpened = work.id === latestOpenedWorkId;
+                  return (
                     <div
-                      className={`absolute top-1.5 right-1.5 rounded bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[11px] font-medium ${
-                        isFinished ? "text-tertiary" : "text-cover-badge-fg"
-                      }`}
-                    >
-                      {work.read_chapter_count}/{work.chapter_count}
-                    </div>
-
-                    {/* 右下角：最近打开时钟角标 + 悬停继续阅读按钮 */}
-                    {isLatestOpened && (
-                      <div
-                        title="最近打开"
-                        className="absolute right-1.5 bottom-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-cover-badge-bg text-cover-badge-fg transition-opacity group-hover:opacity-0"
-                      >
-                        <Clock className="h-3.5 w-3.5" />
-                      </div>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenReader(
-                          work.resume_chapter_id,
-                          undefined,
-                          currentFilteredRandomScope(work.id),
-                        );
+                      key={work.id}
+                      onClick={() => handleCardClick(work)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
-                      title="继续阅读"
-                      className="absolute right-1.5 bottom-1.5 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-primary text-on-primary opacity-0 shadow-md transition-opacity group-hover:opacity-100"
+                      className="group flex h-16 cursor-pointer items-center gap-3.5 px-3.5 transition-colors hover:bg-surface-container-high"
                     >
-                      <Play
-                        className="h-3.5 w-3.5 translate-x-[1px]"
-                        fill="currentColor"
+                      <CoverImage
+                        src={workCoverUrl(work.id, work.cover_version)}
+                        alt={work.display_title}
+                        className="h-12 w-8 shrink-0 rounded"
                       />
-                    </button>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`truncate text-sm font-medium ${
+                              work.read_status === "finished"
+                                ? "text-on-surface-variant"
+                                : "text-on-surface"
+                            }`}
+                          >
+                            {work.display_title}
+                          </span>
+                          {work.good_doujin_count > 0 && (
+                            <Heart
+                              className="h-3.5 w-3.5 shrink-0 text-good-doujin"
+                              fill="currentColor"
+                            />
+                          )}
+                          {work.flagged_count > 0 && (
+                            <Flag
+                              className="h-3.5 w-3.5 shrink-0 text-flag"
+                              fill="currentColor"
+                            />
+                          )}
+                          {isLatestOpened && (
+                            <Clock className="h-3.5 w-3.5 shrink-0 text-primary" />
+                          )}
+                        </div>
+                        {work.matched_chapter_title && (
+                          <div className="mt-0.5 truncate text-[11px] text-primary">
+                            命中篇目：{work.matched_chapter_title}
+                          </div>
+                        )}
+                      </div>
+                      <span
+                        className={`shrink-0 rounded px-2 py-0.5 font-mono text-xs ${
+                          work.read_status === "finished"
+                            ? "bg-tertiary/15 text-tertiary"
+                            : "bg-surface-container-highest text-on-surface-variant"
+                        }`}
+                      >
+                        {work.read_chapter_count}/{work.chapter_count}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            );
 
-                    {displayMode === "compact" && (
-                      <div className="mihon-cover-scrim pointer-events-none absolute inset-x-0 bottom-0 px-2 pt-8 pb-2">
+            const renderWorkGrid = (items: WorkSummary[]) => (
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(164px,1fr))] gap-3">
+                {items.map((work) => {
+                  const isLatestOpened = work.id === latestOpenedWorkId;
+                  const isFinished = work.read_status === "finished";
+                  return (
+                    <article
+                      key={work.id}
+                      onClick={() => handleCardClick(work)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setContextMenu({ x: e.clientX, y: e.clientY, work });
+                      }}
+                      className="group relative flex cursor-pointer flex-col"
+                    >
+                      <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+                        <CoverImage
+                          src={workCoverUrl(work.id, work.cover_version)}
+                          alt={work.display_title}
+                          className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
+                        />
+
+                        {/* 左上角仅在名下有好本子/标记篇目时静默提示 */}
+                        {(work.good_doujin_count > 0 ||
+                          work.flagged_count > 0) && (
+                          <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
+                            {work.good_doujin_count > 0 && (
+                              <Heart
+                                className="h-3 w-3 text-good-doujin"
+                                fill="currentColor"
+                              />
+                            )}
+                            {work.flagged_count > 0 && (
+                              <Flag
+                                className="h-3 w-3 text-flag"
+                                fill="currentColor"
+                              />
+                            )}
+                          </div>
+                        )}
+
+                        {/* 右上角 Mihon 同款紧贴边角深半透明「已读/总篇」角标 */}
+                        <div
+                          className={`absolute top-0 right-0 rounded-none rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[11px] font-medium ${
+                            isFinished ? "text-tertiary" : "text-cover-badge-fg"
+                          }`}
+                        >
+                          {work.read_chapter_count}/{work.chapter_count}
+                        </div>
+
+                        {/* 搜索命中篇目提示角标（主标题未直接命中时） */}
+                        {work.matched_chapter_title && (
+                          <div
+                            title={`命中篇目：${work.matched_chapter_title}`}
+                            className={`pointer-events-none absolute inset-x-1.5 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5 text-[10px] text-primary ${
+                              displayMode === "compact"
+                                ? "bottom-11"
+                                : "bottom-1.5"
+                            }`}
+                          >
+                            <Search className="h-2.5 w-2.5 shrink-0" />
+                            <span className="truncate">
+                              {work.matched_chapter_title}
+                            </span>
+                          </div>
+                        )}
+
+                        {/* 右下角：最近打开时钟角标 + 悬停继续阅读按钮 */}
+                        {isLatestOpened && (
+                          <div
+                            title="最近打开"
+                            className="absolute right-1.5 bottom-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-cover-badge-bg text-cover-badge-fg transition-opacity group-hover:opacity-0"
+                          >
+                            <Clock className="h-3.5 w-3.5" />
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onOpenReader(
+                              work.resume_chapter_id,
+                              undefined,
+                              currentFilteredRandomScope(work.id),
+                            );
+                          }}
+                          title="继续阅读"
+                          className="absolute right-1.5 bottom-1.5 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-primary text-on-primary opacity-0 shadow-md transition-opacity group-hover:opacity-100"
+                        >
+                          <Play
+                            className="h-3.5 w-3.5 translate-x-[1px]"
+                            fill="currentColor"
+                          />
+                        </button>
+
+                        {displayMode === "compact" && (
+                          <div className="mihon-cover-scrim pointer-events-none absolute inset-x-0 bottom-0 px-2 pt-8 pb-2">
+                            <h3
+                              className="line-clamp-2 text-xs leading-snug font-medium text-cover-badge-fg"
+                              title={work.display_title}
+                            >
+                              {work.display_title}
+                            </h3>
+                          </div>
+                        )}
+                      </div>
+
+                      {displayMode === "comfortable" && (
                         <h3
-                          className="line-clamp-2 text-xs leading-snug font-medium text-cover-badge-fg"
+                          className="mt-1.5 line-clamp-2 px-0.5 text-xs leading-snug font-medium text-on-surface"
                           title={work.display_title}
                         >
                           {work.display_title}
                         </h3>
-                      </div>
-                    )}
-                  </div>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            );
 
-                  {displayMode === "comfortable" && (
-                    <h3
-                      className="mt-1.5 line-clamp-2 px-0.5 text-xs leading-snug font-medium text-on-surface"
-                      title={work.display_title}
-                    >
-                      {work.display_title}
-                    </h3>
-                  )}
-                </article>
+            if (groupedByDate) {
+              return (
+                <div className="flex flex-col gap-5">
+                  {groupedByDate.map((sec) => (
+                    <section key={sec.label} className="flex flex-col gap-2.5">
+                      <div className="flex items-center gap-2 px-0.5">
+                        <h2 className="text-xs font-medium text-on-surface-variant">
+                          {sec.label}
+                        </h2>
+                        <span className="font-mono text-[11px] text-on-surface-variant/60">
+                          {sec.items.length}
+                        </span>
+                      </div>
+                      {displayMode === "list"
+                        ? renderWorkList(sec.items)
+                        : renderWorkGrid(sec.items)}
+                    </section>
+                  ))}
+                </div>
               );
-            })}
-          </div>
+            }
+
+            return displayMode === "list"
+              ? renderWorkList(works)
+              : renderWorkGrid(works);
+          })()
         )}
       </div>
 
@@ -1219,7 +1639,7 @@ export function LibraryView({
       {/* 重命名分类弹窗 */}
       {renamingCategory && (
         <PromptDialog
-          title="重命名分类"
+          title="重命名书架分类"
           initialValue={renamingCategory.name}
           confirmLabel="保存"
           onSubmit={(val) => {

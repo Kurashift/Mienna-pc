@@ -28,7 +28,8 @@ const CHAPTER_SELECT_COLUMNS: &str = "
     gd.marked_at AS good_doujin_at,
     CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END AS is_flagged,
     cf.marked_at AS flagged_at,
-    c.file_size, c.file_mtime, c.updated_at";
+    c.file_size, c.file_mtime, c.updated_at,
+    MAX(c.updated_at, COALESCE(c.custom_cover_updated_at, 0)) AS cover_version";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryRootItem {
@@ -183,7 +184,18 @@ pub struct WorkSummary {
     pub first_chapter_id: i64,
     pub resume_chapter_id: i64,
     pub cover_version: i64,
+    pub date_added: i64,
     pub updated_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_chapter_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ChapterPersonalListBadge {
+    pub id: i64,
+    pub name: String,
+    pub color_key: String,
+    pub icon_key: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -219,6 +231,8 @@ pub struct ChapterItem {
     pub file_size: i64,
     pub file_mtime: i64,
     pub updated_at: i64,
+    pub cover_version: i64,
+    pub personal_lists: Vec<ChapterPersonalListBadge>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -228,6 +242,7 @@ pub struct WorkDetailResponse {
     pub chapters: Vec<ChapterItem>,
     pub tags: Vec<TagItem>,
     pub collection_ids: Vec<i64>,
+    pub work_personal_lists: Vec<ChapterPersonalListBadge>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -625,6 +640,20 @@ fn work_scope_cte_and_params(
         }
     }
 
+    let flagged_at_expr = if let Some(lid) = query.personal_list_id {
+        format!(
+            "(SELECT MAX(pli_ts.added_at)
+              FROM personal_list_items pli_ts
+              LEFT JOIN chapters c_ts ON c_ts.id = pli_ts.chapter_id
+              WHERE pli_ts.work_id = w.id
+                AND pli_ts.list_id = {lid}
+                AND pli_ts.deleted_at IS NULL
+                AND (pli_ts.chapter_id IS NULL OR (c_ts.id IS NOT NULL AND c_ts.deleted_at IS NULL)))"
+        )
+    } else {
+        "MAX(cf.marked_at)".to_string()
+    };
+
     let where_sql = clauses.join(" AND ");
     let cte = format!(
         "WITH scoped_works AS (
@@ -644,6 +673,8 @@ fn work_scope_cte_and_params(
                 w.reading_mode,
                 w.spread_offset,
                 w.hidden_at,
+                COALESCE(NULLIF(w.date_added, 0), w.created_at) AS date_added,
+                MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0)) AS cover_version,
                 w.updated_at,
                 COUNT(c.id) AS chapter_count,
                 SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) AS read_chapter_count,
@@ -658,7 +689,7 @@ fn work_scope_cte_and_params(
                     ELSE NULL
                 END AS finished_at,
                 MAX(gd.marked_at) AS good_doujin_at,
-                MAX(cf.marked_at) AS flagged_at,
+                {flagged_at_expr} AS flagged_at,
                 (SELECT c1.id FROM chapters c1
                  WHERE c1.work_id = w.id AND c1.deleted_at IS NULL
                  ORDER BY c1.rel_path ASC LIMIT 1) AS first_chapter_id,
@@ -732,8 +763,10 @@ fn map_work_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSummary> {
         hidden_at: row.get("hidden_at")?,
         first_chapter_id: row.get("first_chapter_id")?,
         resume_chapter_id: row.get("resume_chapter_id")?,
-        cover_version: updated_at,
+        cover_version: row.get("cover_version")?,
+        date_added: row.get("date_added")?,
         updated_at,
+        matched_chapter_title: None,
     })
 }
 
@@ -813,54 +846,120 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
     };
 
     let dir = query.sort_dir.unwrap_or_else(|| query.sort.default_direction());
-    let dir_sql = match dir {
-        SortDirection::Asc => "ASC",
-        SortDirection::Desc => "DESC",
-    };
-
-    let order_clause = match query.sort {
-        WorkSort::Updated => format!("ORDER BY updated_at {dir_sql}, id {dir_sql}"),
-        WorkSort::LastOpened => format!(
-            "ORDER BY CASE WHEN last_opened_at IS NULL THEN 1 ELSE 0 END, last_opened_at {dir_sql}, updated_at DESC"
-        ),
-        WorkSort::LastRead => format!(
-            "ORDER BY CASE WHEN last_read_at IS NULL THEN 1 ELSE 0 END, last_read_at {dir_sql}, updated_at DESC"
-        ),
-        WorkSort::FinishedAt => format!(
-            "ORDER BY CASE WHEN finished_at IS NULL THEN 1 ELSE 0 END, finished_at {dir_sql}, updated_at DESC"
-        ),
-        WorkSort::GoodDoujinAt => format!(
-            "ORDER BY CASE WHEN good_doujin_at IS NULL THEN 1 ELSE 0 END, good_doujin_at {dir_sql}, updated_at DESC"
-        ),
-        WorkSort::FlaggedAt => format!(
-            "ORDER BY CASE WHEN flagged_at IS NULL THEN 1 ELSE 0 END, flagged_at {dir_sql}, updated_at DESC"
-        ),
-        WorkSort::Title => format!("ORDER BY LOWER(display_title) {dir_sql}, id ASC"),
-        WorkSort::Chapters => format!("ORDER BY chapter_count {dir_sql}, LOWER(display_title) ASC"),
-        WorkSort::Rating => format!(
-            "ORDER BY CASE WHEN rating IS NULL THEN 1 ELSE 0 END, rating {dir_sql}, updated_at DESC"
-        ),
-    };
-
-    let limit = query.limit.unwrap_or(1000).min(5000) as i64;
-    let offset = query.offset.unwrap_or(0) as i64;
-
-    let mut list_params = params_counts;
-    list_params.push(Value::Integer(limit));
-    list_params.push(Value::Integer(offset));
 
     let list_sql = format!(
         "{cte_counts}
          SELECT * FROM classified
-         {status_clause}
-         {order_clause}
-         LIMIT ? OFFSET ?"
+         {status_clause}"
     );
 
     let mut stmt = conn.prepare(&list_sql)?;
-    let items = stmt
-        .query_map(params_from_iter(list_params.iter()), map_work_row)?
+    let mut all_items = stmt
+        .query_map(params_from_iter(params_counts.iter()), map_work_row)?
         .collect::<Result<Vec<_>, _>>()?;
+
+    let cmp_title = |a: &WorkSummary, b: &WorkSummary| -> std::cmp::Ordering {
+        let base = crate::sort::compare_title_natural(&a.display_title, &b.display_title)
+            .then_with(|| a.id.cmp(&b.id));
+        match dir {
+            SortDirection::Asc => base,
+            SortDirection::Desc => base.reverse(),
+        }
+    };
+    let cmp_opt_ts = |a: &WorkSummary,
+                      b: &WorkSummary,
+                      av: Option<i64>,
+                      bv: Option<i64>|
+     -> std::cmp::Ordering {
+        let a_valid = av.filter(|&v| v > 0);
+        let b_valid = bv.filter(|&v| v > 0);
+        match (a_valid, b_valid) {
+            (Some(ta), Some(tb)) => {
+                let ord = match dir {
+                    SortDirection::Asc => ta.cmp(&tb),
+                    SortDirection::Desc => tb.cmp(&ta),
+                };
+                ord.then_with(|| cmp_title(a, b))
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => cmp_title(a, b),
+        }
+    };
+
+    all_items.sort_by(|a, b| match query.sort {
+        WorkSort::Title => cmp_title(a, b),
+        WorkSort::Chapters => {
+            let ord = match dir {
+                SortDirection::Asc => a.chapter_count.cmp(&b.chapter_count),
+                SortDirection::Desc => b.chapter_count.cmp(&a.chapter_count),
+            };
+            ord.then_with(|| cmp_title(a, b))
+        }
+        WorkSort::Updated => cmp_opt_ts(a, b, Some(a.date_added), Some(b.date_added)),
+        WorkSort::LastOpened => cmp_opt_ts(a, b, a.last_opened_at, b.last_opened_at),
+        WorkSort::LastRead => cmp_opt_ts(a, b, a.last_read_at, b.last_read_at),
+        WorkSort::FinishedAt => cmp_opt_ts(a, b, a.finished_at, b.finished_at),
+        WorkSort::GoodDoujinAt => cmp_opt_ts(a, b, a.good_doujin_at, b.good_doujin_at),
+        WorkSort::FlaggedAt => cmp_opt_ts(a, b, a.flagged_at, b.flagged_at),
+        WorkSort::Rating => match (a.rating, b.rating) {
+            (Some(ra), Some(rb)) => {
+                let ord = match dir {
+                    SortDirection::Asc => ra.total_cmp(&rb),
+                    SortDirection::Desc => rb.total_cmp(&ra),
+                };
+                ord.then_with(|| cmp_title(a, b))
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => cmp_title(a, b),
+        },
+    });
+
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(1000).min(5000);
+    let mut items: Vec<WorkSummary> = all_items.into_iter().skip(offset).take(limit).collect();
+
+    // 若携带搜索词且某作品主标题未直接命中，则批量反查其首个命中的篇目标题（对齐 Mihon 搜索命中角标）
+    if let Some(q_raw) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let q_lower = q_raw.to_lowercase();
+        let need_chapter_hint: Vec<i64> = items
+            .iter()
+            .filter(|w| {
+                !w.display_title.to_lowercase().contains(&q_lower)
+                    && !w.original_title.to_lowercase().contains(&q_lower)
+            })
+            .map(|w| w.id)
+            .collect();
+        if !need_chapter_hint.is_empty() {
+            let placeholders = vec!["?"; need_chapter_hint.len()].join(", ");
+            let hint_sql = format!(
+                "SELECT c.work_id, COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS ch_title
+                 FROM chapters c
+                 WHERE c.deleted_at IS NULL
+                   AND c.work_id IN ({placeholders})
+                   AND (LOWER(c.original_title) LIKE ? OR LOWER(COALESCE(c.translated_title, '')) LIKE ?)
+                 ORDER BY c.work_id ASC, c.id ASC"
+            );
+            let pattern = format!("%{q_lower}%");
+            let mut bind: Vec<Value> = need_chapter_hint.into_iter().map(Value::Integer).collect();
+            bind.push(Value::Text(pattern.clone()));
+            bind.push(Value::Text(pattern));
+            let mut hstmt = conn.prepare(&hint_sql)?;
+            let mut first_hit: HashMap<i64, String> = HashMap::new();
+            let rows = hstmt.query_map(params_from_iter(bind.iter()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for pair in rows.flatten() {
+                first_hit.entry(pair.0).or_insert(pair.1);
+            }
+            for w in &mut items {
+                if let Some(title) = first_hit.remove(&w.id) {
+                    w.matched_chapter_title = Some(title);
+                }
+            }
+        }
+    }
 
     Ok(WorksListResponse {
         items,
@@ -888,6 +987,8 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
             w.reading_mode,
             w.spread_offset,
             w.hidden_at,
+            COALESCE(NULLIF(w.date_added, 0), w.created_at) AS date_added,
+            MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0)) AS cover_version,
             w.updated_at,
             COUNT(c.id) AS chapter_count,
             SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) AS read_chapter_count,
@@ -953,13 +1054,42 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
     let chapters = list_chapters_for_work(conn, work_id)?;
     let tags = list_tags_for_work(conn, work_id)?;
     let collection_ids = list_collection_ids_for_work(conn, work_id)?;
+    let work_personal_lists = list_work_personal_list_badges(conn, work_id)?;
     Ok(WorkDetailResponse {
         work,
         root_path,
         chapters,
         tags,
         collection_ids,
+        work_personal_lists,
     })
+}
+
+fn list_work_personal_list_badges(
+    conn: &Connection,
+    work_id: i64,
+) -> CoreResult<Vec<ChapterPersonalListBadge>> {
+    let mut stmt = conn.prepare(
+        "SELECT pl.id, pl.name, pl.color_key, pl.icon_key
+         FROM personal_list_items pli
+         JOIN personal_lists pl ON pl.id = pli.list_id
+         WHERE pli.work_id = ?1
+           AND pli.chapter_key = 0
+           AND pli.deleted_at IS NULL
+           AND pl.deleted_at IS NULL
+         ORDER BY pl.sort_order ASC, pl.id ASC",
+    )?;
+    let rows = stmt
+        .query_map([work_id], |r| {
+            Ok(ChapterPersonalListBadge {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                color_key: r.get(2)?,
+                icon_key: r.get(3)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec<ChapterItem>> {
@@ -975,7 +1105,46 @@ pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec
     let mut chapters = stmt
         .query_map([work_id], map_chapter_row)?
         .collect::<Result<Vec<_>, _>>()?;
-    chapters.sort_by(|a, b| natural_cmp(&a.rel_path, &b.rel_path));
+
+    // 批量查出该作品所有篇目所属的个人清单角标（单次 SQL，无 N+1）
+    let mut badge_stmt = conn.prepare(
+        "SELECT pli.chapter_id, pl.id, pl.name, pl.color_key, pl.icon_key
+         FROM personal_list_items pli
+         JOIN personal_lists pl ON pl.id = pli.list_id
+         WHERE pli.work_id = ?1
+           AND pli.chapter_id IS NOT NULL
+           AND pli.deleted_at IS NULL
+           AND pl.deleted_at IS NULL
+         ORDER BY pl.sort_order ASC, pl.id ASC",
+    )?;
+    let mut badges_by_ch: HashMap<i64, Vec<ChapterPersonalListBadge>> = HashMap::new();
+    let badge_rows = badge_stmt.query_map([work_id], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            ChapterPersonalListBadge {
+                id: r.get(1)?,
+                name: r.get(2)?,
+                color_key: r.get(3)?,
+                icon_key: r.get(4)?,
+            },
+        ))
+    })?;
+    for pair in badge_rows.flatten() {
+        badges_by_ch.entry(pair.0).or_default().push(pair.1);
+    }
+    for ch in &mut chapters {
+        if let Some(list) = badges_by_ch.remove(&ch.id) {
+            ch.personal_lists = list;
+        }
+    }
+
+    chapters.sort_by(|a, b| {
+        let ka = crate::sort::chapter_title_sort_key(&a.display_title);
+        let kb = crate::sort::chapter_title_sort_key(&b.display_title);
+        crate::sort::compare_title_natural(&ka, &kb)
+            .then_with(|| crate::sort::compare_title_natural(&a.display_title, &b.display_title))
+            .then_with(|| natural_cmp(&a.rel_path, &b.rel_path))
+    });
     Ok(chapters)
 }
 
@@ -1004,6 +1173,8 @@ fn map_chapter_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChapterItem> {
         file_size: row.get("file_size")?,
         file_mtime: row.get("file_mtime")?,
         updated_at: row.get("updated_at")?,
+        cover_version: row.get("cover_version")?,
+        personal_lists: Vec::new(),
     })
 }
 
@@ -1202,7 +1373,7 @@ pub fn list_authors(conn: &Connection) -> CoreResult<Vec<AuthorGroupItem>> {
             COUNT(c.id) AS chapter_count,
             SUM(CASE WHEN c.is_read = 0 THEN 1 ELSE 0 END) AS unread_count,
             MIN(w.id) AS cover_work_id,
-            MAX(w.updated_at) AS cover_version
+            MAX(MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0))) AS cover_version
          FROM works w
          JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
          WHERE w.deleted_at IS NULL AND w.hidden_at IS NULL
@@ -2284,18 +2455,48 @@ pub fn list_hidden_works(conn: &Connection) -> CoreResult<Vec<HiddenWorkItem>> {
     Ok(rows)
 }
 
-pub fn get_work_cover_target(
-    conn: &Connection,
-    work_id: i64,
-) -> CoreResult<(Option<String>, Option<String>, Option<i64>)> {
-    let row: Option<(Option<String>, Option<String>)> = conn
+#[derive(Debug, Clone)]
+pub struct WorkCoverInfo {
+    pub custom_cover_hash: Option<String>,
+    pub cover_source_chapter_rel: Option<String>,
+    pub cover_source_page_index: Option<i64>,
+    pub custom_cover_path: Option<String>,
+    pub local_cover_path: Option<String>,
+    pub first_chapter_id: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChapterCoverInfo {
+    pub custom_cover_hash: Option<String>,
+    pub cover_source_page_index: Option<i64>,
+    pub custom_cover_path: Option<String>,
+}
+
+pub fn get_work_cover_info(conn: &Connection, work_id: i64) -> CoreResult<WorkCoverInfo> {
+    let row: Option<(
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    )> = conn
         .query_row(
-            "SELECT custom_cover_path, local_cover_path FROM works WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT custom_cover_hash, cover_source_chapter_rel, cover_source_page_index,
+                    custom_cover_path, local_cover_path
+             FROM works
+             WHERE id = ?1 AND deleted_at IS NULL",
             [work_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    let Some((custom_cover, local_cover)) = row else {
+    let Some((
+        custom_cover_hash,
+        cover_source_chapter_rel,
+        cover_source_page_index,
+        custom_cover_path,
+        local_cover_path,
+    )) = row
+    else {
         return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
     };
 
@@ -2309,7 +2510,81 @@ pub fn get_work_cover_target(
         )
         .optional()?;
 
-    Ok((custom_cover, local_cover, first_chapter_id))
+    Ok(WorkCoverInfo {
+        custom_cover_hash,
+        cover_source_chapter_rel,
+        cover_source_page_index,
+        custom_cover_path,
+        local_cover_path,
+        first_chapter_id,
+    })
+}
+
+pub fn get_chapter_cover_info(conn: &Connection, chapter_id: i64) -> CoreResult<ChapterCoverInfo> {
+    let row: Option<(Option<String>, Option<i64>, Option<String>)> = conn
+        .query_row(
+            "SELECT custom_cover_hash, cover_source_page_index, custom_cover_path
+             FROM chapters
+             WHERE id = ?1 AND deleted_at IS NULL",
+            [chapter_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((custom_cover_hash, cover_source_page_index, custom_cover_path)) = row else {
+        return Err(CoreError::NotFound(format!("未找到篇目 id={chapter_id}")));
+    };
+    Ok(ChapterCoverInfo {
+        custom_cover_hash,
+        cover_source_page_index,
+        custom_cover_path,
+    })
+}
+
+pub fn find_chapter_id_by_rel_path(
+    conn: &Connection,
+    work_id: i64,
+    target_rel: &str,
+) -> CoreResult<Option<i64>> {
+    let norm_target = crate::sync::normalize_rel_path(target_rel);
+    if norm_target.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, rel_path FROM chapters WHERE work_id = ?1 AND deleted_at IS NULL",
+    )?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    // 1) 精确规范路径匹配
+    if let Some((id, _)) = rows
+        .iter()
+        .find(|(_, rel)| crate::sync::normalize_rel_path(rel) == norm_target)
+    {
+        return Ok(Some(*id));
+    }
+    // 2) 兼容相对文件名 / 后缀匹配（跨平台路径前缀略有差异时）
+    let target_tail = norm_target.rsplit('/').next().unwrap_or(&norm_target);
+    if let Some((id, _)) = rows.iter().find(|(_, rel)| {
+        let nr = crate::sync::normalize_rel_path(rel);
+        nr.ends_with(&format!("/{norm_target}"))
+            || norm_target.ends_with(&format!("/{nr}"))
+            || nr.rsplit('/').next() == Some(target_tail)
+    }) {
+        return Ok(Some(*id));
+    }
+    Ok(None)
+}
+
+pub fn get_work_cover_target(
+    conn: &Connection,
+    work_id: i64,
+) -> CoreResult<(Option<String>, Option<String>, Option<i64>)> {
+    let info = get_work_cover_info(conn, work_id)?;
+    Ok((
+        info.custom_cover_path,
+        info.local_cover_path,
+        info.first_chapter_id,
+    ))
 }
 
 pub fn set_work_custom_cover(conn: &Connection, work_id: i64, cover_path: &str) -> CoreResult<()> {
@@ -3156,5 +3431,94 @@ mod tests {
         assert_eq!(after_hide.items.len(), 1);
         assert_eq!(after_hide.items[0].source_kind, "remote_ledger");
         assert!(after_hide.overview.read_chapter_count >= 2);
+    }
+
+    #[test]
+    fn list_works_matches_mihon_chapter_count_desc_tie_breaker_and_natural_order() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/Test', 'Test', 1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+
+        for (title, ch_count, date_added) in [
+            ("Oouso", 2usize, now - 5000),
+            ("Ouma Tokiichi", 2usize, now - 1000),
+            ("123 Author", 2usize, now - 9000),
+        ] {
+            conn.execute(
+                "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, date_added, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 0, ?3, ?4, ?4, ?5)",
+                params![new_sync_uid(), rid, title, date_added, now],
+            )
+            .unwrap();
+            let wid = conn.last_insert_rowid();
+            for i in 0..ch_count {
+                conn.execute(
+                    "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'zip', ?4, 20, 0, 0, ?5, ?5)",
+                    params![
+                        new_sync_uid(),
+                        wid,
+                        format!("{title}/ep{i}.cbz"),
+                        format!("ep{i}"),
+                        now
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        // 剩余 + 篇数倒序：同篇数下按 Mihon 自然标题序反转（数字 -> 字母倒序，Ouma Tokiichi 必在 Oouso 之前）
+        let desc = list_works(
+            &conn,
+            &WorksQuery {
+                status: ReadStatusFilter::Remaining,
+                sort: WorkSort::Chapters,
+                sort_dir: Some(SortDirection::Desc),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let desc_titles: Vec<&str> = desc.items.iter().map(|w| w.display_title.as_str()).collect();
+        assert_eq!(desc_titles, vec!["123 Author", "Ouma Tokiichi", "Oouso"]);
+
+        // 篇数正序：同篇数下按 Mihon 自然标题序正排（字母先于数字：Oouso -> Ouma Tokiichi -> 123 Author）
+        let asc = list_works(
+            &conn,
+            &WorksQuery {
+                status: ReadStatusFilter::Remaining,
+                sort: WorkSort::Chapters,
+                sort_dir: Some(SortDirection::Asc),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let asc_titles: Vec<&str> = asc.items.iter().map(|w| w.display_title.as_str()).collect();
+        assert_eq!(asc_titles, vec!["Oouso", "Ouma Tokiichi", "123 Author"]);
+
+        // 导入日期倒序：按 date_added 排序，而非 updated_at
+        let imported = list_works(
+            &conn,
+            &WorksQuery {
+                sort: WorkSort::Updated,
+                sort_dir: Some(SortDirection::Desc),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let imported_titles: Vec<&str> = imported
+            .items
+            .iter()
+            .map(|w| w.display_title.as_str())
+            .collect();
+        assert_eq!(imported_titles, vec!["Ouma Tokiichi", "Oouso", "123 Author"]);
     }
 }

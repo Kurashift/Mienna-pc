@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
-  BookmarkPlus,
   CheckCircle2,
   Circle,
   Clock,
   Flag,
   Heart,
+  ListPlus,
   Play,
   Search,
   Smartphone,
@@ -178,7 +178,7 @@ export function HistoryView({
       {
         type: "item",
         id: "work",
-        label: "打开所属作者",
+        label: "打开所属作品",
         icon: BookOpen,
         onSelect: () => onOpenWork(ch.work_id),
       },
@@ -211,7 +211,7 @@ export function HistoryView({
         type: "item",
         id: "personal_list",
         label: "加入个人清单…",
-        icon: BookmarkPlus,
+        icon: ListPlus,
         onSelect: () =>
           setListPickerChapter({ chapterId: ch.id, title: ch.display_title }),
       },
@@ -345,7 +345,7 @@ export function HistoryView({
                       >
                         {ch ? (
                           <CoverImage
-                            src={chapterCoverUrl(ch.id, ch.updated_at)}
+                            src={chapterCoverUrl(ch.id, ch.cover_version)}
                             alt={entry.chapter_title}
                             className={`h-16 w-11 shrink-0 rounded-md ${
                               ch.is_read ? "opacity-60" : ""

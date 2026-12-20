@@ -1,20 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
-  BookmarkPlus,
   CheckCircle2,
+  ChevronRight,
   Copy,
-  Dices,
   Download,
   Flag,
   Grid2x2,
   Heart,
   Image as ImageIcon,
   List,
+  ListChecks,
+  ListPlus,
   Maximize2,
   Minimize2,
   RotateCcw,
-  Shuffle,
   SlidersHorizontal,
   X,
   ZoomIn,
@@ -25,6 +25,8 @@ import {
   chapterPageUrl,
   exportChapterPageWithDialog,
   fetchChapterPages,
+  fetchChapterPersonalLists,
+  fetchWorkPersonalLists,
   openChapter,
   patchWork,
   setChapterFlag,
@@ -55,6 +57,7 @@ import {
   type ReadingMode,
 } from "../reader/smartSpread";
 import { CoverImage } from "./CoverImage";
+import { DiceHeartIcon, DiceIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import {
   formatShortcutLabel,
@@ -76,6 +79,7 @@ interface ReaderViewProps {
   initialPage?: number;
   canStepBackRandom: boolean;
   onClose: () => void;
+  onOpenWorkDetail: (workId: number) => void;
   onSelectChapter: (chapterId: number, initialPage?: number) => void;
   onRandomNext: (
     pool: RandomPoolKind,
@@ -98,6 +102,15 @@ const DIRECTION_STORAGE_KEY = "mienna.reader.direction";
 const BG_STORAGE_KEY = "mienna.reader.bg";
 const CROP_STORAGE_KEY = "mienna.reader.autoCrop";
 const GAP_STORAGE_KEY = "mienna.reader.spreadGapPx";
+const LOOP_LOCAL_CHAPTERS_KEY = "mienna.reader.loopLocalChapters";
+
+function loadLoopLocalChapters(): boolean {
+  try {
+    return localStorage.getItem(LOOP_LOCAL_CHAPTERS_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
 
 function loadStored<T extends string>(key: string, fallback: T): T {
   try {
@@ -123,6 +136,7 @@ export function ReaderView({
   initialPage,
   canStepBackRandom,
   onClose,
+  onOpenWorkDetail,
   onSelectChapter,
   onRandomNext,
   onRandomBack,
@@ -139,10 +153,14 @@ export function ReaderView({
   );
   const [spreadGapPx, setSpreadGapPx] = useState<SpreadGapPx>(loadSpreadGap);
 
-  // 当前篇目好本子 / 标记状态
+  // 当前篇目好本子 / 标记 / 个人清单状态
   const [isGoodDoujin, setIsGoodDoujin] = useState(false);
   const [isFlagged, setIsFlagged] = useState(false);
+  const [inPersonalLists, setInPersonalLists] = useState(false);
   const [workChapters, setWorkChapters] = useState<ChapterItem[]>([]);
+  const [loopLocalChapters, setLoopLocalChapters] = useState<boolean>(
+    loadLoopLocalChapters,
+  );
 
   const [currentPage, setCurrentPage] = useState<number>(initialPage ?? 0);
   const [singleFit, setSingleFit] = useState<SingleFitMode>("height");
@@ -299,6 +317,7 @@ export function ReaderView({
         setSpreadOffset(res.work_spread_offset);
         setIsGoodDoujin(res.chapter.is_good_doujin);
         setIsFlagged(res.chapter.is_flagged);
+        setInPersonalLists(Boolean(res.in_personal_lists));
         setWorkChapters(res.work_chapters);
 
         const startPage =
@@ -548,6 +567,12 @@ export function ReaderView({
     onClose();
   }, [flushExitProgress, onClose]);
 
+  const handleOpenWorkDetailSafely = useCallback(() => {
+    if (!payload) return;
+    flushExitProgress();
+    onOpenWorkDetail(payload.chapter.work_id);
+  }, [payload, flushExitProgress, onOpenWorkDetail]);
+
   const handleSwitchEpisode = useCallback(
     (target: ChapterItem) => {
       if (target.id === chapterId) {
@@ -560,6 +585,30 @@ export function ReaderView({
     },
     [chapterId, flushExitProgress, onSelectChapter],
   );
+
+  const handleGoNextEpisode = useCallback(() => {
+    if (nextEpisode) {
+      handleSwitchEpisode(nextEpisode);
+      return;
+    }
+    // 对齐 Mihon #137：本地多篇合集且开启「合集内循环」时，最后一篇向后自动回环至首篇
+    if (loopLocalChapters && workChapters.length > 1) {
+      const first = workChapters[0];
+      if (first && first.id !== chapterId) {
+        showToast("已循环至首篇");
+        handleSwitchEpisode(first);
+        return;
+      }
+    }
+    showToast("已是最后一篇");
+  }, [
+    nextEpisode,
+    loopLocalChapters,
+    workChapters,
+    chapterId,
+    handleSwitchEpisode,
+    showToast,
+  ]);
 
   const handleTriggerRandom = useCallback(
     (pool: RandomPoolKind) => {
@@ -740,11 +789,7 @@ export function ReaderView({
         }
         if (zoom <= 1.01 && e.key === "ArrowDown") {
           e.preventDefault();
-          if (nextEpisode) {
-            handleSwitchEpisode(nextEpisode);
-          } else {
-            showToast("已是最后一篇");
-          }
+          handleGoNextEpisode();
           return;
         }
       }
@@ -777,12 +822,13 @@ export function ReaderView({
         setOverviewOpen(false);
         setSettingsOpen(false);
         setEpisodesOpen((v) => !v);
-      } else if (matchesShortcut(e, shortcuts.prevEpisode) && prevEpisode) {
+      } else if (matchesShortcut(e, shortcuts.prevEpisode)) {
         e.preventDefault();
-        handleSwitchEpisode(prevEpisode);
-      } else if (matchesShortcut(e, shortcuts.nextEpisode) && nextEpisode) {
+        if (prevEpisode) handleSwitchEpisode(prevEpisode);
+        else showToast("已是第一篇");
+      } else if (matchesShortcut(e, shortcuts.nextEpisode)) {
         e.preventDefault();
-        handleSwitchEpisode(nextEpisode);
+        handleGoNextEpisode();
       } else if (matchesShortcut(e, shortcuts.toggleGoodDoujin)) {
         e.preventDefault();
         void handleToggleGoodDoujin();
@@ -819,7 +865,7 @@ export function ReaderView({
     mode,
     zoom,
     prevEpisode,
-    nextEpisode,
+    handleGoNextEpisode,
     canStepBackRandom,
     stepPage,
     resetZoom,
@@ -1004,6 +1050,15 @@ export function ReaderView({
     }
   };
 
+  const updateLoopLocalChapters = (next: boolean) => {
+    setLoopLocalChapters(next);
+    try {
+      localStorage.setItem(LOOP_LOCAL_CHAPTERS_KEY, next ? "1" : "0");
+    } catch {
+      // 忽略
+    }
+  };
+
   const visibleSpreadPages =
     mode === "smart_spread" && activeSpread
       ? visualOrderForSpread(activeSpread, direction)
@@ -1031,16 +1086,16 @@ export function ReaderView({
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
     >
-      {/* 极简顶栏：纯图标 + 留白，高频在前、低频全收进设置 */}
+      {/* 极简顶栏：对齐 Mihon ReaderTopBar（大号可点击 2 行标题直达作品详情 + 双骰子 + 个人清单指示点） */}
       <header
         onClick={(e) => e.stopPropagation()}
-        className={`absolute top-0 right-0 left-0 z-30 flex h-12 items-center justify-between gap-4 bg-surface-container-lowest/82 px-4 backdrop-blur-md transition-transform duration-200 ${
+        className={`absolute top-0 right-0 left-0 z-30 flex h-14 items-center justify-between gap-3 bg-surface-container-lowest/86 px-4 backdrop-blur-md transition-transform duration-200 ${
           hudVisible || overviewOpen || episodesOpen
             ? "translate-y-0"
             : "-translate-y-full"
         }`}
       >
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
           <button
             type="button"
             onClick={handleCloseSafely}
@@ -1051,14 +1106,27 @@ export function ReaderView({
           </button>
 
           {payload && (
-            <span className="truncate text-sm font-medium text-on-surface">
-              {payload.chapter.display_title}
-            </span>
+            <button
+              type="button"
+              onClick={handleOpenWorkDetailSafely}
+              title={`查看作品详情：${payload.chapter.work_title}`}
+              className="group flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-xl px-2.5 py-1 text-left transition-colors hover:bg-surface-container-high/80"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[13px] leading-snug font-medium text-on-surface">
+                  {payload.chapter.display_title}
+                </div>
+                <div className="truncate text-[11px] leading-tight text-on-surface-variant">
+                  {payload.chapter.work_title}
+                </div>
+              </div>
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-on-surface-variant/75 transition-transform group-hover:translate-x-0.5 group-hover:text-on-surface" />
+            </button>
           )}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {/* 当前篇好本子 / 快捷标记 / 自定义清单 */}
+          {/* 当前篇好本子 / 快捷标记 / 个人清单（带已收录指示点） */}
           <button
             type="button"
             onClick={() => void handleToggleGoodDoujin()}
@@ -1098,16 +1166,27 @@ export function ReaderView({
                 setSettingsOpen(false);
                 setListPickerOpen(true);
               }}
-              title="加入个人清单…"
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+              title={inPersonalLists ? "已加入个人清单（点击管理）" : "加入个人清单…"}
+              className={`relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-surface-container-high ${
+                inPersonalLists
+                  ? "text-primary"
+                  : "text-on-surface-variant hover:text-on-surface"
+              }`}
             >
-              <BookmarkPlus className="h-4 w-4" />
+              {inPersonalLists ? (
+                <ListChecks className="h-4 w-4" />
+              ) : (
+                <ListPlus className="h-4 w-4" />
+              )}
+              {inPersonalLists && (
+                <span className="absolute right-1.5 bottom-1.5 h-1.5 w-1.5 rounded-full bg-primary" />
+              )}
             </button>
           )}
 
           <div className="mx-1 h-4 w-px bg-outline-variant/40" />
 
-          {/* 随机组：回退 / 普通随机 / 好本子随机 */}
+          {/* 随机组：回退 / 普通随机（单颗 5 点骰子） / 好本子随机（内嵌爱心骰子） */}
           {canStepBackRandom && (
             <button
               type="button"
@@ -1127,7 +1206,7 @@ export function ReaderView({
                 title={`随机下一本 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
                 className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
               >
-                <Shuffle className="h-4 w-4" />
+                <DiceIcon className="h-[18px] w-[18px]" />
               </button>
               <button
                 type="button"
@@ -1135,7 +1214,7 @@ export function ReaderView({
                 title={`好本子随机 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
                 className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-good-doujin/90 hover:bg-surface-container-high hover:text-good-doujin"
               >
-                <Dices className="h-4 w-4" />
+                <DiceHeartIcon className="h-[18px] w-[18px]" />
               </button>
             </>
           )}
@@ -1355,6 +1434,21 @@ export function ReaderView({
             </button>
           </div>
 
+          <div className="flex items-center justify-between">
+            <span className="text-on-surface-variant">本地合集内循环</span>
+            <button
+              type="button"
+              onClick={() => updateLoopLocalChapters(!loopLocalChapters)}
+              className={`cursor-pointer rounded-full px-3 py-1 font-medium transition-colors ${
+                loopLocalChapters
+                  ? "bg-primary text-on-primary"
+                  : "bg-surface-container text-on-surface-variant"
+              }`}
+            >
+              {loopLocalChapters ? "开" : "关"}
+            </button>
+          </div>
+
           <div>
             <div className="mb-1 flex justify-between text-on-surface-variant">
               <span>亮度</span>
@@ -1435,7 +1529,7 @@ export function ReaderView({
       {episodesOpen && payload && (
         <div
           onClick={() => setEpisodesOpen(false)}
-          className="fixed inset-0 top-12 z-40 flex justify-end bg-surface-container-lowest/55 backdrop-blur-xs"
+          className="fixed inset-0 top-14 z-40 flex justify-end bg-surface-container-lowest/55 backdrop-blur-xs"
         >
           <aside
             onClick={(e) => e.stopPropagation()}
@@ -1483,7 +1577,7 @@ export function ReaderView({
                     >
                       <div className="relative h-15 w-10 shrink-0 overflow-hidden rounded">
                         <CoverImage
-                          src={chapterCoverUrl(ch.id, ch.updated_at)}
+                          src={chapterCoverUrl(ch.id, ch.cover_version)}
                           alt={ch.display_title}
                           className={`h-full w-full ${
                             ch.is_read && !active ? "opacity-55" : ""
@@ -1541,7 +1635,7 @@ export function ReaderView({
       {overviewOpen && payload && pages.length > 0 && (
         <div
           onClick={() => setOverviewOpen(false)}
-          className="fixed inset-0 top-12 z-40 flex flex-col bg-background/97 backdrop-blur-md"
+          className="fixed inset-0 top-14 z-40 flex flex-col bg-background/97 backdrop-blur-md"
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1872,6 +1966,16 @@ export function ReaderView({
           onSaved={() => {
             setListPickerOpen(false);
             showToast("已更新个人清单");
+            void Promise.all([
+              fetchChapterPersonalLists(payload.chapter.id),
+              fetchWorkPersonalLists(payload.chapter.work_id),
+            ])
+              .then(([chLists, workLists]) => {
+                setInPersonalLists(
+                  chLists.list_ids.length > 0 || workLists.list_ids.length > 0,
+                );
+              })
+              .catch(() => {});
           }}
           onClose={() => setListPickerOpen(false)}
         />

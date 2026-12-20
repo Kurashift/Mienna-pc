@@ -42,6 +42,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0006_sync_reliability",
         sql: include_str!("../../migrations/0006_sync_reliability.sql"),
     },
+    Migration {
+        version: 7,
+        name: "0007_parity_covers_and_sort",
+        sql: include_str!("../../migrations/0007_parity_covers_and_sort.sql"),
+    },
 ];
 
 fn now_unix_ms() -> i64 {

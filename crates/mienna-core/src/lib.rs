@@ -8,6 +8,7 @@ pub mod logging;
 pub mod metadata;
 pub mod scanner;
 pub mod server;
+pub mod sort;
 pub mod sync;
 pub mod updater;
 

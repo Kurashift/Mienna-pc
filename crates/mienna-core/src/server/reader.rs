@@ -33,6 +33,7 @@ pub struct ChapterPagesResponse {
     pub work_reading_mode: String,
     pub work_spread_offset: i64,
     pub work_favorite: bool,
+    pub in_personal_lists: bool,
     pub work_chapters: Vec<ChapterItem>,
     pub pages: Vec<PageItemResponse>,
 }
@@ -156,11 +157,18 @@ pub async fn get_chapter_pages_handler(
             })
             .collect();
 
+        let in_personal_lists = crate::db::personal_lists::is_chapter_or_work_in_personal_lists(
+            &conn,
+            loc.work_id,
+            chapter_id,
+        )?;
+
         Ok::<_, CoreError>(ChapterPagesResponse {
             chapter,
             work_reading_mode: work_detail.work.reading_mode,
             work_spread_offset: work_detail.work.spread_offset,
             work_favorite: work_detail.work.favorite,
+            in_personal_lists,
             work_chapters,
             pages: page_items,
         })
@@ -333,11 +341,19 @@ pub async fn set_cover_handler(
                     "UPDATE chapters
                      SET custom_cover_path = ?1,
                          custom_cover_hash = ?2,
-                         custom_cover_updated_at = ?3,
-                         updated_at = ?3
-                     WHERE id = ?4",
-                    rusqlite::params![path.display().to_string(), hash, now, chapter_id],
+                         cover_source_page_index = ?3,
+                         custom_cover_updated_at = ?4,
+                         updated_at = ?4
+                     WHERE id = ?5",
+                    rusqlite::params![
+                        path.display().to_string(),
+                        hash,
+                        req.page_index as i64,
+                        now,
+                        chapter_id
+                    ],
                 )?;
+                st.sync.mark_dirty();
                 Ok::<_, CoreError>(serde_json::json!({
                     "target": "chapter",
                     "chapter_id": chapter_id,
@@ -356,11 +372,20 @@ pub async fn set_cover_handler(
                 conn.execute(
                     "UPDATE works
                      SET custom_cover_hash = ?1,
-                         custom_cover_updated_at = ?2,
-                         updated_at = ?2
-                     WHERE id = ?3",
-                    rusqlite::params![hash, ts, loc.work_id],
+                         cover_source_chapter_rel = ?2,
+                         cover_source_page_index = ?3,
+                         custom_cover_updated_at = ?4,
+                         updated_at = ?4
+                     WHERE id = ?5",
+                    rusqlite::params![
+                        hash,
+                        &loc.rel_path,
+                        req.page_index as i64,
+                        ts,
+                        loc.work_id
+                    ],
                 )?;
+                st.sync.mark_dirty();
                 Ok::<_, CoreError>(serde_json::json!({
                     "target": "work",
                     "work_id": loc.work_id,
@@ -381,13 +406,40 @@ pub async fn get_work_cover_handler(
 ) -> CoreResult<Response> {
     let st = Arc::clone(&state);
     let bytes = tokio::task::spawn_blocking(move || {
-        let (custom_path, local_cover_path, first_chapter_id) = {
+        let info = {
             let conn = st.db.get_conn()?;
-            queries::get_work_cover_target(&conn, work_id)?
+            queries::get_work_cover_info(&conn, work_id)?
         };
 
-        // 1) 最高优先级：用户在阅读器手动设定的自定义封面
-        if let Some(custom) = custom_path {
+        // 1) 跨端同步或本机落盘的自定义封面哈希（sync_covers/<hash>.webp）
+        if let Some(ref hash) = info.custom_cover_hash {
+            if let Ok(Some(bytes)) = crate::sync::load_sync_cover(&st.thumb_cache, hash) {
+                if !bytes.is_empty() {
+                    return Ok(bytes);
+                }
+            }
+        }
+
+        // 2) 零字节页指针（直接从本地同款篇目提取对应页并写入缩略图缓存）
+        if let (Some(ch_rel), Some(page_idx)) = (
+            info.cover_source_chapter_rel.as_ref(),
+            info.cover_source_page_index.filter(|&p| p >= 0),
+        ) {
+            let target_ch = {
+                let conn = st.db.get_conn()?;
+                queries::find_chapter_id_by_rel_path(&conn, work_id, ch_rel)?
+            };
+            if let Some(ch_id) = target_ch {
+                if let Ok(webp) = load_chapter_page_cover_webp(&st, ch_id, page_idx as usize) {
+                    if !webp.is_empty() {
+                        return Ok(webp);
+                    }
+                }
+            }
+        }
+
+        // 3) 本机历史自定义封面路径
+        if let Some(custom) = info.custom_cover_path {
             let p = std::path::PathBuf::from(custom);
             if p.exists() {
                 if let Ok(bytes) = std::fs::read(&p) {
@@ -398,8 +450,8 @@ pub async fn get_work_cover_handler(
             }
         }
 
-        // 2) 次高优先级：Mihon Local Source 作品目录根下自带的 cover.* 文件
-        if let Some(local_cover) = local_cover_path {
+        // 4) Mihon Local Source 作品目录根下自带的 cover.* 文件
+        if let Some(local_cover) = info.local_cover_path {
             let p = std::path::PathBuf::from(&local_cover);
             if p.exists() && p.is_file() {
                 let mtime = crate::archive::file_mtime_secs(&p);
@@ -416,8 +468,9 @@ pub async fn get_work_cover_handler(
             }
         }
 
-        // 3) 兜底：首篇第 1 页
-        let chapter_id = first_chapter_id
+        // 5) 兜底：首篇封面
+        let chapter_id = info
+            .first_chapter_id
             .ok_or_else(|| CoreError::NotFound(format!("作品 id={work_id} 没有可用篇目封面")))?;
         load_chapter_cover_webp(&st, chapter_id)
     })
@@ -437,19 +490,11 @@ pub async fn get_chapter_cover_handler(
     Ok(image_response(bytes, "image/webp", "public, max-age=3600"))
 }
 
-fn load_chapter_cover_webp(state: &AppState, chapter_id: i64) -> CoreResult<Vec<u8>> {
-    // 优先检查篇目自定义封面
-    let custom_ch_cover = state
-        .thumb_cache
-        .cover_cache_path(&format!("ch_{chapter_id}_custom"));
-    if custom_ch_cover.exists() {
-        if let Ok(bytes) = std::fs::read(&custom_ch_cover) {
-            if !bytes.is_empty() {
-                return Ok(bytes);
-            }
-        }
-    }
-
+fn load_chapter_page_cover_webp(
+    state: &AppState,
+    chapter_id: i64,
+    page_index: usize,
+) -> CoreResult<Vec<u8>> {
     let loc = {
         let conn = state.db.get_conn()?;
         queries::get_chapter_disk_location(&conn, chapter_id)?
@@ -459,25 +504,84 @@ fn load_chapter_cover_webp(state: &AppState, chapter_id: i64) -> CoreResult<Vec<
         .as_deref()
         .map(|h| &h[..h.len().min(12)])
         .unwrap_or("nohash");
-    let cache_key = format!("ch_{chapter_id}_{}_{hash_tag}", loc.file_mtime);
+    let cache_key = if page_index == 0 {
+        format!("ch_{chapter_id}_{}_{hash_tag}", loc.file_mtime)
+    } else {
+        format!("ch_{chapter_id}_{}_{hash_tag}_p{page_index}", loc.file_mtime)
+    };
     let cache_path = state.thumb_cache.cover_cache_path(&cache_key);
 
     state
         .thumb_cache
         .get_or_generate(&cache_path, 380, 570, || {
             let pages = ensure_chapter_pages(state, chapter_id)?;
-            let first = pages
-                .first()
+            let target = pages
+                .get(page_index)
+                .or_else(|| pages.first())
                 .ok_or_else(|| CoreError::NotFound(format!("篇目 id={chapter_id} 内没有图片页")))?;
             let (raw, _) = read_page_bytes(
                 &loc.abs_path,
                 loc.source_type,
-                0,
-                &first.entry_name,
+                target.page_index,
+                &target.entry_name,
                 &state.archive_cache,
             )?;
             Ok(raw)
         })
+}
+
+fn load_chapter_cover_webp(state: &AppState, chapter_id: i64) -> CoreResult<Vec<u8>> {
+    let ch_info = {
+        let conn = state.db.get_conn()?;
+        queries::get_chapter_cover_info(&conn, chapter_id)?
+    };
+
+    // 1) 跨端同步或本机落盘的自定义封面哈希（sync_covers/<hash>.webp）
+    if let Some(ref hash) = ch_info.custom_cover_hash {
+        if let Ok(Some(bytes)) = crate::sync::load_sync_cover(&state.thumb_cache, hash) {
+            if !bytes.is_empty() {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    // 2) 零字节页指针（直接提取本地篇目对应页）
+    if let Some(page_idx) = ch_info.cover_source_page_index.filter(|&p| p >= 0) {
+        if let Ok(webp) = load_chapter_page_cover_webp(state, chapter_id, page_idx as usize) {
+            if !webp.is_empty() {
+                return Ok(webp);
+            }
+        }
+    }
+
+    // 3) 本机自定义封面路径
+    if let Some(ref custom) = ch_info.custom_cover_path {
+        let p = std::path::PathBuf::from(custom);
+        if p.exists() {
+            if let Ok(bytes) = std::fs::read(&p) {
+                if !bytes.is_empty() {
+                    return Ok(bytes);
+                }
+            }
+        }
+    }
+
+    // 4) 兼容旧版 ch_{id}_custom 文件（仅在无更新同步元数据时）
+    if ch_info.custom_cover_hash.is_none() && ch_info.cover_source_page_index.is_none() {
+        let custom_ch_cover = state
+            .thumb_cache
+            .cover_cache_path(&format!("ch_{chapter_id}_custom"));
+        if custom_ch_cover.exists() {
+            if let Ok(bytes) = std::fs::read(&custom_ch_cover) {
+                if !bytes.is_empty() {
+                    return Ok(bytes);
+                }
+            }
+        }
+    }
+
+    // 5) 默认第 1 页
+    load_chapter_page_cover_webp(state, chapter_id, 0)
 }
 
 fn image_response(bytes: Vec<u8>, content_type: &'static str, cache_control: &'static str) -> Response {

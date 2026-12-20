@@ -88,10 +88,10 @@ pub async fn get_sync_cover_handler(
     Ok(resp)
 }
 
-/// 上传内容寻址自定义封面，返回实际存储的 SHA-256 哈希。
+/// 上传内容寻址自定义封面，按声明哈希落盘并返回存储哈希。
 pub async fn put_sync_cover_handler(
     State(state): State<Arc<AppState>>,
-    AxumPath(_expected_hash): AxumPath<String>,
+    AxumPath(expected_hash): AxumPath<String>,
     body: Bytes,
 ) -> CoreResult<Json<serde_json::Value>> {
     if body.is_empty() || body.len() > 16 * 1024 * 1024 {
@@ -99,8 +99,10 @@ pub async fn put_sync_cover_handler(
     }
     let cache = state.thumb_cache.clone();
     let raw = body.to_vec();
-    let hash = tokio::task::spawn_blocking(move || sync::store_sync_cover(&cache, &raw))
-        .await??;
+    let hash = tokio::task::spawn_blocking(move || {
+        sync::store_sync_cover_for_hash(&cache, &expected_hash, &raw)
+    })
+    .await??;
     Ok(Json(serde_json::json!({ "hash": hash })))
 }
 

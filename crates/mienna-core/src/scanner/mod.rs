@@ -712,8 +712,8 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                 tx.execute(
                     "INSERT INTO works (
                         sync_uid, root_id, rel_path, is_single_chapter,
-                        original_title, artist, local_cover_path, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                        original_title, artist, local_cover_path, date_added, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)",
                     params![
                         sync_uid,
                         root_id,
@@ -734,6 +734,7 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
         };
 
         active_work_ids.insert(work_id);
+        let mut work_had_new_chapter = false;
 
         // 2) 解析或认领每个 Chapter
         for ch in &w.chapters {
@@ -883,8 +884,15 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                     )?;
                     active_chapter_ids.insert(tx.last_insert_rowid());
                     chapters_added += 1;
+                    work_had_new_chapter = true;
                 }
             }
+        }
+        if work_had_new_chapter {
+            tx.execute(
+                "UPDATE works SET date_added = ?1 WHERE id = ?2",
+                params![now, work_id],
+            )?;
         }
     }
 

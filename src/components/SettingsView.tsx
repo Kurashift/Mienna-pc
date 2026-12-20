@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ComponentType } from "react";
 import {
   AlertTriangle,
   ArchiveRestore,
@@ -9,7 +9,6 @@ import {
   Download,
   Eye,
   EyeOff,
-  FolderOpen,
   FolderPlus,
   HardDrive,
   Info,
@@ -18,6 +17,7 @@ import {
   Palette,
   Plus,
   RefreshCw,
+  Repeat,
   RotateCcw,
   Sliders,
   Trash2,
@@ -59,6 +59,17 @@ import {
 import type { AppUpdaterController } from "../hooks/useAppUpdater";
 import { LanSyncPanel } from "./LanSyncPanel";
 import { LibraryToolsView } from "./LibraryToolsView";
+import { LocalFolderIcon } from "./MihonIcons";
+
+const LOOP_LOCAL_CHAPTERS_KEY = "mienna.reader.loopLocalChapters";
+
+function loadLoopLocalChapters(): boolean {
+  try {
+    return localStorage.getItem(LOOP_LOCAL_CHAPTERS_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
 
 export type SettingsCategory =
   | "library"
@@ -102,9 +113,9 @@ interface SettingsViewProps {
 const SETTINGS_CATEGORIES: Array<{
   id: SettingsCategory;
   label: string;
-  icon: typeof FolderOpen;
+  icon: ComponentType<{ className?: string }>;
 }> = [
-  { id: "library", label: "书库", icon: FolderOpen },
+  { id: "library", label: "本库", icon: LocalFolderIcon },
   { id: "appearance", label: "外观", icon: Palette },
   { id: "general", label: "常规", icon: Sliders },
   { id: "data", label: "数据与存储", icon: HardDrive },
@@ -152,6 +163,20 @@ export function SettingsView({
     slotIndex: number;
   } | null>(null);
   const [closeBehavior, setCloseBehavior] = useCloseBehavior();
+  const [loopLocalChapters, setLoopLocalChapters] = useState<boolean>(
+    loadLoopLocalChapters,
+  );
+  const toggleLoopLocalChapters = () => {
+    setLoopLocalChapters((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(LOOP_LOCAL_CHAPTERS_KEY, next ? "1" : "0");
+      } catch {
+        // 忽略
+      }
+      return next;
+    });
+  };
 
   // 数据与存储：.tachibk 备份与恢复 + 同步前自动安全快照
   const tachibkInputRef = useRef<HTMLInputElement | null>(null);
@@ -355,12 +380,12 @@ export function SettingsView({
       {/* 右侧专注内容区 */}
       <main className="min-h-0 flex-1 overflow-y-auto px-8 py-6">
         <div className="mx-auto max-w-2xl">
-          {/* 1. 书库 */}
+          {/* 1. 本库 */}
           {category === "library" && (
             <div className="flex flex-col gap-5">
               <div className="flex items-center justify-between gap-3">
                 <h2 className="text-base font-semibold text-on-surface">
-                  书库
+                  本库
                 </h2>
                 {isTauri() && (
                   <button
@@ -404,7 +429,7 @@ export function SettingsView({
 
                 {roots.length === 0 ? (
                   <div className="py-8 text-center text-xs text-on-surface-variant">
-                    尚未添加书库目录
+                    尚未添加本库目录
                   </div>
                 ) : (
                   <div className="flex flex-col divide-y divide-outline-variant/40">
@@ -550,6 +575,35 @@ export function SettingsView({
                       </button>
                     ))}
                   </div>
+                </div>
+              </section>
+
+              <section className="rounded-2xl bg-surface-container-low p-5">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex min-w-0 items-start gap-2.5">
+                    <Repeat className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-on-surface">
+                        本地合集内循环
+                      </div>
+                      <div className="mt-0.5 text-xs text-on-surface-variant">
+                        读完本地多篇合集的最后一篇后，切下一篇自动回到首篇
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={loopLocalChapters}
+                    onClick={toggleLoopLocalChapters}
+                    className={`shrink-0 cursor-pointer rounded-full px-3.5 py-1 text-xs font-medium transition-colors ${
+                      loopLocalChapters
+                        ? "bg-primary text-on-primary"
+                        : "bg-surface-container-high text-on-surface-variant"
+                    }`}
+                  >
+                    {loopLocalChapters ? "已开启" : "已关闭"}
+                  </button>
                 </div>
               </section>
 

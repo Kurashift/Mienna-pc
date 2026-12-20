@@ -69,6 +69,40 @@ pub fn store_sync_cover(thumb_cache: &ThumbnailCache, raw_bytes: &[u8]) -> CoreR
     Ok(hash)
 }
 
+/// 按调用方声明的 SHA-256 哈希落盘同步封面：若远端传入 JPEG/PNG 等非 WebP 字节，
+/// 仍按 `expected_hash` 命名落盘（内容转码为轻量 WebP），避免 DB 中的 `custom_cover_hash` 寻址落空。
+pub fn store_sync_cover_for_hash(
+    thumb_cache: &ThumbnailCache,
+    expected_hash: &str,
+    raw_bytes: &[u8],
+) -> CoreResult<String> {
+    if raw_bytes.is_empty() {
+        return Err(CoreError::InvalidInput("自定义封面内容为空".to_string()));
+    }
+    let clean: String = expected_hash
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if clean.len() < 16 {
+        return store_sync_cover(thumb_cache, raw_bytes);
+    }
+    let webp = if raw_bytes.len() >= 12 && &raw_bytes[0..4] == b"RIFF" && &raw_bytes[8..12] == b"WEBP"
+    {
+        raw_bytes.to_vec()
+    } else {
+        encode_thumbnail_webp(raw_bytes, 480, 720).unwrap_or_else(|_| raw_bytes.to_vec())
+    };
+    let path = thumb_cache.sync_cover_path(&clean);
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, &webp)?;
+    }
+    Ok(clean)
+}
+
 pub fn load_sync_cover(thumb_cache: &ThumbnailCache, hash: &str) -> CoreResult<Option<Vec<u8>>> {
     let clean: String = hash.chars().filter(|c| c.is_ascii_hexdigit()).collect();
     if clean.len() < 16 {
@@ -104,7 +138,13 @@ pub struct WorkSyncRecord {
     #[serde(default)]
     pub custom_cover_hash: Option<String>,
     #[serde(default)]
+    pub cover_source_chapter_rel: Option<String>,
+    #[serde(default)]
+    pub cover_source_page_index: Option<i64>,
+    #[serde(default)]
     pub custom_cover_updated_at: i64,
+    #[serde(default)]
+    pub date_added: i64,
     #[serde(default)]
     pub title_updated_at: i64,
     #[serde(default)]
@@ -143,6 +183,8 @@ pub struct ChapterSyncRecord {
     pub history_visibility_updated_at: i64,
     #[serde(default)]
     pub custom_cover_hash: Option<String>,
+    #[serde(default)]
+    pub cover_source_page_index: Option<i64>,
     #[serde(default)]
     pub custom_cover_updated_at: i64,
     pub updated_at: i64,
@@ -334,7 +376,13 @@ pub struct IncomingWorkSync {
     #[serde(default)]
     pub custom_cover_hash: Option<String>,
     #[serde(default)]
+    pub cover_source_chapter_rel: Option<String>,
+    #[serde(default)]
+    pub cover_source_page_index: Option<i64>,
+    #[serde(default)]
     pub custom_cover_updated_at: Option<i64>,
+    #[serde(default)]
+    pub date_added: Option<i64>,
     #[serde(default)]
     pub title_updated_at: Option<i64>,
     #[serde(default)]
@@ -369,6 +417,8 @@ pub struct IncomingChapterSync {
     pub history_visibility_updated_at: Option<i64>,
     #[serde(default)]
     pub custom_cover_hash: Option<String>,
+    #[serde(default)]
+    pub cover_source_page_index: Option<i64>,
     #[serde(default)]
     pub custom_cover_updated_at: Option<i64>,
     pub updated_at: i64,
@@ -462,7 +512,9 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
     let mut w_stmt = conn.prepare(
         "SELECT sync_uid, rel_path, original_title, translated_title,
                 favorite, rating, notes, reading_mode, spread_offset,
-                hidden_at, hidden_updated_at, custom_cover_hash, custom_cover_updated_at,
+                hidden_at, hidden_updated_at,
+                custom_cover_hash, cover_source_chapter_rel, cover_source_page_index, custom_cover_updated_at,
+                COALESCE(NULLIF(date_added, 0), created_at),
                 title_updated_at, favorite_updated_at, notes_updated_at, reader_prefs_updated_at,
                 updated_at, deleted_at
          FROM works
@@ -484,13 +536,16 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 hidden_at: r.get(9)?,
                 hidden_updated_at: r.get(10)?,
                 custom_cover_hash: r.get(11)?,
-                custom_cover_updated_at: r.get(12)?,
-                title_updated_at: r.get(13)?,
-                favorite_updated_at: r.get(14)?,
-                notes_updated_at: r.get(15)?,
-                reader_prefs_updated_at: r.get(16)?,
-                updated_at: r.get(17)?,
-                deleted_at: r.get(18)?,
+                cover_source_chapter_rel: r.get(12)?,
+                cover_source_page_index: r.get(13)?,
+                custom_cover_updated_at: r.get(14)?,
+                date_added: r.get(15)?,
+                title_updated_at: r.get(16)?,
+                favorite_updated_at: r.get(17)?,
+                notes_updated_at: r.get(18)?,
+                reader_prefs_updated_at: r.get(19)?,
+                updated_at: r.get(20)?,
+                deleted_at: r.get(21)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -501,7 +556,7 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 c.read_page, c.is_read, c.bookmark, c.bookmark_updated_at,
                 c.last_read_at, c.marked_read_at, c.last_opened_at,
                 c.history_hidden_at, c.history_visibility_updated_at,
-                c.custom_cover_hash, c.custom_cover_updated_at,
+                c.custom_cover_hash, c.cover_source_page_index, c.custom_cover_updated_at,
                 c.updated_at, c.deleted_at
          FROM chapters c
          JOIN works w ON w.id = c.work_id
@@ -528,9 +583,10 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 history_hidden_at: r.get(14)?,
                 history_visibility_updated_at: r.get(15)?,
                 custom_cover_hash: r.get(16)?,
-                custom_cover_updated_at: r.get(17)?,
-                updated_at: r.get(18)?,
-                deleted_at: r.get(19)?,
+                cover_source_page_index: r.get(17)?,
+                custom_cover_updated_at: r.get(18)?,
+                updated_at: r.get(19)?,
+                deleted_at: r.get(20)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -864,7 +920,10 @@ pub fn merge_sync_changes(
             local_hidden_at,
             local_hidden_updated,
             local_cover_hash,
+            local_cover_rel,
+            local_cover_page,
             local_cover_updated,
+            local_date_added,
             local_title_updated,
             local_fav_updated,
             local_notes_updated,
@@ -880,6 +939,9 @@ pub fn merge_sync_changes(
             Option<i64>,
             i64,
             Option<String>,
+            Option<String>,
+            Option<i64>,
+            i64,
             i64,
             i64,
             i64,
@@ -888,7 +950,9 @@ pub fn merge_sync_changes(
             i64,
         ) = tx.query_row(
             "SELECT translated_title, favorite, rating, notes, reading_mode, spread_offset,
-                    hidden_at, hidden_updated_at, custom_cover_hash, custom_cover_updated_at,
+                    hidden_at, hidden_updated_at,
+                    custom_cover_hash, cover_source_chapter_rel, cover_source_page_index, custom_cover_updated_at,
+                    COALESCE(NULLIF(date_added, 0), created_at),
                     title_updated_at, favorite_updated_at, notes_updated_at, reader_prefs_updated_at,
                     updated_at
              FROM works WHERE id = ?1",
@@ -910,6 +974,9 @@ pub fn merge_sync_changes(
                     r.get(12)?,
                     r.get(13)?,
                     r.get(14)?,
+                    r.get(15)?,
+                    r.get(16)?,
+                    r.get(17)?,
                 ))
             },
         )?;
@@ -1050,20 +1117,71 @@ pub fn merge_sync_changes(
             _ => (local_hidden_at, local_hidden_updated),
         };
 
-        let (merged_cover_hash, merged_cover_updated) = match (
-            inc.custom_cover_hash
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            clamp_remote_ts(inc.custom_cover_updated_at.unwrap_or(0), now),
-        ) {
-            (Some(rh), rts)
-                if rts > local_cover_updated && local_cover_hash.as_deref() != Some(rh) =>
+        let remote_cover_hash = inc
+            .custom_cover_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let remote_cover_rel = inc
+            .cover_source_chapter_rel
+            .as_deref()
+            .map(normalize_rel_path)
+            .filter(|s| !s.is_empty());
+        let remote_cover_page = inc.cover_source_page_index.filter(|&p| p >= 0);
+        let remote_cover_ts = clamp_remote_ts(inc.custom_cover_updated_at.unwrap_or(0), now);
+        let has_remote_cover = remote_cover_hash.is_some()
+            || (remote_cover_rel.is_some() && remote_cover_page.is_some());
+
+        let mut cover_overwritten_by_remote = false;
+        let (merged_cover_hash, merged_cover_rel, merged_cover_page, merged_cover_updated) =
+            if has_remote_cover && remote_cover_ts > local_cover_updated {
+                if remote_cover_hash != local_cover_hash
+                    || remote_cover_rel != local_cover_rel
+                    || remote_cover_page != local_cover_page
+                {
+                    changed = true;
+                    cover_overwritten_by_remote = true;
+                }
+                (
+                    remote_cover_hash,
+                    remote_cover_rel,
+                    remote_cover_page,
+                    remote_cover_ts,
+                )
+            } else if local_cover_hash.is_some()
+                && remote_cover_hash == local_cover_hash
+                && local_cover_rel.is_none()
+                && remote_cover_rel.is_some()
+                && remote_cover_page.is_some()
             {
+                // 同哈希封面补齐页指针，避免后续再依赖传图
                 changed = true;
-                (Some(rh.to_string()), rts)
+                (
+                    local_cover_hash,
+                    remote_cover_rel,
+                    remote_cover_page,
+                    local_cover_updated.max(remote_cover_ts),
+                )
+            } else {
+                (
+                    local_cover_hash,
+                    local_cover_rel,
+                    local_cover_page,
+                    local_cover_updated,
+                )
+            };
+
+        let merged_date_added = match inc
+            .date_added
+            .map(|v| clamp_remote_ts(v, now))
+            .filter(|&v| v > 0)
+        {
+            Some(rd) if local_date_added <= 0 || rd < local_date_added => {
+                changed = true;
+                rd
             }
-            _ => (local_cover_hash, local_cover_updated),
+            _ => local_date_added,
         };
 
         if changed {
@@ -1085,13 +1203,17 @@ pub fn merge_sync_changes(
                      hidden_at = ?7,
                      hidden_updated_at = ?8,
                      custom_cover_hash = ?9,
-                     custom_cover_updated_at = ?10,
-                     title_updated_at = ?11,
-                     favorite_updated_at = ?12,
-                     notes_updated_at = ?13,
-                     reader_prefs_updated_at = ?14,
-                     updated_at = ?15
-                 WHERE id = ?16",
+                     cover_source_chapter_rel = ?10,
+                     cover_source_page_index = ?11,
+                     custom_cover_updated_at = ?12,
+                     custom_cover_path = CASE WHEN ?13 = 1 THEN NULL ELSE custom_cover_path END,
+                     date_added = ?14,
+                     title_updated_at = ?15,
+                     favorite_updated_at = ?16,
+                     notes_updated_at = ?17,
+                     reader_prefs_updated_at = ?18,
+                     updated_at = ?19
+                 WHERE id = ?20",
                 params![
                     merged_trans,
                     i64::from(merged_fav),
@@ -1102,7 +1224,11 @@ pub fn merge_sync_changes(
                     merged_hidden_at,
                     merged_hidden_updated,
                     merged_cover_hash,
+                    merged_cover_rel,
+                    merged_cover_page,
                     merged_cover_updated,
+                    i64::from(cover_overwritten_by_remote),
+                    merged_date_added,
                     merged_title_ts,
                     merged_fav_ts,
                     merged_notes_ts,
@@ -1146,6 +1272,7 @@ pub fn merge_sync_changes(
             local_history_hidden_at,
             local_history_vis_updated,
             local_cover_hash,
+            local_cover_page,
             local_cover_updated,
             local_updated,
         ): (
@@ -1160,13 +1287,14 @@ pub fn merge_sync_changes(
             Option<i64>,
             i64,
             Option<String>,
+            Option<i64>,
             i64,
             i64,
         ) = tx.query_row(
             "SELECT translated_title, read_page, is_read, bookmark, bookmark_updated_at,
                     last_read_at, marked_read_at, last_opened_at,
                     history_hidden_at, history_visibility_updated_at,
-                    custom_cover_hash, custom_cover_updated_at, updated_at
+                    custom_cover_hash, cover_source_page_index, custom_cover_updated_at, updated_at
              FROM chapters WHERE id = ?1",
             [chapter_id],
             |r| {
@@ -1184,6 +1312,7 @@ pub fn merge_sync_changes(
                     r.get(10)?,
                     r.get(11)?,
                     r.get(12)?,
+                    r.get(13)?,
                 ))
             },
         )?;
@@ -1275,21 +1404,45 @@ pub fn merge_sync_changes(
             _ => (local_bookmark, local_bookmark_updated),
         };
 
-        let (merged_cover_hash, merged_cover_updated) = match (
-            inc.custom_cover_hash
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            inc.custom_cover_updated_at.unwrap_or(0),
-        ) {
-            (Some(rh), rts)
-                if rts > local_cover_updated && local_cover_hash.as_deref() != Some(rh) =>
+        let remote_ch_cover_hash = inc
+            .custom_cover_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let remote_ch_cover_page = inc.cover_source_page_index.filter(|&p| p >= 0);
+        let remote_ch_cover_ts = clamp_remote_ts(inc.custom_cover_updated_at.unwrap_or(0), now);
+        let has_remote_ch_cover =
+            remote_ch_cover_hash.is_some() || remote_ch_cover_page.is_some();
+
+        let mut ch_cover_overwritten_by_remote = false;
+        let (merged_cover_hash, merged_cover_page, merged_cover_updated) =
+            if has_remote_ch_cover && remote_ch_cover_ts > local_cover_updated {
+                if remote_ch_cover_hash != local_cover_hash
+                    || remote_ch_cover_page != local_cover_page
+                {
+                    changed = true;
+                    ch_cover_overwritten_by_remote = true;
+                }
+                (
+                    remote_ch_cover_hash,
+                    remote_ch_cover_page,
+                    remote_ch_cover_ts,
+                )
+            } else if local_cover_hash.is_some()
+                && remote_ch_cover_hash == local_cover_hash
+                && local_cover_page.is_none()
+                && remote_ch_cover_page.is_some()
             {
                 changed = true;
-                (Some(rh.to_string()), rts)
-            }
-            _ => (local_cover_hash, local_cover_updated),
-        };
+                (
+                    local_cover_hash,
+                    remote_ch_cover_page,
+                    local_cover_updated.max(remote_ch_cover_ts),
+                )
+            } else {
+                (local_cover_hash, local_cover_page, local_cover_updated)
+            };
 
         if merged_last_read != local_last_read
             || merged_marked_read != local_marked_read
@@ -1301,7 +1454,9 @@ pub fn merge_sync_changes(
         }
 
         if changed {
-            let new_ts = local_updated.max(remote_updated);
+            let new_ts = local_updated
+                .max(remote_updated)
+                .max(merged_cover_updated);
             tx.execute(
                 "UPDATE chapters
                  SET translated_title = ?1,
@@ -1315,9 +1470,11 @@ pub fn merge_sync_changes(
                      history_hidden_at = ?9,
                      history_visibility_updated_at = ?10,
                      custom_cover_hash = ?11,
-                     custom_cover_updated_at = ?12,
-                     updated_at = ?13
-                 WHERE id = ?14",
+                     cover_source_page_index = ?12,
+                     custom_cover_updated_at = ?13,
+                     custom_cover_path = CASE WHEN ?14 = 1 THEN NULL ELSE custom_cover_path END,
+                     updated_at = ?15
+                 WHERE id = ?16",
                 params![
                     merged_trans,
                     merged_read_page,
@@ -1330,7 +1487,9 @@ pub fn merge_sync_changes(
                     merged_history_hidden,
                     merged_history_vis_updated,
                     merged_cover_hash,
+                    merged_cover_page,
                     merged_cover_updated,
+                    i64::from(ch_cover_overwritten_by_remote),
                     new_ts,
                     chapter_id
                 ],
@@ -2393,5 +2552,114 @@ mod tests {
             )
             .unwrap();
         assert!(notes_ts <= now_unix_ms() + 1000, "future timestamp must be clamped");
+    }
+
+    #[test]
+    fn store_sync_cover_for_hash_preserves_remote_hash_and_merges_page_pointers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = ThumbnailCache::new(tmp.path().join("cache")).unwrap();
+
+        // 构造合法 PNG 字节，验证非 WebP 字节按远端声明的 expected_hash 落盘后可被 load_sync_cover 精确命中
+        let img = image::RgbaImage::from_pixel(16, 24, image::Rgba([200, 80, 120, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .unwrap();
+
+        let remote_hash = sha256_hex(&png_bytes);
+        let stored_hash = store_sync_cover_for_hash(&cache, &remote_hash, &png_bytes).unwrap();
+        assert_eq!(stored_hash, remote_hash);
+        let loaded = load_sync_cover(&cache, &remote_hash).unwrap().unwrap();
+        assert!(!loaded.is_empty());
+
+        // 验证页指针 + date_added 双向同步合流与未来时间戳钳位
+        let db = crate::db::Database::open(tmp.path().join("sync.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/M', 'M', 1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        let w_uid = new_sync_uid();
+        let c_uid = new_sync_uid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, date_added, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistA', 0, 'ArtistA', ?3, ?3, ?3)",
+            params![&w_uid, rid, now],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistA/Ch1.cbz', 'zip', 'Ch1', 20, 0, 0, ?3, ?3)",
+            params![&c_uid, wid, now],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+
+        let older_import = now - 86_400_000;
+        let cover_ts = now + 1000;
+        let far_future = now + 365 * 24 * 3600 * 1000i64;
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                works: vec![IncomingWorkSync {
+                    sync_uid: Some(w_uid.clone()),
+                    rel_path: Some("ArtistA".to_string()),
+                    cover_source_chapter_rel: Some("ArtistA/Ch1.cbz".to_string()),
+                    cover_source_page_index: Some(4),
+                    custom_cover_updated_at: Some(cover_ts),
+                    date_added: Some(older_import),
+                    updated_at: cover_ts,
+                    ..Default::default()
+                }],
+                chapters: vec![IncomingChapterSync {
+                    sync_uid: Some(c_uid.clone()),
+                    rel_path: Some("ArtistA/Ch1.cbz".to_string()),
+                    custom_cover_hash: Some(remote_hash.clone()),
+                    cover_source_page_index: Some(7),
+                    custom_cover_updated_at: Some(far_future),
+                    updated_at: cover_ts,
+                    ..Default::default()
+                }],
+                marks: vec![],
+                collections: vec![],
+                collection_items: vec![],
+                durations: vec![],
+                personal_lists: vec![],
+                personal_list_items: vec![],
+                ledger_records: vec![],
+                random_cooldowns: vec![],
+            },
+        )
+        .unwrap();
+
+        let (w_rel, w_page, w_date): (Option<String>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT cover_source_chapter_rel, cover_source_page_index, date_added FROM works WHERE id = ?1",
+                [wid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(w_rel.as_deref(), Some("ArtistA/Ch1.cbz"));
+        assert_eq!(w_page, Some(4));
+        assert_eq!(w_date, older_import);
+
+        let (c_hash, c_page, c_ts): (Option<String>, Option<i64>, i64) = conn
+            .query_row(
+                "SELECT custom_cover_hash, cover_source_page_index, custom_cover_updated_at FROM chapters WHERE id = ?1",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(c_hash.as_deref(), Some(remote_hash.as_str()));
+        assert_eq!(c_page, Some(7));
+        assert!(c_ts <= now_unix_ms() + 1000, "chapter cover ts must be clamped");
     }
 }

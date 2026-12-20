@@ -151,7 +151,16 @@ export interface WorkSummary {
   first_chapter_id: number;
   resume_chapter_id: number;
   cover_version: number;
+  date_added: number;
   updated_at: number;
+  matched_chapter_title?: string | null;
+}
+
+export interface ChapterPersonalListBadge {
+  id: number;
+  name: string;
+  color_key: PersonalListColorKey;
+  icon_key: PersonalListIconKey;
 }
 
 export interface WorksListResponse {
@@ -195,6 +204,8 @@ export interface ChapterItem {
   file_size: number;
   file_mtime: number;
   updated_at: number;
+  cover_version: number;
+  personal_lists: ChapterPersonalListBadge[];
 }
 
 export interface WorkDetailResponse {
@@ -203,6 +214,7 @@ export interface WorkDetailResponse {
   chapters: ChapterItem[];
   tags: TagItem[];
   collection_ids: number[];
+  work_personal_lists: ChapterPersonalListBadge[];
 }
 
 export interface ChaptersListResponse {
@@ -241,6 +253,7 @@ export interface ChapterPagesResponse {
   work_reading_mode: ReadingMode;
   work_spread_offset: number;
   work_favorite: boolean;
+  in_personal_lists: boolean;
   work_chapters: ChapterItem[];
   pages: PageDimension[];
 }

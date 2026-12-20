@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
   CheckCircle2,
   Edit3,
   FolderInput,
   Heart,
+  ListPlus,
   Play,
   Plus,
   Search,
@@ -30,6 +31,7 @@ import {
   type PersonalListEntry,
   type PersonalListIconKey,
   type PersonalListSummary,
+  type RandomPickRequest,
 } from "../api/client";
 import { computeChapterProgressUi } from "../reader/readingSession";
 import {
@@ -39,6 +41,7 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
+import { DiceHeartIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import {
   PERSONAL_LIST_COLORS,
@@ -55,6 +58,7 @@ type ActiveTabMode =
 interface PersonalListsViewProps {
   onOpenReader: (chapterId: number, initialPage?: number) => void;
   onOpenWork: (workId: number) => void;
+  onRandomPick?: (scope: RandomPickRequest) => void;
   onNotify: (msg: string) => void;
   refreshSignal: number;
 }
@@ -78,6 +82,7 @@ function formatDateShort(ms: number | null): string {
 export function PersonalListsView({
   onOpenReader,
   onOpenWork,
+  onRandomPick,
   onNotify,
   refreshSignal,
 }: PersonalListsViewProps) {
@@ -159,10 +164,11 @@ export function PersonalListsView({
     try {
       const q = debouncedQuery || undefined;
       if (activeTab.kind === "list") {
+        // 拉取该清单在当前搜索下的全粒度条目，在前端实时计算「全部/作品/篇目」计数并切换
         const items = await fetchPersonalListItems({
           list_id: activeTab.listId,
           q,
-          granularity,
+          granularity: "all",
         });
         setListItems(items);
         setChapterItems([]);
@@ -178,7 +184,27 @@ export function PersonalListsView({
     } finally {
       setLoading(false);
     }
-  }, [activeTab, debouncedQuery, granularity]);
+  }, [activeTab, debouncedQuery]);
+
+  const granularityCounts = useMemo(() => {
+    let work = 0;
+    let chapter = 0;
+    for (const item of listItems) {
+      if (item.chapter_id === null) work += 1;
+      else chapter += 1;
+    }
+    return { all: listItems.length, work, chapter };
+  }, [listItems]);
+
+  const visibleListItems = useMemo(() => {
+    if (granularity === "work") {
+      return listItems.filter((item) => item.chapter_id === null);
+    }
+    if (granularity === "chapter") {
+      return listItems.filter((item) => item.chapter_id !== null);
+    }
+    return listItems;
+  }, [listItems, granularity]);
 
   useEffect(() => {
     void loadContent();
@@ -223,7 +249,7 @@ export function PersonalListsView({
       {
         type: "item",
         id: "open",
-        label: isChapter ? "打开阅读" : "打开作者目录",
+        label: isChapter ? "打开阅读" : "打开作品详情",
         icon: isChapter ? Play : BookOpen,
         onSelect: () => {
           if (entry.chapter_id !== null) {
@@ -241,7 +267,7 @@ export function PersonalListsView({
             {
               type: "item" as const,
               id: "work",
-              label: "打开所属作者",
+              label: "打开所属作品",
               icon: BookOpen,
               onSelect: () => onOpenWork(entry.work_id),
             },
@@ -292,7 +318,7 @@ export function PersonalListsView({
     {
       type: "item",
       id: "work",
-      label: "打开所属作者",
+      label: "打开所属作品",
       icon: BookOpen,
       onSelect: () => onOpenWork(ch.work_id),
     },
@@ -301,7 +327,7 @@ export function PersonalListsView({
       type: "item",
       id: "lists",
       label: "加入个人清单…",
-      icon: Plus,
+      icon: ListPlus,
       onSelect: () =>
         setPickerTarget({
           kind: "chapter",
@@ -428,27 +454,46 @@ export function PersonalListsView({
               <div className="flex items-center gap-0.5 rounded-full bg-surface-container p-0.5">
                 {(
                   [
-                    { id: "all", label: "全部" },
-                    { id: "work", label: "作者" },
-                    { id: "chapter", label: "篇目" },
+                    { id: "all", label: "全部", count: granularityCounts.all },
+                    { id: "work", label: "作品", count: granularityCounts.work },
+                    {
+                      id: "chapter",
+                      label: "篇目",
+                      count: granularityCounts.chapter,
+                    },
                   ] as const
                 ).map((g) => (
                   <button
                     key={g.id}
                     type="button"
                     onClick={() => setGranularity(g.id)}
-                    className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                    className={`flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                       granularity === g.id
                         ? "bg-secondary-container text-on-secondary-container"
                         : "text-on-surface-variant hover:text-on-surface"
                     }`}
                   >
-                    {g.label}
+                    <span>{g.label}</span>
+                    <span className="font-mono text-[11px] opacity-75">
+                      {g.count}
+                    </span>
                   </button>
                 ))}
               </div>
             )}
           </div>
+
+          {activeTab.kind === "good_doujin" && onRandomPick && (
+            <button
+              type="button"
+              onClick={() => onRandomPick({ pool: "good_doujin" })}
+              title="从好本子随机池开看"
+              className="flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 text-xs font-medium text-good-doujin transition-colors hover:bg-surface-container-highest"
+            >
+              <DiceHeartIcon className="h-4 w-4" />
+              <span>随机好本子</span>
+            </button>
+          )}
 
           {currentList && (
             <div className="flex items-center gap-1">
@@ -490,13 +535,13 @@ export function PersonalListsView({
             加载中…
           </div>
         ) : activeTab.kind === "list" ? (
-          listItems.length === 0 ? (
+          visibleListItems.length === 0 ? (
             <div className="flex h-64 items-center justify-center text-xs text-on-surface-variant">
               当前清单暂无条目
             </div>
           ) : (
             <div className="mx-auto flex max-w-4xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
-              {listItems.map((entry) => {
+              {visibleListItems.map((entry) => {
                 const isChapter = entry.chapter_id !== null;
                 const coverSrc = isChapter
                   ? chapterCoverUrl(
@@ -539,7 +584,7 @@ export function PersonalListsView({
                           {title}
                         </span>
                         <span className="shrink-0 rounded bg-surface-container-highest px-1.5 py-0.5 text-[10px] text-on-surface-variant">
-                          {isChapter ? "篇目" : "作者"}
+                          {isChapter ? "篇目" : "作品"}
                         </span>
                       </div>
                       {isChapter && entry.work_title !== title && (
@@ -591,7 +636,7 @@ export function PersonalListsView({
                   className="flex cursor-pointer items-center gap-4 px-4 py-3 transition-colors hover:bg-surface-container-high"
                 >
                   <CoverImage
-                    src={chapterCoverUrl(ch.id, ch.updated_at)}
+                    src={chapterCoverUrl(ch.id, ch.cover_version)}
                     alt={ch.display_title}
                     className="h-16 w-11 shrink-0 rounded-md"
                   />

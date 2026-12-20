@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Archive,
   ArrowLeft,
-  BookmarkPlus,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -16,13 +15,13 @@ import {
   Heart,
   LayoutGrid,
   List,
+  ListChecks,
+  ListPlus,
   MoreVertical,
   Play,
   Plus,
   RefreshCw,
-  Shuffle,
   Tag,
-  Tags,
   Trash2,
   Upload,
   X,
@@ -72,7 +71,9 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
+import { DiceIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
+import { getPersonalListColor, getPersonalListIcon } from "./personalListTheme";
 
 type ChapterViewMode = "grid" | "list";
 
@@ -311,13 +312,20 @@ export function WorkDetailView({
           onClick={onBack}
           className="cursor-pointer rounded-full bg-surface-container-high px-4 py-1.5 text-xs text-on-surface"
         >
-          返回书架
+          返回本库
         </button>
       </div>
     );
   }
 
-  const { work, chapters, tags, collection_ids, root_path } = detail;
+  const {
+    work,
+    chapters,
+    tags,
+    collection_ids,
+    work_personal_lists,
+    root_path,
+  } = detail;
   const fullWorkPath = joinWinPath(root_path, work.rel_path);
   const isFinished = work.read_status === "finished";
 
@@ -432,7 +440,7 @@ export function WorkDetailView({
         type: "item",
         id: "personal_list",
         label: "加入个人清单…",
-        icon: BookmarkPlus,
+        icon: ListPlus,
         onSelect: () =>
           setListPickerTarget({
             kind: "chapter",
@@ -531,7 +539,7 @@ export function WorkDetailView({
           className="flex cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
         >
           <ArrowLeft className="h-4 w-4" />
-          返回书架
+          返回本库
         </button>
 
         <div className="flex items-center gap-1.5">
@@ -630,14 +638,27 @@ export function WorkDetailView({
         </div>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-5">
-        <div className="mx-auto flex max-w-6xl flex-col gap-5">
+      <div className="relative min-h-0 flex-1 overflow-y-auto">
+        {/* 对齐 Mihon MangaInfoHeader 模糊封面背景渐变 */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-72 overflow-hidden"
+        >
+          <img
+            src={workCoverUrl(work.id, work.cover_version)}
+            alt=""
+            className="h-full w-full scale-110 object-cover opacity-22 blur-2xl"
+          />
+          <div className="absolute inset-0 bg-gradient-to-b from-background/40 via-background/75 to-background" />
+        </div>
+
+        <div className="relative z-10 mx-auto flex max-w-6xl flex-col gap-5 p-5">
           {/* 紧凑 Mihon 风格信息头 */}
           <div className="flex flex-col gap-5 sm:flex-row">
             <CoverImage
               src={workCoverUrl(work.id, work.cover_version)}
               alt={work.display_title}
-              className="aspect-[2/3] w-36 shrink-0 rounded-lg shadow-md"
+              className="aspect-[2/3] w-36 shrink-0 rounded shadow-md"
             />
 
             <div className="flex min-w-0 flex-1 flex-col justify-between gap-3">
@@ -719,76 +740,129 @@ export function WorkDetailView({
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    onOpenReader(work.resume_chapter_id, undefined, {
-                      anchor_work_id: work.id,
-                    })
-                  }
-                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-5 py-2 text-xs font-semibold text-on-primary transition-opacity hover:opacity-90"
-                >
-                  <Play className="h-3.5 w-3.5" fill="currentColor" />
-                  {work.last_opened_at ? "继续阅读" : "开始阅读"}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setCategoryPickerOpen(true)}
-                  className={`flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-medium transition-colors ${
-                    collection_ids.length > 0
-                      ? "bg-secondary-container text-on-secondary-container"
-                      : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
-                  }`}
-                >
-                  <Tags className="h-3.5 w-3.5" />
-                  {collection_ids.length > 0
-                    ? `分类 (${collection_ids.length})`
-                    : "加入分类"}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() =>
-                    setListPickerTarget({
-                      kind: "work",
-                      workId: work.id,
-                      title: work.display_title,
-                    })
-                  }
-                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-2 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
-                >
-                  <BookmarkPlus className="h-3.5 w-3.5" />
-                  加入清单
-                </button>
-
-                {chapters.length > 1 && (
+              <div className="flex flex-col gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() =>
-                      onRandomPick({ pool: "in_work", work_id: work.id })
+                      onOpenReader(work.resume_chapter_id, undefined, {
+                        anchor_work_id: work.id,
+                      })
                     }
-                    className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-2 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
+                    className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-5 py-2 text-xs font-semibold text-on-primary transition-opacity hover:opacity-90"
                   >
-                    <Shuffle className="h-3.5 w-3.5" />
-                    本合集随机
+                    <Play className="h-3.5 w-3.5" fill="currentColor" />
+                    {work.last_opened_at ? "继续阅读" : "开始阅读"}
                   </button>
-                )}
 
-                <button
-                  type="button"
-                  onClick={() => setMetaExpanded((v) => !v)}
-                  className="ml-auto flex cursor-pointer items-center gap-1 rounded-full px-3 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
-                >
-                  <Tag className="h-3.5 w-3.5" />
-                  <span>标签{tags.length > 0 ? ` (${tags.length})` : ""}</span>
-                  {metaExpanded ? (
-                    <ChevronDown className="h-3.5 w-3.5" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5" />
+                  <button
+                    type="button"
+                    onClick={() => setCategoryPickerOpen(true)}
+                    className={`flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-medium transition-colors ${
+                      collection_ids.length > 0
+                        ? "bg-secondary-container text-on-secondary-container"
+                        : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                    }`}
+                  >
+                    <Tag className="h-3.5 w-3.5" />
+                    {collection_ids.length > 0
+                      ? `书架分类 (${collection_ids.length})`
+                      : "书架分类"}
+                  </button>
+
+                  {(() => {
+                    const plCount = work_personal_lists.length;
+                    const firstPl = plCount === 1 ? work_personal_lists[0] : null;
+                    const FirstIcon = firstPl
+                      ? getPersonalListIcon(firstPl.icon_key)
+                      : plCount > 1
+                        ? ListChecks
+                        : ListPlus;
+                    const firstColor = firstPl
+                      ? getPersonalListColor(firstPl.color_key)
+                      : null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setListPickerTarget({
+                            kind: "work",
+                            workId: work.id,
+                            title: work.display_title,
+                          })
+                        }
+                        className={`flex cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-medium transition-colors ${
+                          plCount > 0
+                            ? "bg-secondary-container text-on-secondary-container"
+                            : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                        }`}
+                      >
+                        <FirstIcon
+                          className={`h-3.5 w-3.5 ${firstColor ? firstColor.textClass : ""}`}
+                        />
+                        {firstPl
+                          ? firstPl.name
+                          : plCount > 1
+                            ? `个人清单 (${plCount})`
+                            : "个人清单"}
+                      </button>
+                    );
+                  })()}
+
+                  {chapters.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onRandomPick({ pool: "in_work", work_id: work.id })
+                      }
+                      className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-2 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
+                    >
+                      <DiceIcon className="h-4 w-4" />
+                      本合集随机
+                    </button>
                   )}
-                </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setMetaExpanded((v) => !v)}
+                    className="ml-auto flex cursor-pointer items-center gap-1 rounded-full px-3 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                  >
+                    <Tag className="h-3.5 w-3.5" />
+                    <span>标签{tags.length > 0 ? ` (${tags.length})` : ""}</span>
+                    {metaExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </div>
+
+                {/* 作品级已归属个人清单彩色胶囊行（对齐 Mihon MangaInfoHeader） */}
+                {work_personal_lists.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {work_personal_lists.map((pl) => {
+                      const color = getPersonalListColor(pl.color_key);
+                      const Icon = getPersonalListIcon(pl.icon_key);
+                      return (
+                        <button
+                          key={pl.id}
+                          type="button"
+                          onClick={() =>
+                            setListPickerTarget({
+                              kind: "work",
+                              workId: work.id,
+                              title: work.display_title,
+                            })
+                          }
+                          className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-85 ${color.softBgClass} ${color.textClass}`}
+                        >
+                          <Icon className="h-3 w-3" />
+                          <span>{pl.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -927,7 +1001,7 @@ export function WorkDetailView({
             </div>
           )}
 
-          {/* 篇目展示区：Mihon 2:3 章节封面网格 / 列表 */}
+          {/* 篇目展示区：对齐 Mihon MangaChapterGridItem（封面下方固定 3 行等高标题 + 贴角进度 + 彩色清单角标） */}
           {chapterView === "grid" ? (
             <div className="grid grid-cols-[repeat(auto-fill,minmax(160px,1fr))] gap-3">
               {displayedChapters.map((ch) => {
@@ -937,6 +1011,14 @@ export function WorkDetailView({
                   ch.is_read,
                   Boolean(ch.last_read_at),
                 );
+                const visibleListBadges = ch.personal_lists.slice(0, 2);
+                const showFallbackFlag =
+                  visibleListBadges.length === 0 && ch.is_flagged;
+                const hasTopLeftBadges =
+                  ch.is_read ||
+                  ch.is_good_doujin ||
+                  visibleListBadges.length > 0 ||
+                  showFallbackFlag;
                 return (
                   <article
                     key={ch.id}
@@ -951,18 +1033,18 @@ export function WorkDetailView({
                     }}
                     className="group relative flex cursor-pointer flex-col"
                   >
-                    <div className="relative aspect-[2/3] w-full overflow-hidden rounded-md bg-surface-container">
+                    <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
                       <CoverImage
-                        src={chapterCoverUrl(ch.id, ch.updated_at)}
+                        src={chapterCoverUrl(ch.id, ch.cover_version)}
                         alt={ch.display_title}
                         className={`h-full w-full transition-transform duration-300 group-hover:scale-[1.03] ${
                           ch.is_read ? "opacity-55" : ""
                         }`}
                       />
 
-                      {/* 左上角合体状态徽标（对齐 Mihon MangaChapterGridItem） */}
-                      {(ch.is_read || ch.is_good_doujin || ch.is_flagged) && (
-                        <div className="absolute top-1.5 left-1.5 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
+                      {/* 左上角合体状态徽标：已读 -> 好本子 -> 最多 2 个个人清单真实配色图标 */}
+                      {hasTopLeftBadges && (
+                        <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
                           {ch.is_read && (
                             <CheckCircle2 className="h-3 w-3 text-tertiary" />
                           )}
@@ -972,7 +1054,16 @@ export function WorkDetailView({
                               fill="currentColor"
                             />
                           )}
-                          {ch.is_flagged && (
+                          {visibleListBadges.map((pl) => {
+                            const Icon = getPersonalListIcon(pl.icon_key);
+                            const color = getPersonalListColor(pl.color_key);
+                            return (
+                              <span key={pl.id} title={pl.name} className="flex">
+                                <Icon className={`h-3 w-3 ${color.textClass}`} />
+                              </span>
+                            );
+                          })}
+                          {showFallbackFlag && (
                             <Flag
                               className="h-3 w-3 text-flag"
                               fill="currentColor"
@@ -981,28 +1072,14 @@ export function WorkDetailView({
                         </div>
                       )}
 
-                      {/* 右上角页数/进度底板 */}
+                      {/* 右上角紧贴边角页数/进度底板 */}
                       {prog && (
-                        <div className="absolute top-1.5 right-1.5 rounded bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
+                        <div className="absolute top-0 right-0 rounded-none rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
                           {prog.readPages > 0
                             ? `${prog.readPages}/${prog.totalPages}`
                             : `${prog.totalPages}P`}
                         </div>
                       )}
-
-                      {/* 底部渐变标题 + 封顶进度条 */}
-                      <div className="mihon-cover-scrim pointer-events-none absolute inset-x-0 bottom-0 px-2 pt-8 pb-2">
-                        <div
-                          className={`line-clamp-2 text-xs leading-snug font-medium ${
-                            ch.is_read
-                              ? "text-cover-badge-fg/75"
-                              : "text-cover-badge-fg"
-                          }`}
-                          title={ch.display_title}
-                        >
-                          {ch.display_title}
-                        </div>
-                      </div>
 
                       {prog && prog.percent > 0 && (
                         <div className="absolute right-0 bottom-0 left-0 h-1 bg-cover-badge-bg">
@@ -1015,6 +1092,16 @@ export function WorkDetailView({
                         </div>
                       )}
                     </div>
+
+                    {/* 标题移至封面下方，固定 3 行等高对齐（Mihon MangaChapterGridItem） */}
+                    <h3
+                      title={ch.display_title}
+                      className={`mt-1.5 min-h-[42px] line-clamp-3 px-0.5 text-[11px] leading-[14px] font-medium ${
+                        ch.is_read ? "text-on-surface-variant" : "text-on-surface"
+                      }`}
+                    >
+                      {ch.display_title}
+                    </h3>
                   </article>
                 );
               })}
@@ -1043,7 +1130,7 @@ export function WorkDetailView({
                     className="group flex cursor-pointer items-center gap-3.5 px-4 py-2.5 transition-colors hover:bg-surface-container-high"
                   >
                     <CoverImage
-                      src={chapterCoverUrl(ch.id, ch.updated_at)}
+                      src={chapterCoverUrl(ch.id, ch.cover_version)}
                       alt={ch.display_title}
                       className={`h-14 w-10 shrink-0 rounded ${
                         ch.is_read ? "opacity-55" : ""

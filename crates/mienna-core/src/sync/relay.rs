@@ -24,7 +24,7 @@ use crate::{
     error::{CoreError, CoreResult},
     new_sync_uid, now_unix_ms,
     sync::{
-        get_sync_changes, load_sync_cover, merge_sync_changes, store_sync_cover,
+        get_sync_changes, load_sync_cover, merge_sync_changes,
         CollectionItemSyncRecord, CollectionSyncRecord, DurationBucketSyncRecord,
         IncomingChapterSync, IncomingWorkSync, MarkSyncRecord, PersonalListItemSyncRecord,
         PersonalListSyncRecord, RandomCooldownSyncRecord, ReadingLedgerSyncRecord,
@@ -301,7 +301,10 @@ pub fn build_local_envelope(
                 hidden_at: w.hidden_at,
                 hidden_updated_at: Some(w.hidden_updated_at),
                 custom_cover_hash: w.custom_cover_hash,
+                cover_source_chapter_rel: w.cover_source_chapter_rel,
+                cover_source_page_index: w.cover_source_page_index,
                 custom_cover_updated_at: Some(w.custom_cover_updated_at),
+                date_added: Some(w.date_added),
                 title_updated_at: Some(w.title_updated_at),
                 favorite_updated_at: Some(w.favorite_updated_at),
                 notes_updated_at: Some(w.notes_updated_at),
@@ -336,6 +339,7 @@ pub fn build_local_envelope(
                 history_hidden_at: c.history_hidden_at,
                 history_visibility_updated_at: Some(c.history_visibility_updated_at),
                 custom_cover_hash: c.custom_cover_hash,
+                cover_source_page_index: c.cover_source_page_index,
                 custom_cover_updated_at: Some(c.custom_cover_updated_at),
                 updated_at: c.updated_at,
             }
@@ -400,6 +404,30 @@ fn collect_envelope_cover_hashes(env: &SyncRelayEnvelope) -> Vec<String> {
         }
     }
     set.into_iter().collect()
+}
+
+/// 扫描本地数据库已记录但 `sync_covers/` 中尚未缓存的 `custom_cover_hash`（用于补拉历史遗漏或曾因重编码哈希失配的封面）。
+fn collect_missing_local_cover_hashes(
+    conn: &Connection,
+    thumb_cache: &ThumbnailCache,
+) -> CoreResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT custom_cover_hash FROM works
+         WHERE deleted_at IS NULL AND custom_cover_hash IS NOT NULL AND custom_cover_hash != ''
+         UNION
+         SELECT DISTINCT custom_cover_hash FROM chapters
+         WHERE deleted_at IS NULL AND custom_cover_hash IS NOT NULL AND custom_cover_hash != ''",
+    )?;
+    let hashes: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut missing = Vec::new();
+    for h in hashes {
+        if h.len() >= 16 && load_sync_cover(thumb_cache, &h)?.is_none() {
+            missing.push(h);
+        }
+    }
+    Ok(missing)
 }
 
 fn apply_peer_envelope(
@@ -666,13 +694,13 @@ pub fn run_folder_relay_sync(
                 continue;
             }
 
-            // 按需拉取缺失自定义封面
+            // 按需拉取缺失自定义封面（按远端声明的 hash 落盘，防止转码后哈希不一致）
             for hash in collect_envelope_cover_hashes(&env) {
                 if load_sync_cover(thumb_cache, &hash)?.is_none() {
                     let remote_cover = covers_dir.join(format!("{hash}.webp"));
                     if remote_cover.exists() {
                         if let Ok(bytes) = std::fs::read(&remote_cover) {
-                            let _ = store_sync_cover(thumb_cache, &bytes);
+                            let _ = super::store_sync_cover_for_hash(thumb_cache, &hash, &bytes);
                             report.downloaded_covers += 1;
                         }
                     }
@@ -680,6 +708,17 @@ pub fn run_folder_relay_sync(
             }
 
             apply_peer_envelope(conn, env, None, &mut report)?;
+        }
+    }
+
+    // 补拉历史已入库但本地缺失文件的自定义封面
+    for hash in collect_missing_local_cover_hashes(conn, thumb_cache)? {
+        let remote_cover = covers_dir.join(format!("{hash}.webp"));
+        if remote_cover.exists() {
+            if let Ok(bytes) = std::fs::read(&remote_cover) {
+                let _ = super::store_sync_cover_for_hash(thumb_cache, &hash, &bytes);
+                report.downloaded_covers += 1;
+            }
         }
     }
 
@@ -803,7 +842,7 @@ pub async fn run_webdav_relay_sync(
                 if let Ok(cresp) = creq.send().await {
                     if cresp.status().is_success() {
                         if let Ok(bytes) = cresp.bytes().await {
-                            let _ = store_sync_cover(&thumb_cache, &bytes);
+                            let _ = super::store_sync_cover_for_hash(&thumb_cache, &hash, &bytes);
                             downloaded_covers += 1;
                         }
                     }
@@ -1381,7 +1420,7 @@ pub async fn run_cloud_relay_sync(
                 {
                     if cresp.status().is_success() {
                         if let Ok(bytes) = cresp.bytes().await {
-                            let _ = store_sync_cover(&thumb_cache, &bytes);
+                            let _ = super::store_sync_cover_for_hash(&thumb_cache, &hash, &bytes);
                             downloaded_covers += 1;
                         }
                     }
@@ -1451,6 +1490,31 @@ pub async fn run_cloud_relay_sync(
         Ok::<_, CoreError>((report, Some((payload, local_covers))))
     })
     .await??;
+
+    // 若本地 DB 中已有自定义封面哈希但本地 sync_covers 缺失对应文件（例如早先版本遗漏），自动按需补拉
+    let db_missing = db.clone();
+    let thumb_missing = thumb_cache.clone();
+    let missing_local_covers = tokio::task::spawn_blocking(move || {
+        let conn = db_missing.get_conn()?;
+        collect_missing_local_cover_hashes(&conn, &thumb_missing)
+    })
+    .await??;
+    for hash in missing_local_covers {
+        let cov_url = format!("{base}/v1/rooms/{room_id}/covers/{hash}.webp");
+        if let Ok(cresp) = client
+            .get(&cov_url)
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+        {
+            if cresp.status().is_success() {
+                if let Ok(bytes) = cresp.bytes().await {
+                    let _ = super::store_sync_cover_for_hash(&thumb_cache, &hash, &bytes);
+                    report.downloaded_covers += 1;
+                }
+            }
+        }
+    }
 
     // 3) 仅在需要上传时，上传缺失封面与本机状态包
     if let Some((local_payload, local_covers)) = upload_bundle {

@@ -1,8 +1,8 @@
+import type { ComponentType } from "react";
 import {
-  BookOpen,
-  Bookmark,
-  Clock,
+  History,
   Laptop,
+  List,
   Moon,
   Settings,
   Smartphone,
@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import type { LibrarySourceMode } from "../api/client";
 import { MiennaLogo } from "./MiennaLogo";
+import { LocalFolderIcon } from "./MihonIcons";
 
 export type NavTab = "library" | "lists" | "history" | "settings";
 
@@ -28,11 +29,11 @@ interface NavigationRailProps {
 const NAV_ITEMS: Array<{
   id: NavTab;
   label: string;
-  icon: typeof BookOpen;
+  icon: ComponentType<{ className?: string; strokeWidth?: number }>;
 }> = [
-  { id: "library", label: "书架", icon: BookOpen },
-  { id: "lists", label: "清单", icon: Bookmark },
-  { id: "history", label: "历史", icon: Clock },
+  { id: "library", label: "本库", icon: LocalFolderIcon },
+  { id: "lists", label: "个人清单", icon: List },
+  { id: "history", label: "历史", icon: History },
   { id: "settings", label: "设置", icon: Settings },
 ];
 
