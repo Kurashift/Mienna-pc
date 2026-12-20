@@ -9,14 +9,14 @@ import {
   Sun,
 } from "lucide-react";
 import type { LibrarySourceMode } from "../api/client";
+import { MiennaLogo } from "./MiennaLogo";
 
 export type NavTab = "library" | "lists" | "history" | "settings";
-export type ThemeId = "mihon-dark" | "mihon-light";
 
 interface NavigationRailProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
-  theme: ThemeId;
+  isDark: boolean;
   onToggleTheme: () => void;
   sourceMode: LibrarySourceMode;
   phoneConfigured: boolean;
@@ -39,7 +39,7 @@ const NAV_ITEMS: Array<{
 export function NavigationRail({
   activeTab,
   onSelectTab,
-  theme,
+  isDark,
   onToggleTheme,
   sourceMode,
   phoneConfigured,
@@ -51,10 +51,10 @@ export function NavigationRail({
     <aside className="flex h-full w-20 shrink-0 flex-col items-center justify-between border-r border-outline-variant/60 bg-surface-container py-4">
       <div className="flex w-full flex-col items-center gap-5">
         <div
-          className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary-container text-sm font-semibold tracking-wider text-on-primary-container"
+          className="flex h-10 w-10 items-center justify-center"
           title="Mienna"
         >
-          M
+          <MiennaLogo className="h-10 w-10" />
         </div>
 
         <nav
@@ -127,10 +127,10 @@ export function NavigationRail({
         <button
           type="button"
           onClick={onToggleTheme}
-          title={theme === "mihon-dark" ? "切换浅色主题" : "切换深色主题"}
+          title={isDark ? "切换浅色主题" : "切换深色主题"}
           className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
         >
-          {theme === "mihon-dark" ? (
+          {isDark ? (
             <Sun className="h-[18px] w-[18px]" />
           ) : (
             <Moon className="h-[18px] w-[18px]" />

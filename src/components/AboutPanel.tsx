@@ -12,6 +12,7 @@ import {
   revealInExplorer,
 } from "../api/client";
 import type { AppUpdaterController } from "../hooks/useAppUpdater";
+import { MiennaLogo } from "./MiennaLogo";
 
 interface AboutPanelProps {
   updater: AppUpdaterController;
@@ -86,9 +87,7 @@ export function AboutPanel({ updater, onNotify }: AboutPanelProps) {
       {/* 版权扉页：克制留白 + 清晰字标 */}
       <header className="flex flex-col gap-4 pt-2">
         <div className="flex items-center gap-4">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-outline-variant/45 bg-surface-container-low text-base font-medium tracking-wider text-primary">
-            M
-          </div>
+          <MiennaLogo className="h-12 w-12 shrink-0" />
           <div className="flex flex-col gap-0.5">
             <div className="flex items-baseline gap-2.5">
               <h2 className="text-xl font-medium tracking-wide text-on-surface">

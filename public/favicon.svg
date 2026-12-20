@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="mienna-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4B6352" />
+      <stop offset="100%" stop-color="#35483B" />
+    </linearGradient>
+    <radialGradient id="mienna-paper" cx="50%" cy="42%" r="60%">
+      <stop offset="0%" stop-color="#EEE6D6" />
+      <stop offset="100%" stop-color="#E4DAC6" />
+    </radialGradient>
+  </defs>
+  <rect x="10" y="10" width="236" height="236" rx="56" fill="url(#mienna-bg)" />
+  <rect x="11.5" y="11.5" width="233" height="233" rx="54.5" stroke="#7D9681" stroke-opacity="0.38" stroke-width="3" />
+  <circle cx="128" cy="128" r="94" fill="#8EA58B" />
+  <circle cx="128" cy="128" r="77" fill="url(#mienna-paper)" />
+  <path fill="#211B17" d="M77 171V83h19l32 42 32-42h19v88h-19v-57l-32 41-32-41v57H77Z" />
+  <path fill="#405546" d="M128 160l7.5 8-7.5 8-7.5-8 7.5-8Z" />
+</svg>

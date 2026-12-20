@@ -15,6 +15,7 @@ import {
   Info,
   Keyboard,
   Languages,
+  Palette,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -46,6 +47,8 @@ import {
   type ShortcutAction,
 } from "../shortcuts";
 import { AboutPanel } from "./AboutPanel";
+import { AppearancePanel } from "./AppearancePanel";
+import type { AppThemeId, AppearanceSettings, ThemeMode } from "../theme";
 import {
   BackendStatusPanel,
   type HealthState,
@@ -56,6 +59,7 @@ import { LibraryToolsView } from "./LibraryToolsView";
 
 export type SettingsCategory =
   | "library"
+  | "appearance"
   | "general"
   | "data"
   | "advanced"
@@ -77,6 +81,13 @@ interface SettingsViewProps {
   roots: LibraryRootItem[];
   health: HealthState;
   updater: AppUpdaterController;
+  appearance: {
+    settings: AppearanceSettings;
+    isDark: boolean;
+    setMode: (mode: ThemeMode) => void;
+    setAppTheme: (theme: AppThemeId) => void;
+    setAmoled: (amoled: boolean) => void;
+  };
   onRefreshHealth: () => void;
   onRootsChanged: () => void;
   onOpenImport: () => void;
@@ -91,6 +102,7 @@ const SETTINGS_CATEGORIES: Array<{
   icon: typeof FolderOpen;
 }> = [
   { id: "library", label: "书库", icon: FolderOpen },
+  { id: "appearance", label: "外观", icon: Palette },
   { id: "general", label: "常规", icon: Sliders },
   { id: "data", label: "数据与存储", icon: HardDrive },
   { id: "advanced", label: "高级", icon: Code2 },
@@ -101,6 +113,7 @@ export function SettingsView({
   roots,
   health,
   updater,
+  appearance,
   onRefreshHealth,
   onRootsChanged,
   onOpenImport,
@@ -461,7 +474,18 @@ export function SettingsView({
             </div>
           )}
 
-          {/* 2. 常规（关闭行为与快捷键） */}
+          {/* 2. 外观（复刻 Mihon 主题模式、应用主题预览与纯黑深色模式） */}
+          {category === "appearance" && (
+            <AppearancePanel
+              settings={appearance.settings}
+              isDark={appearance.isDark}
+              onChangeMode={appearance.setMode}
+              onChangeAppTheme={appearance.setAppTheme}
+              onChangeAmoled={appearance.setAmoled}
+            />
+          )}
+
+          {/* 3. 常规（关闭行为与快捷键） */}
           {category === "general" && (
             <div className="flex flex-col gap-5">
               <h2 className="text-base font-semibold text-on-surface">常规</h2>

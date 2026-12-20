@@ -44,11 +44,8 @@ import {
   type ShelfFilterState,
   type SyncIndicatorState,
 } from "./components/LibraryView";
-import {
-  NavigationRail,
-  type NavTab,
-  type ThemeId,
-} from "./components/NavigationRail";
+import { NavigationRail, type NavTab } from "./components/NavigationRail";
+import { useAppearance } from "./theme";
 import { PersonalListsView } from "./components/PersonalListsView";
 import {
   ReaderView,
@@ -124,7 +121,7 @@ function loadInitialShelfFilter(): ShelfFilterState {
 
 export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>("library");
-  const [theme, setTheme] = useState<ThemeId>("mihon-dark");
+  const appearance = useAppearance();
   const [health, setHealth] = useState<HealthState>({ status: "loading" });
   const [roots, setRoots] = useState<LibraryRootItem[]>([]);
   const [scanning, setScanning] = useState(false);
@@ -186,10 +183,6 @@ export function App() {
       2400,
     );
   }, []);
-
-  useEffect(() => {
-    document.documentElement.setAttribute("data-theme", theme);
-  }, [theme]);
 
   useEffect(() => {
     try {
@@ -657,17 +650,13 @@ export function App() {
     setActiveTab("settings");
   }, []);
 
-  const handleToggleTheme = () => {
-    setTheme((prev) => (prev === "mihon-dark" ? "mihon-light" : "mihon-dark"));
-  };
-
   return (
     <div className="relative flex h-full w-full overflow-hidden bg-background text-on-surface">
       <NavigationRail
         activeTab={activeTab}
         onSelectTab={handleSelectTab}
-        theme={theme}
-        onToggleTheme={handleToggleTheme}
+        isDark={appearance.isDark}
+        onToggleTheme={appearance.toggleQuickDarkLight}
         sourceMode={sourceMode}
         phoneConfigured={phoneConfigured}
         phoneDeviceName={phoneDeviceName}
@@ -751,6 +740,7 @@ export function App() {
             roots={roots}
             health={health}
             updater={updater}
+            appearance={appearance}
             onRefreshHealth={() => void checkHealth()}
             onRootsChanged={() => {
               void loadRoots();
