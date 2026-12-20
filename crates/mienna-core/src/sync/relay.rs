@@ -82,7 +82,7 @@ impl Default for RelayConfig {
             webdav_url: String::new(),
             webdav_username: String::new(),
             webdav_password: String::new(),
-            client_id: format!("mienna-pc-{}", new_sync_uid()),
+            client_id: format!("mienna-{}", new_sync_uid()),
             device_name: "Mienna".to_string(),
             last_sync_at: 0,
         }
@@ -166,7 +166,7 @@ pub fn load_relay_config(conn: &Connection) -> CoreResult<RelayConfig> {
         None => RelayConfig::default(),
     };
     if cfg.client_id.trim().is_empty() {
-        cfg.client_id = format!("mienna-pc-{}", new_sync_uid());
+        cfg.client_id = format!("mienna-{}", new_sync_uid());
         save_relay_config(conn, &cfg)?;
     }
     Ok(cfg)

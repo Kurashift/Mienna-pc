@@ -22,6 +22,7 @@ interface NavigationRailProps {
   phoneConfigured: boolean;
   phoneDeviceName: string;
   onToggleSourceMode: () => void;
+  hasUpdate?: boolean;
 }
 
 const NAV_ITEMS: Array<{
@@ -44,6 +45,7 @@ export function NavigationRail({
   phoneConfigured,
   phoneDeviceName,
   onToggleSourceMode,
+  hasUpdate = false,
 }: NavigationRailProps) {
   return (
     <aside className="flex h-full w-20 shrink-0 flex-col items-center justify-between border-r border-outline-variant/60 bg-surface-container py-4">
@@ -70,7 +72,7 @@ export function NavigationRail({
                 aria-current={active ? "page" : undefined}
               >
                 <span
-                  className={`flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
+                  className={`relative flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
                     active
                       ? "bg-secondary-container text-on-secondary-container"
                       : "text-on-surface-variant group-hover:bg-surface-container-high group-hover:text-on-surface"
@@ -80,6 +82,9 @@ export function NavigationRail({
                     className="h-[18px] w-[18px]"
                     strokeWidth={active ? 2.2 : 1.8}
                   />
+                  {id === "settings" && hasUpdate && (
+                    <span className="absolute top-1.5 right-3.5 h-1.5 w-1.5 rounded-full bg-primary" />
+                  )}
                 </span>
                 <span
                   className={`text-[11px] font-medium ${

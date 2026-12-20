@@ -589,6 +589,10 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
               </div>
             )}
           </section>
+
+          <p className="pt-0.5 text-center text-[11px] text-on-surface-variant/70">
+            仅同步阅读数据，不含漫画文件
+          </p>
         </div>
       )}
 
@@ -723,6 +727,10 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
               </button>
             </div>
           </section>
+
+          <p className="pt-0.5 text-center text-[11px] text-on-surface-variant/70">
+            支持直连阅读、互传文件与同步
+          </p>
         </div>
       )}
 

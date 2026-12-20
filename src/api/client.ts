@@ -536,7 +536,8 @@ function isLocalOnlyApiPath(path: string, method?: string): boolean {
     path.startsWith("/api/v1/transfer/") ||
     path.startsWith("/api/v1/ops/") ||
     path.startsWith("/api/v1/roots/scan") ||
-    path.startsWith("/api/v1/translations/")
+    path.startsWith("/api/v1/translations/") ||
+    path.startsWith("/api/v1/updater/")
   ) {
     return true;
   }
@@ -1361,8 +1362,9 @@ export interface TachibkImportReport {
 }
 
 export const COMPANION_LINKS = {
+  githubRepo: "https://github.com/Kurashift/Mienna-pc",
   mihonViennaReleases: "https://github.com/Kurashift/mihon-vienna/releases",
-  miennaPcReleases: "https://github.com/Kurashift/Mienna-pc/releases",
+  miennaReleases: "https://github.com/Kurashift/Mienna-pc/releases",
   relayDeployGuide: "https://github.com/Kurashift/Mienna-pc/tree/main/deploy/relay",
 } as const;
 
@@ -1856,4 +1858,102 @@ export function clearAllHistory(): Promise<{ cleared: number }> {
   return apiRequest("/api/v1/history/clear", {
     method: "POST",
   });
+}
+
+// ============================================================
+// 应用更新（检查、端内流式下载、跳过/忽略、启动安装）
+// ============================================================
+
+export interface ReleaseInfo {
+  version: string;
+  tag_name: string;
+  name: string;
+  body: string;
+  html_url: string;
+  published_at: string | null;
+  asset_name: string | null;
+  asset_url: string | null;
+  asset_size: number | null;
+  sha256_url: string | null;
+}
+
+export type UpdateDownloadState =
+  | { status: "idle" }
+  | {
+      status: "downloading";
+      version: string;
+      asset_name: string;
+      downloaded_bytes: number;
+      total_bytes: number | null;
+      speed_bps: number;
+    }
+  | {
+      status: "verifying";
+      version: string;
+      asset_name: string;
+    }
+  | {
+      status: "ready";
+      version: string;
+      asset_name: string;
+      file_path: string;
+      file_size: number;
+      verified_sha256: boolean;
+    }
+  | {
+      status: "error";
+      version: string;
+      message: string;
+    };
+
+export interface UpdaterSnapshot {
+  current_version: string;
+  repo_url: string;
+  releases_url: string;
+  auto_check: boolean;
+  ignored_version: string | null;
+  last_checked_at: number | null;
+  update_available: boolean;
+  is_ignored: boolean;
+  latest_release: ReleaseInfo | null;
+  download: UpdateDownloadState;
+}
+
+export function fetchUpdaterState(): Promise<UpdaterSnapshot> {
+  return apiRequest<UpdaterSnapshot>("/api/v1/updater/state");
+}
+
+export function checkForUpdates(): Promise<UpdaterSnapshot> {
+  return apiRequest<UpdaterSnapshot>("/api/v1/updater/check", {
+    method: "POST",
+  });
+}
+
+export function updateUpdaterPrefs(payload: {
+  auto_check?: boolean;
+  ignored_version?: string;
+}): Promise<UpdaterSnapshot> {
+  return apiRequest<UpdaterSnapshot>("/api/v1/updater/prefs", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function startUpdateDownload(): Promise<UpdaterSnapshot> {
+  return apiRequest<UpdaterSnapshot>("/api/v1/updater/download", {
+    method: "POST",
+  });
+}
+
+export function cancelUpdateDownload(): Promise<UpdaterSnapshot> {
+  return apiRequest<UpdaterSnapshot>("/api/v1/updater/download/cancel", {
+    method: "POST",
+  });
+}
+
+export async function installDownloadedUpdate(): Promise<void> {
+  if (!isTauri()) {
+    throw new Error("请在桌面端应用内启动安装程序");
+  }
+  await invoke("install_downloaded_update");
 }

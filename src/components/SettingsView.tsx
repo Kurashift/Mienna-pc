@@ -12,6 +12,7 @@ import {
   FolderOpen,
   FolderPlus,
   HardDrive,
+  Info,
   Keyboard,
   Languages,
   Plus,
@@ -44,14 +45,21 @@ import {
   type CloseBehavior,
   type ShortcutAction,
 } from "../shortcuts";
+import { AboutPanel } from "./AboutPanel";
 import {
   BackendStatusPanel,
   type HealthState,
 } from "./BackendStatusPanel";
+import type { AppUpdaterController } from "../hooks/useAppUpdater";
 import { LanSyncPanel } from "./LanSyncPanel";
 import { LibraryToolsView } from "./LibraryToolsView";
 
-export type SettingsCategory = "library" | "general" | "data" | "advanced";
+export type SettingsCategory =
+  | "library"
+  | "general"
+  | "data"
+  | "advanced"
+  | "about";
 export type DataSubPage =
   | "index"
   | "sync"
@@ -68,6 +76,7 @@ export interface SettingsNavigationTarget {
 interface SettingsViewProps {
   roots: LibraryRootItem[];
   health: HealthState;
+  updater: AppUpdaterController;
   onRefreshHealth: () => void;
   onRootsChanged: () => void;
   onOpenImport: () => void;
@@ -85,11 +94,13 @@ const SETTINGS_CATEGORIES: Array<{
   { id: "general", label: "常规", icon: Sliders },
   { id: "data", label: "数据与存储", icon: HardDrive },
   { id: "advanced", label: "高级", icon: Code2 },
+  { id: "about", label: "关于", icon: Info },
 ];
 
 export function SettingsView({
   roots,
   health,
+  updater,
   onRefreshHealth,
   onRootsChanged,
   onOpenImport,
@@ -285,7 +296,10 @@ export function SettingsView({
                 }`}
               >
                 <Icon className="h-4 w-4 shrink-0" />
-                <span>{label}</span>
+                <span className="flex-1">{label}</span>
+                {id === "about" && updater.hasUnignoredUpdate && (
+                  <span className="h-1.5 w-1.5 rounded-full bg-primary" />
+                )}
               </button>
             );
           })}
@@ -819,6 +833,11 @@ export function SettingsView({
               <h2 className="text-base font-semibold text-on-surface">高级</h2>
               <BackendStatusPanel health={health} onRefresh={onRefreshHealth} />
             </div>
+          )}
+
+          {/* 5. 关于 */}
+          {category === "about" && (
+            <AboutPanel updater={updater} onNotify={onNotify} />
           )}
         </div>
       </main>

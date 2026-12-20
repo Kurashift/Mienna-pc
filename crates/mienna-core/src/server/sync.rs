@@ -120,7 +120,7 @@ pub async fn import_tachibk_handler(
     Ok(Json(report))
 }
 
-/// 将 Mienna PC 全库本地状态导出为标准 Mihon Vienna `.tachibk` 备份文件。
+/// 将 Mienna 全库本地状态导出为标准 Mihon Vienna `.tachibk` 备份文件。
 pub async fn export_tachibk_handler(State(state): State<Arc<AppState>>) -> CoreResult<Response> {
     let db = state.db.clone();
     let cache = state.thumb_cache.clone();
@@ -137,7 +137,7 @@ pub async fn export_tachibk_handler(State(state): State<Arc<AppState>>) -> CoreR
     );
     resp.headers_mut().insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_static("attachment; filename=\"mienna-pc-backup.tachibk\""),
+        HeaderValue::from_static("attachment; filename=\"mienna-backup.tachibk\""),
     );
     Ok(resp)
 }

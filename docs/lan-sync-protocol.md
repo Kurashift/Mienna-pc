@@ -1,6 +1,6 @@
-# Mienna PC 局域网访问与 Mihon 联动同步协议（P3）
+# Mienna 局域网访问与 Mihon 联动同步协议（P3）
 
-> 本文档定义 Mienna PC 与手机端 Mihon / Mihon Vienna 或局域网浏览器之间的安全配对、移动端图流适配及增量双向同步接口。
+> 本文档定义 Mienna 与手机端 Mihon / Mihon Vienna 或局域网浏览器之间的安全配对、移动端图流适配及增量双向同步接口。
 
 ## 1. 安全边界与鉴权
 
@@ -28,7 +28,7 @@ mienna://pair?host=192.168.x.x&port=14280&token=<48-char-hex>&name=<url-encoded-
   ```json
   { "client_id": "android-device-uuid", "device_name": "Pixel 9" }
   ```
-  返回 `{ "paired": true, "service": "mienna-pc", "version": "0.1.0", "device_name": "..." }` 并登记至 `sync_clients`。
+  返回 `{ "paired": true, "service": "mienna", "version": "0.1.2", "device_name": "..." }` 并登记至 `sync_clients`。
 
 ## 3. 移动端直连浏览与自适应图流缩放
 

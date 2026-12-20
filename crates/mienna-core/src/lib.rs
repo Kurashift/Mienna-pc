@@ -9,6 +9,7 @@ pub mod metadata;
 pub mod scanner;
 pub mod server;
 pub mod sync;
+pub mod updater;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

@@ -23,7 +23,7 @@ pub async fn health_handler(
 
     Ok(Json(HealthResponse {
         status: "ok",
-        service: "mienna-pc",
+        service: "mienna",
         version: env!("CARGO_PKG_VERSION"),
         uptime_ms: state.started_at.elapsed().as_millis() as u64,
         api_base_url: state.api_base_url.clone(),

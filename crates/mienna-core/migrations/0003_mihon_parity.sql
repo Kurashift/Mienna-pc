@@ -1,4 +1,4 @@
--- Mienna PC 迁移（v3）：Mihon Vienna 深度对齐
+-- Mienna 迁移（v3）：Mihon Vienna 深度对齐
 -- 1) works 增补 hidden_at（可选前端隐藏，不动磁盘）与 local_cover_path（Mihon 目录原生 cover.* 封面）
 -- 2) chapters 增补 marked_read_at（稳定读完时间戳）与 last_opened_at（最近打开时间）
 -- 3) 新增章节级 good_doujins（好本子）与 chapter_flags（标记）

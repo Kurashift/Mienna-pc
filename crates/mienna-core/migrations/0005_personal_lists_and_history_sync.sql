@@ -1,4 +1,4 @@
--- Mienna PC 迁移（v5）：自定义个人清单工作台 + 历史隐藏墓碑双向同步 + 永久阅读账本融合
+-- Mienna 迁移（v5）：自定义个人清单工作台 + 历史隐藏墓碑双向同步 + 永久阅读账本融合
 -- 1) chapters / reading_ledger 补齐历史隐藏时间戳与可见性更新时间
 -- 2) 新增 personal_lists / personal_list_items（100% 对齐 Mihon PersonalListStore，原生支持墓碑与同步 UID）
 -- 3) 初始化 Mihon 同源预置清单（标记清单 / 已放弃 / 关注作者），无损迁入既有 chapter_flags 数据

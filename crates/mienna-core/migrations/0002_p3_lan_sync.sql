@@ -1,4 +1,4 @@
--- Mienna PC P3 迁移（v2）：局域网配置持久化与同步客户端记录
+-- Mienna P3 迁移（v2）：局域网配置持久化与同步客户端记录
 
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,

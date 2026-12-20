@@ -29,12 +29,12 @@ import uy.kohesive.injekt.Injekt
 import uy.kohesive.injekt.api.get
 
 /**
- * Mienna PC 局域网直连源（适配 Mihon / Mihon Vienna）。
- * 依赖 Mienna PC 开启局域网访问后的 `/api/v1/*` REST API 与 Bearer Token 鉴权。
+ * Mienna 局域网直连源（适配 Mihon / Mihon Vienna）。
+ * 依赖 Mienna 开启局域网访问后的 `/api/v1/*` REST API 与 Bearer Token 鉴权。
  */
 class MiennaLanSource : HttpSource(), ConfigurableSource {
 
-    override val name: String = "Mienna PC (LAN)"
+    override val name: String = "Mienna (LAN)"
     override val lang: String = "zh"
     override val supportsLatest: Boolean = true
 
@@ -236,7 +236,7 @@ class MiennaLanSource : HttpSource(), ConfigurableSource {
 
         EditTextPreference(screen.context).apply {
             key = PREF_BASE_URL
-            title = "Mienna PC 局域网地址"
+            title = "Mienna 局域网地址"
             summary = baseUrl
             setDefaultValue(DEFAULT_BASE_URL)
         }.also(screen::addPreference)
