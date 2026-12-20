@@ -8,12 +8,18 @@ import {
   exitApp,
   fetchHealth,
   fetchRoots,
+  getLibrarySourceMode,
   hideAppToTray,
+  isPhonePeerConfigured,
+  loadPhonePeerConfig,
   pickFolderDialog,
   pickRandomChapter,
+  setLibrarySourceMode,
+  subscribeLibrarySource,
   toggleAppFullscreen,
   triggerScan,
   type LibraryRootItem,
+  type LibrarySourceMode,
   type MarkFilterMode,
   type RandomPickRequest,
   type RandomPoolKind,
@@ -59,6 +65,15 @@ export function App() {
   const [roots, setRoots] = useState<LibraryRootItem[]>([]);
   const [scanning, setScanning] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
+  const [sourceMode, setSourceMode] = useState<LibrarySourceMode>(() =>
+    getLibrarySourceMode(),
+  );
+  const [phoneConfigured, setPhoneConfigured] = useState(() =>
+    isPhonePeerConfigured(),
+  );
+  const [phoneDeviceName, setPhoneDeviceName] = useState(
+    () => loadPhonePeerConfig().deviceName,
+  );
 
   const [selectedWork, setSelectedWork] = useState<SelectedWorkState | null>(
     null,
@@ -98,6 +113,19 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
   }, [theme]);
+
+  useEffect(() => {
+    return subscribeLibrarySource(() => {
+      const nextMode = getLibrarySourceMode();
+      const cfg = loadPhonePeerConfig();
+      setSourceMode(nextMode);
+      setPhoneConfigured(Boolean(cfg.baseUrl && cfg.token));
+      setPhoneDeviceName(cfg.deviceName);
+      setSelectedWork(null);
+      setReaderSession(null);
+      setRefreshSignal((n) => n + 1);
+    });
+  }, []);
 
   // 全局全屏快捷键（默认 F11，支持在设置中自定义）
   useEffect(() => {
@@ -416,6 +444,19 @@ export function App() {
         onSelectTab={handleSelectTab}
         theme={theme}
         onToggleTheme={handleToggleTheme}
+        sourceMode={sourceMode}
+        phoneConfigured={phoneConfigured}
+        phoneDeviceName={phoneDeviceName}
+        onToggleSourceMode={() => {
+          const next: LibrarySourceMode =
+            sourceMode === "remote" ? "local" : "remote";
+          setLibrarySourceMode(next);
+          showNotice(
+            next === "remote"
+              ? `已切换至手机主库（${phoneDeviceName || "Mihon"}）`
+              : "已切回电脑本机书库",
+          );
+        }}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">

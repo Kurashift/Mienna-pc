@@ -1,16 +1,23 @@
-use std::sync::Arc;
+use std::{
+    io::Write,
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+};
 
 use axum::{
     body::Bytes,
-    extract::{Path, Query, State},
+    extract::{Path as AxumPath, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
 use crate::{
+    archive::SourceType,
     backup::{export_tachibk_bytes, import_tachibk_bytes, TachibkImportReport},
+    db::queries,
     error::{CoreError, CoreResult},
     server::AppState,
     sync::{
@@ -58,7 +65,7 @@ pub async fn merge_sync_handler(
 /// 按内容寻址 SHA-256 获取自定义封面（用于双端按需去重同步）。
 pub async fn get_sync_cover_handler(
     State(state): State<Arc<AppState>>,
-    Path(hash): Path<String>,
+    AxumPath(hash): AxumPath<String>,
 ) -> CoreResult<Response> {
     let cache = state.thumb_cache.clone();
     let maybe = tokio::task::spawn_blocking(move || sync::load_sync_cover(&cache, &hash))
@@ -81,7 +88,7 @@ pub async fn get_sync_cover_handler(
 /// 上传内容寻址自定义封面，返回实际存储的 SHA-256 哈希。
 pub async fn put_sync_cover_handler(
     State(state): State<Arc<AppState>>,
-    Path(_expected_hash): Path<String>,
+    AxumPath(_expected_hash): AxumPath<String>,
     body: Bytes,
 ) -> CoreResult<Json<serde_json::Value>> {
     if body.is_empty() || body.len() > 16 * 1024 * 1024 {
@@ -213,4 +220,224 @@ pub async fn run_relay_sync_handler(
             Ok(Json(report))
         }
     }
+}
+
+// ============================================================
+// 阶段 C：精选单篇双向文件推拉（电脑 ↔ 手机共享服务）
+// ============================================================
+
+#[derive(Debug, Deserialize)]
+pub struct PullFromPeerRequest {
+    pub peer_base_url: String,
+    pub peer_token: String,
+    pub chapter_id: i64,
+    pub target_root_id: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TransferResultResponse {
+    pub rel_path: String,
+    pub size_bytes: usize,
+    pub scanned: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PushToPeerRequest {
+    pub peer_base_url: String,
+    pub peer_token: String,
+    pub chapter_id: i64,
+}
+
+fn sanitize_safe_rel_path(raw: &str) -> CoreResult<PathBuf> {
+    let cleaned = raw.trim().replace('\\', "/");
+    let rel = Path::new(&cleaned);
+    let mut out = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => out.push(seg),
+            Component::CurDir => {}
+            _ => {
+                return Err(CoreError::InvalidInput(format!(
+                    "非法的目标相对路径: {raw}"
+                )));
+            }
+        }
+    }
+    if out.as_os_str().is_empty() {
+        return Err(CoreError::InvalidInput("目标相对路径为空".to_string()));
+    }
+    Ok(out)
+}
+
+/// 阶段 C：从手机局域网共享服务拉取单篇到本地书库根目录并立即触发增量扫描。
+pub async fn pull_chapter_from_peer_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PullFromPeerRequest>,
+) -> CoreResult<Json<TransferResultResponse>> {
+    let base = req.peer_base_url.trim().trim_end_matches('/');
+    if base.is_empty() || req.peer_token.trim().is_empty() {
+        return Err(CoreError::InvalidInput("缺少手机共享地址或 Bearer Token".to_string()));
+    }
+
+    let (root_id, root_path): (i64, PathBuf) = {
+        let db = state.db.clone();
+        let target_id = req.target_root_id;
+        tokio::task::spawn_blocking(move || {
+            let conn = db.get_conn()?;
+            let roots = queries::list_roots(&conn)?;
+            let chosen = match target_id {
+                Some(id) => roots.into_iter().find(|r| r.id == id),
+                None => roots.into_iter().next(),
+            }
+            .ok_or_else(|| CoreError::InvalidInput("请先在本机添加一个书库根目录".to_string()))?;
+            Ok::<_, CoreError>((chosen.id, PathBuf::from(chosen.path)))
+        })
+        .await??
+    };
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| CoreError::InvalidInput(format!("创建 HTTP 客户端失败: {e}")))?;
+
+    let url = format!("{base}/api/v1/transfer/chapters/{}/download", req.chapter_id);
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", req.peer_token.trim()))
+        .send()
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("连接手机下载失败: {e}")))?;
+
+    if !resp.status().is_success() {
+        return Err(CoreError::InvalidInput(format!(
+            "手机端返回错误: HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let raw_rel = resp
+        .headers()
+        .get("X-Mienna-Rel-Path")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("FromPhone/chapter-{}.cbz", req.chapter_id));
+    let safe_rel = sanitize_safe_rel_path(&raw_rel)?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("读取手机端文件流失败: {e}")))?;
+    if bytes.is_empty() {
+        return Err(CoreError::InvalidInput("下载到的篇目文件为空".to_string()));
+    }
+
+    let dest = root_path.join(&safe_rel);
+    let size_bytes = bytes.len();
+    let dest_clone = dest.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = dest_clone.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = dest_clone.with_extension("mienna_tmp");
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &dest_clone)?;
+        Ok::<_, CoreError>(())
+    })
+    .await??;
+
+    // 立即增量扫描该根目录使新拉取的篇目立刻可见
+    let scanner = state.scanner.clone();
+    let db = state.db.clone();
+    let scanned = tokio::task::spawn_blocking(move || scanner.scan_root_sync(&db, root_id).is_ok())
+        .await
+        .unwrap_or(false);
+    Ok(Json(TransferResultResponse {
+        rel_path: safe_rel.to_string_lossy().replace('\\', "/"),
+        size_bytes,
+        scanned,
+    }))
+}
+
+/// 阶段 C：把本机单篇（压缩包直传 / 图片目录内存无损打包为 CBZ）推送到手机本地库。
+pub async fn push_chapter_to_peer_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PushToPeerRequest>,
+) -> CoreResult<Json<TransferResultResponse>> {
+    let base = req.peer_base_url.trim().trim_end_matches('/');
+    if base.is_empty() || req.peer_token.trim().is_empty() {
+        return Err(CoreError::InvalidInput("缺少手机共享地址或 Bearer Token".to_string()));
+    }
+
+    let db = state.db.clone();
+    let chapter_id = req.chapter_id;
+    let (rel_path, payload): (String, Vec<u8>) = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        let item = queries::get_chapter_item(&conn, chapter_id)?;
+        let loc = queries::get_chapter_disk_location(&conn, chapter_id)?;
+        let (target_rel, data) = match loc.source_type {
+            SourceType::Dir => {
+                // 无损 Store 模式内存打包为 CBZ
+                let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+                {
+                    let mut zip = ZipWriter::new(&mut cursor);
+                    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+                    let mut files: Vec<PathBuf> = std::fs::read_dir(&loc.abs_path)?
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file())
+                        .collect();
+                    files.sort();
+                    for file in files {
+                        let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        let bytes = std::fs::read(&file)?;
+                        zip.start_file(name, opts)
+                            .map_err(|e| CoreError::InvalidInput(format!("打包 CBZ 失败: {e}")))?;
+                        zip.write_all(&bytes)?;
+                    }
+                    zip.finish()
+                        .map_err(|e| CoreError::InvalidInput(format!("完成 CBZ 打包失败: {e}")))?;
+                }
+                let base_rel = item.rel_path.trim_end_matches('/');
+                let cbz_rel = if base_rel.to_ascii_lowercase().ends_with(".cbz") {
+                    base_rel.to_string()
+                } else {
+                    format!("{base_rel}.cbz")
+                };
+                (cbz_rel, cursor.into_inner())
+            }
+            _ => (item.rel_path, std::fs::read(&loc.abs_path)?),
+        };
+        Ok::<_, CoreError>((target_rel, data))
+    })
+    .await??;
+
+    let size_bytes = payload.len();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(120))
+        .build()
+        .map_err(|e| CoreError::InvalidInput(format!("创建 HTTP 客户端失败: {e}")))?;
+
+    let resp = client
+        .post(format!("{base}/api/v1/transfer/upload"))
+        .query(&[("rel_path", rel_path.as_str())])
+        .header("Authorization", format!("Bearer {}", req.peer_token.trim()))
+        .header("Content-Type", "application/octet-stream")
+        .body(payload)
+        .send()
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("推送文件到手机失败: {e}")))?;
+
+    if !resp.status().is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(CoreError::InvalidInput(format!(
+            "手机端接收失败: {text}"
+        )));
+    }
+
+    Ok(Json(TransferResultResponse {
+        rel_path,
+        size_bytes,
+        scanned: true,
+    }))
 }

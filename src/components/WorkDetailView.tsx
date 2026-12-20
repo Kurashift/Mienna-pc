@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Circle,
+  Download,
   Edit3,
   Flag,
   FolderInput,
@@ -22,6 +23,7 @@ import {
   Tag,
   Tags,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
@@ -31,10 +33,14 @@ import {
   fetchTags,
   fetchWorkDetail,
   fetchWorks,
+  getLibrarySourceMode,
+  isPhonePeerConfigured,
   moveChaptersToWork,
   packChapterCbz,
   patchChapter,
   patchWork,
+  pullChapterFromPhone,
+  pushChapterToPhone,
   removeWorkTag,
   renameChapterOnDisk,
   renameWorkOnDisk,
@@ -122,6 +128,7 @@ export function WorkDetailView({
   refreshSignal,
 }: WorkDetailViewProps) {
   const [detail, setDetail] = useState<WorkDetailResponse | null>(null);
+  const [transferBusy, setTransferBusy] = useState(false);
   const [collections, setCollections] = useState<CollectionItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -538,6 +545,59 @@ export function WorkDetailView({
               <List className="h-3.5 w-3.5" />
             </button>
           </div>
+
+          {isPhonePeerConfigured() && detail && detail.chapters.length > 0 && (
+            <button
+              type="button"
+              disabled={transferBusy}
+              onClick={async () => {
+                const isRemote = getLibrarySourceMode() === "remote";
+                setTransferBusy(true);
+                let okCount = 0;
+                try {
+                  for (const ch of detail.chapters) {
+                    if (isRemote) {
+                      await pullChapterFromPhone(ch.id);
+                    } else {
+                      await pushChapterToPhone(ch.id);
+                    }
+                    okCount += 1;
+                  }
+                  onNotify(
+                    isRemote
+                      ? `已将 ${okCount} 篇保存到电脑本机库`
+                      : `已将 ${okCount} 篇推送到手机本地库`,
+                  );
+                } catch (err) {
+                  onNotify(
+                    `传输中断（已完成 ${okCount}/${detail.chapters.length}）：${
+                      err instanceof Error ? err.message : String(err)
+                    }`,
+                  );
+                } finally {
+                  setTransferBusy(false);
+                }
+              }}
+              title={
+                getLibrarySourceMode() === "remote"
+                  ? "将当前作品的全部篇目拉取保存到电脑本机书库"
+                  : "将当前作品的全部篇目推送到已连接的手机本地库"
+              }
+              className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
+            >
+              {getLibrarySourceMode() === "remote" ? (
+                <>
+                  <Download className="h-3.5 w-3.5" />
+                  存到电脑
+                </>
+              ) : (
+                <>
+                  <Upload className="h-3.5 w-3.5" />
+                  推到手机
+                </>
+              )}
+            </button>
+          )}
 
           <button
             type="button"

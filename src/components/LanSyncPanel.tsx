@@ -21,12 +21,20 @@ import {
   fetchLanStatus,
   fetchRelayConfig,
   fetchSyncClients,
+  getLibrarySourceMode,
   importTachibkFile,
+  loadPhonePeerConfig,
+  parsePhonePairUri,
   pickFolderDialog,
   runRelaySync,
+  savePhonePeerConfig,
+  setLibrarySourceMode,
+  subscribeLibrarySource,
   updateLanSettings,
   updateRelayConfig,
+  verifyPhonePeer,
   type LanStatusResponse,
+  type LibrarySourceMode,
   type RelayConfig,
   type RelayMode,
   type RelaySyncReport,
@@ -62,6 +70,24 @@ export function LanSyncPanel() {
   const [relayBusy, setRelayBusy] = useState(false);
   const [relayError, setRelayError] = useState<string | null>(null);
   const [relayReport, setRelayReport] = useState<RelaySyncReport | null>(null);
+
+  // 连接手机主库（阶段 B）状态
+  const [phonePairDraft, setPhonePairDraft] = useState("");
+  const [phoneUrl, setPhoneUrl] = useState(() => loadPhonePeerConfig().baseUrl);
+  const [phoneToken, setPhoneToken] = useState(() => loadPhonePeerConfig().token);
+  const [phoneName, setPhoneName] = useState(() => loadPhonePeerConfig().deviceName);
+  const [sourceMode, setSourceMode] = useState<LibrarySourceMode>(() =>
+    getLibrarySourceMode(),
+  );
+  const [phoneBusy, setPhoneBusy] = useState(false);
+  const [phoneStatusMsg, setPhoneStatusMsg] = useState<string | null>(null);
+  const [phoneError, setPhoneError] = useState<string | null>(null);
+
+  useEffect(() => {
+    return subscribeLibrarySource(() => {
+      setSourceMode(getLibrarySourceMode());
+    });
+  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -209,8 +235,144 @@ export function LanSyncPanel() {
     }
   };
 
+  const handleApplyPhonePairUri = async () => {
+    const parsed = parsePhonePairUri(phonePairDraft);
+    if (!parsed) {
+      setPhoneError("无效的手机配对链接（应为 mienna-phone://pair?…）");
+      return;
+    }
+    setPhoneUrl(parsed.baseUrl);
+    setPhoneToken(parsed.token);
+    setPhoneName(parsed.deviceName);
+    setPhonePairDraft("");
+    savePhonePeerConfig(parsed);
+    await handleVerifyPhone(parsed.baseUrl, parsed.token);
+  };
+
+  const handleVerifyPhone = async (url = phoneUrl, tok = phoneToken) => {
+    setPhoneBusy(true);
+    setPhoneError(null);
+    setPhoneStatusMsg(null);
+    try {
+      const res = await verifyPhonePeer(url, tok);
+      setPhoneName(res.deviceName);
+      savePhonePeerConfig({
+        baseUrl: url,
+        token: tok,
+        deviceName: res.deviceName,
+      });
+      setPhoneStatusMsg(
+        `已连接：${res.deviceName}（手机本地库 ${res.workCount} 部作品）`,
+      );
+    } catch (err) {
+      setPhoneError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPhoneBusy(false);
+    }
+  };
+
   return (
     <div className="flex flex-col gap-5">
+    {/* 连接手机主库（手机端开启共享后，电脑免拷贝直接串流阅读并实时写回） */}
+    <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <Smartphone className="h-4 w-4 text-primary" />
+          <h2 className="text-sm font-medium text-on-surface">
+            连接手机主库（Mihon Vienna 共享）
+          </h2>
+          {sourceMode === "remote" && (
+            <span className="rounded-full bg-primary-container px-2.5 py-0.5 text-[11px] font-medium text-on-primary-container">
+              正在直连手机库
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={phoneBusy || !phoneUrl.trim() || !phoneToken.trim()}
+          onClick={() => {
+            if (sourceMode === "remote") {
+              setLibrarySourceMode("local");
+            } else {
+              savePhonePeerConfig({
+                baseUrl: phoneUrl,
+                token: phoneToken,
+                deviceName: phoneName || "Mihon Vienna",
+              });
+              setLibrarySourceMode("remote");
+            }
+          }}
+          className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+            sourceMode === "remote"
+              ? "bg-primary text-on-primary"
+              : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+          }`}
+        >
+          {sourceMode === "remote" ? "切回本机书库" : "切换到手机主库"}
+        </button>
+      </div>
+
+      {phoneError && (
+        <div className="mb-3 rounded-xl bg-error-container/60 px-4 py-2.5 text-xs text-on-error-container">
+          {phoneError}
+        </div>
+      )}
+      {phoneStatusMsg && (
+        <div className="mb-3 rounded-xl bg-surface-container px-4 py-2 text-xs text-tertiary">
+          {phoneStatusMsg}
+        </div>
+      )}
+
+      <div className="flex flex-col gap-3">
+        <div className="flex gap-2">
+          <input
+            type="text"
+            value={phonePairDraft}
+            onChange={(e) => setPhonePairDraft(e.target.value)}
+            placeholder="粘贴手机端复制的 mienna-phone://pair?… 配对链接"
+            className="h-9 flex-1 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={phoneBusy || !phonePairDraft.trim()}
+            onClick={() => void handleApplyPhonePairUri()}
+            className="cursor-pointer rounded-xl bg-primary px-3.5 text-xs font-medium text-on-primary disabled:opacity-50"
+          >
+            解析并连接
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <input
+            type="text"
+            value={phoneUrl}
+            onChange={(e) => setPhoneUrl(e.target.value)}
+            placeholder="手机地址（如 http://192.168.1.110:14281）"
+            className="h-9 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
+          />
+          <input
+            type="password"
+            value={phoneToken}
+            onChange={(e) => setPhoneToken(e.target.value)}
+            placeholder="手机共享 Bearer Token"
+            className="h-9 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
+          />
+        </div>
+
+        <div className="flex items-center justify-end gap-2">
+          <button
+            type="button"
+            disabled={phoneBusy || !phoneUrl.trim() || !phoneToken.trim()}
+            onClick={() => void handleVerifyPhone()}
+            className="cursor-pointer rounded-xl bg-surface-container-high px-3.5 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
+          >
+            测试手机连接
+          </button>
+        </div>
+      </div>
+    </section>
+
     <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
       <div className="mb-4 flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">

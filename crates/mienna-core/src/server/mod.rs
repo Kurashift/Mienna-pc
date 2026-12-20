@@ -274,6 +274,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(sync::get_relay_config_handler).put(sync::update_relay_config_handler),
         )
         .route("/sync/relay/run", post(sync::run_relay_sync_handler))
+        // 对称同步阶段 C：精选单篇双向文件推拉
+        .route(
+            "/transfer/pull-from-peer",
+            post(sync::pull_chapter_from_peer_handler),
+        )
+        .route(
+            "/transfer/push-to-peer",
+            post(sync::push_chapter_to_peer_handler),
+        )
         .route("/lan/clients", get(lan::list_sync_clients_handler));
 
     Router::new()

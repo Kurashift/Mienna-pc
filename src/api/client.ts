@@ -380,13 +380,186 @@ export async function resolveApiEndpoint(): Promise<{
   };
 }
 
+export type LibrarySourceMode = "local" | "remote";
+
+export interface PhonePeerConfig {
+  baseUrl: string;
+  token: string;
+  deviceName: string;
+}
+
+const SOURCE_MODE_KEY = "mienna.library.sourceMode";
+const PHONE_PEER_KEY = "mienna.library.phonePeer";
+
+const sourceListeners = new Set<() => void>();
+
+export function subscribeLibrarySource(listener: () => void): () => void {
+  sourceListeners.add(listener);
+  return () => {
+    sourceListeners.delete(listener);
+  };
+}
+
+function notifyLibrarySourceChanged() {
+  sourceListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // ignore
+    }
+  });
+}
+
+export function loadPhonePeerConfig(): PhonePeerConfig {
+  try {
+    const raw = localStorage.getItem(PHONE_PEER_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PhonePeerConfig>;
+      return {
+        baseUrl: (parsed.baseUrl ?? "").trim().replace(/\/+$/, ""),
+        token: (parsed.token ?? "").trim(),
+        deviceName: (parsed.deviceName ?? "").trim(),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { baseUrl: "", token: "", deviceName: "" };
+}
+
+export function savePhonePeerConfig(cfg: PhonePeerConfig) {
+  const clean: PhonePeerConfig = {
+    baseUrl: cfg.baseUrl.trim().replace(/\/+$/, ""),
+    token: cfg.token.trim(),
+    deviceName: cfg.deviceName.trim(),
+  };
+  try {
+    localStorage.setItem(PHONE_PEER_KEY, JSON.stringify(clean));
+  } catch {
+    // ignore
+  }
+  if (!clean.baseUrl || !clean.token) {
+    setLibrarySourceMode("local");
+  } else {
+    notifyLibrarySourceChanged();
+  }
+}
+
+export function isPhonePeerConfigured(): boolean {
+  const cfg = loadPhonePeerConfig();
+  return Boolean(cfg.baseUrl && cfg.token);
+}
+
+export function getLibrarySourceMode(): LibrarySourceMode {
+  try {
+    const mode = localStorage.getItem(SOURCE_MODE_KEY);
+    if (mode === "remote" && isPhonePeerConfigured()) {
+      return "remote";
+    }
+  } catch {
+    // ignore
+  }
+  return "local";
+}
+
+export function setLibrarySourceMode(mode: LibrarySourceMode) {
+  const effective: LibrarySourceMode =
+    mode === "remote" && isPhonePeerConfigured() ? "remote" : "local";
+  try {
+    localStorage.setItem(SOURCE_MODE_KEY, effective);
+  } catch {
+    // ignore
+  }
+  notifyLibrarySourceChanged();
+}
+
+export function parsePhonePairUri(raw: string): PhonePeerConfig | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const normalized = trimmed.replace(/^mienna-phone:\/\//i, "http://");
+    const u = new URL(normalized);
+    if (u.hostname.toLowerCase() !== "pair") return null;
+    const host = u.searchParams.get("host")?.trim();
+    const token = u.searchParams.get("token")?.trim();
+    if (!host || !token) return null;
+    const port = u.searchParams.get("port")?.trim() || "14281";
+    const name = u.searchParams.get("name")?.trim() || "Mihon Vienna";
+    return {
+      baseUrl: `http://${host}:${port}`,
+      token,
+      deviceName: name,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function verifyPhonePeer(
+  baseUrl: string,
+  token: string,
+): Promise<{ deviceName: string; workCount: number }> {
+  const cleanBase = baseUrl.trim().replace(/\/+$/, "");
+  const cleanToken = token.trim();
+  if (!cleanBase || !cleanToken) {
+    throw new Error("请填写手机共享地址与 Bearer Token");
+  }
+  const healthRes = await fetch(`${cleanBase}/api/v1/health`);
+  if (!healthRes.ok) {
+    throw new Error(`连接手机失败 (HTTP ${healthRes.status})`);
+  }
+  const healthJson = (await healthRes.json()) as { device_name?: string };
+  const rootsRes = await fetch(`${cleanBase}/api/v1/roots`, {
+    headers: { Authorization: `Bearer ${cleanToken}` },
+  });
+  if (rootsRes.status === 401) {
+    throw new Error("Bearer Token 校验未通过，请核对手机端最新密钥");
+  }
+  if (!rootsRes.ok) {
+    throw new Error(`手机共享接口异常 (HTTP ${rootsRes.status})`);
+  }
+  const rootsJson = (await rootsRes.json()) as Array<{ work_count?: number }>;
+  return {
+    deviceName: healthJson.device_name || "Mihon Vienna",
+    workCount: rootsJson[0]?.work_count ?? 0,
+  };
+}
+
+function isLocalOnlyApiPath(path: string, method?: string): boolean {
+  if (
+    path.startsWith("/api/v1/lan/") ||
+    path.startsWith("/api/v1/backup/") ||
+    path.startsWith("/api/v1/sync/") ||
+    path.startsWith("/api/v1/transfer/") ||
+    path.startsWith("/api/v1/ops/") ||
+    path.startsWith("/api/v1/roots/scan") ||
+    path.startsWith("/api/v1/translations/")
+  ) {
+    return true;
+  }
+  if (path.startsWith("/api/v1/roots") && method && method !== "GET") {
+    return true;
+  }
+  return false;
+}
+
 async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
-  const { baseUrl } = await resolveApiEndpoint();
+  const useRemote =
+    getLibrarySourceMode() === "remote" &&
+    !isLocalOnlyApiPath(path, init?.method);
+  const peer = useRemote ? loadPhonePeerConfig() : null;
+  const baseUrl = useRemote && peer?.baseUrl
+    ? peer.baseUrl
+    : (await resolveApiEndpoint()).baseUrl;
+
   const response = await fetch(`${baseUrl}${path}`, {
     ...init,
     headers: {
       Accept: "application/json",
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(useRemote && peer?.token
+        ? { Authorization: `Bearer ${peer.token}` }
+        : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -931,14 +1104,36 @@ export function pickRandomChapter(
   });
 }
 
+function activeMediaBaseAndToken(): { base: string; token: string } {
+  if (getLibrarySourceMode() === "remote") {
+    const peer = loadPhonePeerConfig();
+    if (peer.baseUrl && peer.token) {
+      return { base: peer.baseUrl, token: peer.token };
+    }
+  }
+  return { base: getCachedBaseUrl(), token: "" };
+}
+
+function withOptionalQueryToken(url: string, token: string): string {
+  if (!token) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}token=${encodeURIComponent(token)}`;
+}
+
 export function workCoverUrl(workId: number, version?: number): string {
-  const base = getCachedBaseUrl();
-  return `${base}/api/v1/covers/works/${workId}${version ? `?v=${version}` : ""}`;
+  const { base, token } = activeMediaBaseAndToken();
+  return withOptionalQueryToken(
+    `${base}/api/v1/covers/works/${workId}${version ? `?v=${version}` : ""}`,
+    token,
+  );
 }
 
 export function chapterCoverUrl(chapterId: number, version?: number): string {
-  const base = getCachedBaseUrl();
-  return `${base}/api/v1/covers/chapters/${chapterId}${version ? `?v=${version}` : ""}`;
+  const { base, token } = activeMediaBaseAndToken();
+  return withOptionalQueryToken(
+    `${base}/api/v1/covers/chapters/${chapterId}${version ? `?v=${version}` : ""}`,
+    token,
+  );
 }
 
 export function chapterPageUrl(
@@ -946,8 +1141,11 @@ export function chapterPageUrl(
   pageIndex: number,
   thumb = false,
 ): string {
-  const base = getCachedBaseUrl();
-  return `${base}/api/v1/chapters/${chapterId}/pages/${pageIndex}${thumb ? "?thumb=1" : ""}`;
+  const { base, token } = activeMediaBaseAndToken();
+  return withOptionalQueryToken(
+    `${base}/api/v1/chapters/${chapterId}/pages/${pageIndex}${thumb ? "?thumb=1" : ""}`,
+    token,
+  );
 }
 
 // ============================================================
@@ -1236,5 +1434,51 @@ export function updateRelayConfig(payload: {
 export function runRelaySync(): Promise<RelaySyncReport> {
   return apiRequest<RelaySyncReport>("/api/v1/sync/relay/run", {
     method: "POST",
+  });
+}
+
+// ============================================================
+// 对称同步阶段 C：精选单篇双向文件推拉
+// ============================================================
+
+export interface TransferResultResponse {
+  rel_path: string;
+  size_bytes: number;
+  scanned: boolean;
+}
+
+export function pullChapterFromPhone(
+  chapterId: number,
+  targetRootId?: number,
+): Promise<TransferResultResponse> {
+  const peer = loadPhonePeerConfig();
+  if (!peer.baseUrl || !peer.token) {
+    return Promise.reject(new Error("请先在设置页配置手机共享连接"));
+  }
+  return apiRequest<TransferResultResponse>("/api/v1/transfer/pull-from-peer", {
+    method: "POST",
+    body: JSON.stringify({
+      peer_base_url: peer.baseUrl,
+      peer_token: peer.token,
+      chapter_id: chapterId,
+      ...(targetRootId !== undefined ? { target_root_id: targetRootId } : {}),
+    }),
+  });
+}
+
+export function pushChapterToPhone(
+  chapterId: number,
+): Promise<TransferResultResponse> {
+  const peer = loadPhonePeerConfig();
+  if (!peer.baseUrl || !peer.token) {
+    return Promise.reject(new Error("请先在设置页配置手机共享连接"));
+  }
+  return apiRequest<TransferResultResponse>("/api/v1/transfer/push-to-peer", {
+    method: "POST",
+    body: JSON.stringify({
+      peer_base_url: peer.baseUrl,
+      peer_token: peer.token,
+      chapter_id: chapterId,
+    }),
   });
 }
