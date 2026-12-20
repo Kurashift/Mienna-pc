@@ -309,6 +309,10 @@ pub fn build_local_envelope(
                 favorite_updated_at: Some(w.favorite_updated_at),
                 notes_updated_at: Some(w.notes_updated_at),
                 reader_prefs_updated_at: Some(w.reader_prefs_updated_at),
+                chapter_sort_mode: w.chapter_sort_mode,
+                chapter_sort_dir: w.chapter_sort_dir,
+                chapter_display_mode: w.chapter_display_mode,
+                chapter_prefs_updated_at: Some(w.chapter_prefs_updated_at),
                 updated_at: w.updated_at,
             }
         })
@@ -341,6 +345,8 @@ pub fn build_local_envelope(
                 custom_cover_hash: c.custom_cover_hash,
                 cover_source_page_index: c.cover_source_page_index,
                 custom_cover_updated_at: Some(c.custom_cover_updated_at),
+                custom_order: Some(c.custom_order),
+                custom_order_updated_at: Some(c.custom_order_updated_at),
                 updated_at: c.updated_at,
             }
         })

@@ -33,6 +33,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  batchWorks,
   createCollection,
   deleteCollection,
   fetchCollections,
@@ -56,6 +57,7 @@ import {
   type WorkSort,
   type WorkSummary,
 } from "../api/client";
+import { useGridDensity } from "../hooks/useGridDensity";
 import {
   dateAxisFullLabel,
   dateBucketLabel,
@@ -77,6 +79,7 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
+import { MarqueeOverlay, useMarqueeSelection } from "./MarqueeSelection";
 import { DiceHeartIcon, DiceIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import { getPersonalListColor, getPersonalListIcon } from "./personalListTheme";
@@ -369,9 +372,38 @@ export function LibraryView({
     null,
   );
   const [trashingWork, setTrashingWork] = useState<WorkSummary | null>(null);
+  const [batchCategoryWorkIds, setBatchCategoryWorkIds] = useState<
+    number[] | null
+  >(null);
+  const [batchListWorkIds, setBatchListWorkIds] = useState<number[] | null>(
+    null,
+  );
+  const [batchTrashingWorkIds, setBatchTrashingWorkIds] = useState<
+    number[] | null
+  >(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const galleryScrollRef = useRef<HTMLDivElement>(null);
   const { shortcuts } = useShortcuts();
+
+  const orderedWorkIds = useMemo(() => works.map((w) => w.id), [works]);
+  const parseNumericId = useCallback((raw: string) => {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }, []);
+
+  const { gridStyle, densityToast } = useGridDensity({
+    scope: "library",
+    containerRef: galleryScrollRef,
+    defaultWidth: 164,
+    disabled: displayMode === "list",
+  });
+
+  const marquee = useMarqueeSelection<number>({
+    containerRef: galleryScrollRef,
+    orderedIds: orderedWorkIds,
+    parseId: parseNumericId,
+  });
 
   const rootPathMap = useMemo(() => {
     const map = new Map<number, string>();
@@ -623,7 +655,7 @@ export function LibraryView({
       {
         type: "item",
         id: "personal_lists",
-        label: "加入个人清单…",
+        label: "加入清单…",
         icon: ListPlus,
         onSelect: () => setPersonalListPickerWork(work),
       },
@@ -1333,8 +1365,12 @@ export function LibraryView({
         </div>
       </header>
 
-      {/* 主画廊内容区 */}
-      <div className="min-h-0 flex-1 overflow-y-auto p-4">
+      {/* 主画廊内容区（支持空白区拉框多选 + Ctrl+滚轮实时缩放列宽） */}
+      <div
+        ref={galleryScrollRef}
+        onPointerDown={marquee.onContainerPointerDown}
+        className="min-h-0 flex-1 overflow-y-auto p-4"
+      >
         {works.length === 0 && !loading ? (
           <div className="flex h-64 items-center justify-center text-xs text-on-surface-variant">
             没有匹配的作品
@@ -1345,16 +1381,39 @@ export function LibraryView({
               <div className="mx-auto flex max-w-5xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-xl border border-outline-variant/50 bg-surface-container-low">
                 {items.map((work) => {
                   const isLatestOpened = work.id === latestOpenedWorkId;
+                  const isSelected = marquee.selectedIds.has(work.id);
                   return (
                     <div
                       key={work.id}
-                      onClick={() => handleCardClick(work)}
+                      data-selectable-card="true"
+                      data-selectable-id={work.id}
+                      onClick={(e) => {
+                        if (marquee.handleItemClick(e, work.id)) return;
+                        handleCardClick(work);
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
-                      className="group flex h-16 cursor-pointer items-center gap-3.5 px-3.5 transition-colors hover:bg-surface-container-high"
+                      className={`group flex h-16 cursor-pointer items-center gap-3.5 px-3.5 transition-colors select-none ${
+                        isSelected
+                          ? "bg-secondary-container/65"
+                          : "hover:bg-surface-container-high"
+                      }`}
                     >
+                      {marquee.selectionMode && (
+                        <span
+                          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                            isSelected
+                              ? "border-primary bg-primary text-on-primary"
+                              : "border-outline-variant"
+                          }`}
+                        >
+                          {isSelected && (
+                            <Check className="h-2.5 w-2.5" strokeWidth={3} />
+                          )}
+                        </span>
+                      )}
                       <CoverImage
                         src={workCoverUrl(work.id, work.cover_version)}
                         alt={work.display_title}
@@ -1409,19 +1468,29 @@ export function LibraryView({
             );
 
             const renderWorkGrid = (items: WorkSummary[]) => (
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(164px,1fr))] gap-3">
+              <div className="grid gap-3" style={gridStyle}>
                 {items.map((work) => {
                   const isLatestOpened = work.id === latestOpenedWorkId;
                   const isFinished = work.read_status === "finished";
+                  const isSelected = marquee.selectedIds.has(work.id);
                   return (
                     <article
                       key={work.id}
-                      onClick={() => handleCardClick(work)}
+                      data-selectable-card="true"
+                      data-selectable-id={work.id}
+                      onClick={(e) => {
+                        if (marquee.handleItemClick(e, work.id)) return;
+                        handleCardClick(work);
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
-                      className="group relative flex cursor-pointer flex-col"
+                      className={`group relative flex cursor-pointer flex-col rounded transition-all select-none ${
+                        isSelected
+                          ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+                          : ""
+                      }`}
                     >
                       <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
                         <CoverImage
@@ -1430,24 +1499,40 @@ export function LibraryView({
                           className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
                         />
 
-                        {/* 左上角仅在名下有好本子/标记篇目时静默提示 */}
-                        {(work.good_doujin_count > 0 ||
-                          work.flagged_count > 0) && (
-                          <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
-                            {work.good_doujin_count > 0 && (
-                              <Heart
-                                className="h-3 w-3 text-good-doujin"
-                                fill="currentColor"
-                              />
-                            )}
-                            {work.flagged_count > 0 && (
-                              <Flag
-                                className="h-3 w-3 text-flag"
-                                fill="currentColor"
-                              />
+                        {/* 多选勾选角标 */}
+                        {marquee.selectionMode && (
+                          <div
+                            className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition-colors ${
+                              isSelected
+                                ? "border-primary bg-primary text-on-primary"
+                                : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+                            }`}
+                          >
+                            {isSelected && (
+                              <Check className="h-3 w-3" strokeWidth={3} />
                             )}
                           </div>
                         )}
+
+                        {/* 左上角仅在名下有好本子/标记篇目时静默提示 */}
+                        {!marquee.selectionMode &&
+                          (work.good_doujin_count > 0 ||
+                            work.flagged_count > 0) && (
+                            <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
+                              {work.good_doujin_count > 0 && (
+                                <Heart
+                                  className="h-3 w-3 text-good-doujin"
+                                  fill="currentColor"
+                                />
+                              )}
+                              {work.flagged_count > 0 && (
+                                <Flag
+                                  className="h-3 w-3 text-flag"
+                                  fill="currentColor"
+                                />
+                              )}
+                            </div>
+                          )}
 
                         {/* 右上角 Mihon 同款紧贴边角深半透明「已读/总篇」角标 */}
                         <div
@@ -1479,30 +1564,36 @@ export function LibraryView({
                         {isLatestOpened && (
                           <div
                             title="最近打开"
-                            className="absolute right-1.5 bottom-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-cover-badge-bg text-cover-badge-fg transition-opacity group-hover:opacity-0"
+                            className={`absolute right-1.5 bottom-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-cover-badge-bg text-cover-badge-fg transition-opacity ${
+                              marquee.selectionMode
+                                ? ""
+                                : "group-hover:opacity-0"
+                            }`}
                           >
                             <Clock className="h-3.5 w-3.5" />
                           </div>
                         )}
 
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenReader(
-                              work.resume_chapter_id,
-                              undefined,
-                              currentFilteredRandomScope(work.id),
-                            );
-                          }}
-                          title="继续阅读"
-                          className="absolute right-1.5 bottom-1.5 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-primary text-on-primary opacity-0 shadow-md transition-opacity group-hover:opacity-100"
-                        >
-                          <Play
-                            className="h-3.5 w-3.5 translate-x-[1px]"
-                            fill="currentColor"
-                          />
-                        </button>
+                        {!marquee.selectionMode && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenReader(
+                                work.resume_chapter_id,
+                                undefined,
+                                currentFilteredRandomScope(work.id),
+                              );
+                            }}
+                            title="继续阅读"
+                            className="absolute right-1.5 bottom-1.5 flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-primary text-on-primary opacity-0 shadow-md transition-opacity group-hover:opacity-100"
+                          >
+                            <Play
+                              className="h-3.5 w-3.5 translate-x-[1px]"
+                              fill="currentColor"
+                            />
+                          </button>
+                        )}
 
                         {displayMode === "compact" && (
                           <div className="mihon-cover-scrim pointer-events-none absolute inset-x-0 bottom-0 px-2 pt-8 pb-2">
@@ -1558,6 +1649,188 @@ export function LibraryView({
           })()
         )}
       </div>
+
+      {/* 框选矩形遮罩 */}
+      <MarqueeOverlay rect={marquee.marqueeRect} />
+
+      {/* Ctrl+滚轮 密度缩放轻提示 */}
+      {densityToast && (
+        <div className="pointer-events-none fixed right-6 bottom-6 z-50 rounded-full bg-surface-container-highest/95 px-3.5 py-1.5 font-mono text-xs text-on-surface shadow-lg">
+          {densityToast}
+        </div>
+      )}
+
+      {/* 本库多选悬浮批量操作条 */}
+      {marquee.selectionMode && (
+        <div
+          data-no-marquee="true"
+          className="fixed bottom-5 left-1/2 z-40 flex max-w-[94vw] -translate-x-1/2 flex-wrap items-center gap-1.5 rounded-full border border-outline-variant/60 bg-surface-container-high/96 px-3 py-2 text-xs shadow-2xl backdrop-blur-md"
+        >
+          <span className="px-2 font-mono font-semibold text-primary">
+            已选 {marquee.selectedCount} 部
+          </span>
+          <button
+            type="button"
+            onClick={marquee.selectAll}
+            className="cursor-pointer rounded-full px-2.5 py-1 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+          >
+            全选
+          </button>
+          <button
+            type="button"
+            onClick={marquee.invertSelection}
+            className="cursor-pointer rounded-full px-2.5 py-1 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+          >
+            反选
+          </button>
+
+          <div className="mx-0.5 h-4 w-px bg-outline-variant/50" />
+
+          <button
+            type="button"
+            onClick={() =>
+              setBatchCategoryWorkIds(Array.from(marquee.selectedIds))
+            }
+            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
+          >
+            <Tag className="h-3.5 w-3.5" />
+            设书架分类
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setBatchListWorkIds(Array.from(marquee.selectedIds))}
+            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
+          >
+            <ListPlus className="h-3.5 w-3.5" />
+            加入清单
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const ids = Array.from(marquee.selectedIds);
+              void batchWorks({
+                work_ids: ids,
+                action: "set_read_state",
+                is_read: true,
+              })
+                .then(() => {
+                  onNotify(`已将 ${ids.length} 部全部标为已读`);
+                  marquee.clearSelection();
+                  void loadData();
+                })
+                .catch(() => {});
+            }}
+            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />
+            全部已读
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              const ids = Array.from(marquee.selectedIds);
+              void batchWorks({
+                work_ids: ids,
+                action: "set_read_state",
+                is_read: false,
+              })
+                .then(() => {
+                  onNotify(`已将 ${ids.length} 部全部标为未读`);
+                  marquee.clearSelection();
+                  void loadData();
+                })
+                .catch(() => {});
+            }}
+            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
+          >
+            <Circle className="h-3.5 w-3.5" />
+            全部未读
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setBatchTrashingWorkIds(Array.from(marquee.selectedIds))
+            }
+            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-error hover:bg-error-container hover:text-on-error-container"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            回收站
+          </button>
+
+          <button
+            type="button"
+            onClick={marquee.clearSelection}
+            title="退出多选 (Esc)"
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* 批量设置分类弹窗 */}
+      {batchCategoryWorkIds && batchCategoryWorkIds.length > 0 && (
+        <CategoryPickerModal
+          workIds={batchCategoryWorkIds}
+          workTitle={`已选 ${batchCategoryWorkIds.length} 部作品（将追加到所选分类）`}
+          onSaved={() => {
+            setBatchCategoryWorkIds(null);
+            marquee.clearSelection();
+            void loadCategories();
+            void loadData();
+          }}
+          onClose={() => setBatchCategoryWorkIds(null)}
+        />
+      )}
+
+      {/* 批量加入清单弹窗 */}
+      {batchListWorkIds && batchListWorkIds.length > 0 && (
+        <PersonalListPickerModal
+          target={{
+            kind: "batch_works",
+            workIds: batchListWorkIds,
+            title: `已选 ${batchListWorkIds.length} 部作品`,
+          }}
+          onSaved={() => {
+            setBatchListWorkIds(null);
+            marquee.clearSelection();
+            void loadCategories();
+            void loadData();
+          }}
+          onClose={() => setBatchListWorkIds(null)}
+        />
+      )}
+
+      {/* 批量移入回收站确认弹窗 */}
+      {batchTrashingWorkIds && batchTrashingWorkIds.length > 0 && (
+        <ConfirmDialog
+          title={`确认将已选 ${batchTrashingWorkIds.length} 部作品移入回收站？`}
+          description="所选作品对应的本地目录与文件将移入 Windows 系统回收站（可从回收站还原），并从书库移除。"
+          detail={`共 ${batchTrashingWorkIds.length} 部作品`}
+          confirmLabel="移入回收站"
+          danger
+          onConfirm={() => {
+            const ids = batchTrashingWorkIds;
+            setBatchTrashingWorkIds(null);
+            void batchWorks({ work_ids: ids, action: "trash" })
+              .then((res) => {
+                marquee.clearSelection();
+                onNotify(`已将 ${res.affected} 部作品移入系统回收站`);
+                onLibraryChanged();
+                void loadCategories();
+                void loadData();
+              })
+              .catch((err) =>
+                onNotify(err instanceof Error ? err.message : "移入回收站失败"),
+              );
+          }}
+          onCancel={() => setBatchTrashingWorkIds(null)}
+        />
+      )}
 
       {/* 作者卡片右键菜单 */}
       {contextMenu && (

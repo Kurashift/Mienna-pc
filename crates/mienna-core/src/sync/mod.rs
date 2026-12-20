@@ -153,6 +153,14 @@ pub struct WorkSyncRecord {
     pub notes_updated_at: i64,
     #[serde(default)]
     pub reader_prefs_updated_at: i64,
+    #[serde(default)]
+    pub chapter_sort_mode: Option<String>,
+    #[serde(default)]
+    pub chapter_sort_dir: Option<String>,
+    #[serde(default)]
+    pub chapter_display_mode: Option<String>,
+    #[serde(default)]
+    pub chapter_prefs_updated_at: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
 }
@@ -187,6 +195,10 @@ pub struct ChapterSyncRecord {
     pub cover_source_page_index: Option<i64>,
     #[serde(default)]
     pub custom_cover_updated_at: i64,
+    #[serde(default)]
+    pub custom_order: i64,
+    #[serde(default)]
+    pub custom_order_updated_at: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
 }
@@ -391,6 +403,14 @@ pub struct IncomingWorkSync {
     pub notes_updated_at: Option<i64>,
     #[serde(default)]
     pub reader_prefs_updated_at: Option<i64>,
+    #[serde(default)]
+    pub chapter_sort_mode: Option<String>,
+    #[serde(default)]
+    pub chapter_sort_dir: Option<String>,
+    #[serde(default)]
+    pub chapter_display_mode: Option<String>,
+    #[serde(default)]
+    pub chapter_prefs_updated_at: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -421,6 +441,10 @@ pub struct IncomingChapterSync {
     pub cover_source_page_index: Option<i64>,
     #[serde(default)]
     pub custom_cover_updated_at: Option<i64>,
+    #[serde(default)]
+    pub custom_order: Option<i64>,
+    #[serde(default)]
+    pub custom_order_updated_at: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -516,6 +540,7 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 custom_cover_hash, cover_source_chapter_rel, cover_source_page_index, custom_cover_updated_at,
                 COALESCE(NULLIF(date_added, 0), created_at),
                 title_updated_at, favorite_updated_at, notes_updated_at, reader_prefs_updated_at,
+                chapter_sort_mode, chapter_sort_dir, chapter_display_mode, chapter_prefs_updated_at,
                 updated_at, deleted_at
          FROM works
          WHERE updated_at > ?1
@@ -544,8 +569,12 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 favorite_updated_at: r.get(17)?,
                 notes_updated_at: r.get(18)?,
                 reader_prefs_updated_at: r.get(19)?,
-                updated_at: r.get(20)?,
-                deleted_at: r.get(21)?,
+                chapter_sort_mode: Some(r.get::<_, String>(20)?),
+                chapter_sort_dir: Some(r.get::<_, String>(21)?),
+                chapter_display_mode: Some(r.get::<_, String>(22)?),
+                chapter_prefs_updated_at: r.get(23)?,
+                updated_at: r.get(24)?,
+                deleted_at: r.get(25)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -557,6 +586,7 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 c.last_read_at, c.marked_read_at, c.last_opened_at,
                 c.history_hidden_at, c.history_visibility_updated_at,
                 c.custom_cover_hash, c.cover_source_page_index, c.custom_cover_updated_at,
+                c.custom_order, c.custom_order_updated_at,
                 c.updated_at, c.deleted_at
          FROM chapters c
          JOIN works w ON w.id = c.work_id
@@ -585,8 +615,10 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 custom_cover_hash: r.get(16)?,
                 cover_source_page_index: r.get(17)?,
                 custom_cover_updated_at: r.get(18)?,
-                updated_at: r.get(19)?,
-                deleted_at: r.get(20)?,
+                custom_order: r.get(19)?,
+                custom_order_updated_at: r.get(20)?,
+                updated_at: r.get(21)?,
+                deleted_at: r.get(22)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -928,6 +960,10 @@ pub fn merge_sync_changes(
             local_fav_updated,
             local_notes_updated,
             local_prefs_updated,
+            local_ch_sort_mode,
+            local_ch_sort_dir,
+            local_ch_display_mode,
+            local_ch_prefs_updated,
             local_updated,
         ): (
             Option<String>,
@@ -947,6 +983,10 @@ pub fn merge_sync_changes(
             i64,
             i64,
             i64,
+            String,
+            String,
+            String,
+            i64,
             i64,
         ) = tx.query_row(
             "SELECT translated_title, favorite, rating, notes, reading_mode, spread_offset,
@@ -954,6 +994,7 @@ pub fn merge_sync_changes(
                     custom_cover_hash, cover_source_chapter_rel, cover_source_page_index, custom_cover_updated_at,
                     COALESCE(NULLIF(date_added, 0), created_at),
                     title_updated_at, favorite_updated_at, notes_updated_at, reader_prefs_updated_at,
+                    chapter_sort_mode, chapter_sort_dir, chapter_display_mode, chapter_prefs_updated_at,
                     updated_at
              FROM works WHERE id = ?1",
             [work_id],
@@ -977,6 +1018,10 @@ pub fn merge_sync_changes(
                     r.get(15)?,
                     r.get(16)?,
                     r.get(17)?,
+                    r.get(18)?,
+                    r.get(19)?,
+                    r.get(20)?,
+                    r.get(21)?,
                 ))
             },
         )?;
@@ -1184,6 +1229,40 @@ pub fn merge_sync_changes(
             _ => local_date_added,
         };
 
+        // 作品详情篇目排序/显示偏好独立 LWW 合流（仅当远端携带显式 chapter_prefs_updated_at > 本地时生效）
+        let remote_ch_prefs_ts = clamp_remote_ts(inc.chapter_prefs_updated_at.unwrap_or(0), now);
+        let mut merged_ch_sort_mode = local_ch_sort_mode;
+        let mut merged_ch_sort_dir = local_ch_sort_dir;
+        let mut merged_ch_display_mode = local_ch_display_mode;
+        let mut merged_ch_prefs_updated = local_ch_prefs_updated;
+        if remote_ch_prefs_ts > local_ch_prefs_updated {
+            if let Some(m) = inc.chapter_sort_mode.as_deref() {
+                if matches!(m, "alphabet" | "import_date" | "custom") && m != merged_ch_sort_mode {
+                    merged_ch_sort_mode = m.to_string();
+                    changed = true;
+                }
+            }
+            if let Some(d) = inc.chapter_sort_dir.as_deref() {
+                if matches!(d, "asc" | "desc") && d != merged_ch_sort_dir {
+                    merged_ch_sort_dir = d.to_string();
+                    changed = true;
+                }
+            }
+            if let Some(dm) = inc.chapter_display_mode.as_deref() {
+                if matches!(
+                    dm,
+                    "original_only" | "translated_only" | "translated_and_original" | "chapter_number"
+                ) && dm != merged_ch_display_mode
+                {
+                    merged_ch_display_mode = dm.to_string();
+                    changed = true;
+                }
+            }
+            if changed {
+                merged_ch_prefs_updated = remote_ch_prefs_ts;
+            }
+        }
+
         if changed {
             let new_ts = local_updated
                 .max(merged_title_ts)
@@ -1191,7 +1270,8 @@ pub fn merge_sync_changes(
                 .max(merged_notes_ts)
                 .max(next_prefs_ts)
                 .max(merged_hidden_updated)
-                .max(merged_cover_updated);
+                .max(merged_cover_updated)
+                .max(merged_ch_prefs_updated);
             tx.execute(
                 "UPDATE works
                  SET translated_title = ?1,
@@ -1212,8 +1292,12 @@ pub fn merge_sync_changes(
                      favorite_updated_at = ?16,
                      notes_updated_at = ?17,
                      reader_prefs_updated_at = ?18,
-                     updated_at = ?19
-                 WHERE id = ?20",
+                     chapter_sort_mode = ?19,
+                     chapter_sort_dir = ?20,
+                     chapter_display_mode = ?21,
+                     chapter_prefs_updated_at = ?22,
+                     updated_at = ?23
+                 WHERE id = ?24",
                 params![
                     merged_trans,
                     i64::from(merged_fav),
@@ -1233,6 +1317,10 @@ pub fn merge_sync_changes(
                     merged_fav_ts,
                     merged_notes_ts,
                     next_prefs_ts,
+                    merged_ch_sort_mode,
+                    merged_ch_sort_dir,
+                    merged_ch_display_mode,
+                    merged_ch_prefs_updated,
                     new_ts,
                     work_id
                 ],
@@ -1274,6 +1362,8 @@ pub fn merge_sync_changes(
             local_cover_hash,
             local_cover_page,
             local_cover_updated,
+            local_custom_order,
+            local_custom_order_updated,
             local_updated,
         ): (
             Option<String>,
@@ -1290,11 +1380,14 @@ pub fn merge_sync_changes(
             Option<i64>,
             i64,
             i64,
+            i64,
+            i64,
         ) = tx.query_row(
             "SELECT translated_title, read_page, is_read, bookmark, bookmark_updated_at,
                     last_read_at, marked_read_at, last_opened_at,
                     history_hidden_at, history_visibility_updated_at,
-                    custom_cover_hash, cover_source_page_index, custom_cover_updated_at, updated_at
+                    custom_cover_hash, cover_source_page_index, custom_cover_updated_at,
+                    custom_order, custom_order_updated_at, updated_at
              FROM chapters WHERE id = ?1",
             [chapter_id],
             |r| {
@@ -1313,6 +1406,8 @@ pub fn merge_sync_changes(
                     r.get(11)?,
                     r.get(12)?,
                     r.get(13)?,
+                    r.get(14)?,
+                    r.get(15)?,
                 ))
             },
         )?;
@@ -1444,6 +1539,20 @@ pub fn merge_sync_changes(
                 (local_cover_hash, local_cover_page, local_cover_updated)
             };
 
+        // 手动拖拽排序位次独立 LWW 合流
+        let remote_co_ts = clamp_remote_ts(inc.custom_order_updated_at.unwrap_or(0), now);
+        let (merged_custom_order, merged_custom_order_updated) = match inc.custom_order {
+            Some(rco) if remote_co_ts > local_custom_order_updated && rco.max(0) != local_custom_order => {
+                changed = true;
+                (rco.max(0), remote_co_ts)
+            }
+            Some(rco) if rco > 0 && local_custom_order == 0 && local_custom_order_updated == 0 => {
+                changed = true;
+                (rco, remote_co_ts.max(remote_updated))
+            }
+            _ => (local_custom_order, local_custom_order_updated),
+        };
+
         if merged_last_read != local_last_read
             || merged_marked_read != local_marked_read
             || merged_last_opened != local_last_opened
@@ -1456,7 +1565,8 @@ pub fn merge_sync_changes(
         if changed {
             let new_ts = local_updated
                 .max(remote_updated)
-                .max(merged_cover_updated);
+                .max(merged_cover_updated)
+                .max(merged_custom_order_updated);
             tx.execute(
                 "UPDATE chapters
                  SET translated_title = ?1,
@@ -1473,8 +1583,10 @@ pub fn merge_sync_changes(
                      cover_source_page_index = ?12,
                      custom_cover_updated_at = ?13,
                      custom_cover_path = CASE WHEN ?14 = 1 THEN NULL ELSE custom_cover_path END,
-                     updated_at = ?15
-                 WHERE id = ?16",
+                     custom_order = ?15,
+                     custom_order_updated_at = ?16,
+                     updated_at = ?17
+                 WHERE id = ?18",
                 params![
                     merged_trans,
                     merged_read_page,
@@ -1490,6 +1602,8 @@ pub fn merge_sync_changes(
                     merged_cover_page,
                     merged_cover_updated,
                     i64::from(ch_cover_overwritten_by_remote),
+                    merged_custom_order,
+                    merged_custom_order_updated,
                     new_ts,
                     chapter_id
                 ],
@@ -2661,5 +2775,140 @@ mod tests {
         assert_eq!(c_hash.as_deref(), Some(remote_hash.as_str()));
         assert_eq!(c_page, Some(7));
         assert!(c_ts <= now_unix_ms() + 1000, "chapter cover ts must be clamped");
+    }
+
+    #[test]
+    fn sync_merges_chapter_prefs_and_custom_order_with_lww() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(tmp.path().join("sync_prefs.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/M', 'M', 1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        let w_uid = new_sync_uid();
+        let c_uid = new_sync_uid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, date_added, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistB', 0, 'ArtistB', ?3, ?3, ?3)",
+            params![&w_uid, rid, now],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistB/Ch1.cbz', 'zip', 'Ch1', 20, 0, 0, ?3, ?3)",
+            params![&c_uid, wid, now],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+
+        let ts1 = now + 2000;
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                works: vec![IncomingWorkSync {
+                    sync_uid: Some(w_uid.clone()),
+                    rel_path: Some("ArtistB".to_string()),
+                    chapter_sort_mode: Some("custom".to_string()),
+                    chapter_sort_dir: Some("asc".to_string()),
+                    chapter_display_mode: Some("translated_and_original".to_string()),
+                    chapter_prefs_updated_at: Some(ts1),
+                    updated_at: ts1,
+                    ..Default::default()
+                }],
+                chapters: vec![IncomingChapterSync {
+                    sync_uid: Some(c_uid.clone()),
+                    rel_path: Some("ArtistB/Ch1.cbz".to_string()),
+                    custom_order: Some(3),
+                    custom_order_updated_at: Some(ts1),
+                    updated_at: ts1,
+                    ..Default::default()
+                }],
+                marks: vec![],
+                collections: vec![],
+                collection_items: vec![],
+                durations: vec![],
+                personal_lists: vec![],
+                personal_list_items: vec![],
+                ledger_records: vec![],
+                random_cooldowns: vec![],
+            },
+        )
+        .unwrap();
+
+        let (sm, sd, dm, pts): (String, String, String, i64) = conn
+            .query_row(
+                "SELECT chapter_sort_mode, chapter_sort_dir, chapter_display_mode, chapter_prefs_updated_at FROM works WHERE id = ?1",
+                [wid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(sm, "custom");
+        assert_eq!(sd, "asc");
+        assert_eq!(dm, "translated_and_original");
+        assert_eq!(pts, ts1);
+
+        let (co, cots): (i64, i64) = conn
+            .query_row(
+                "SELECT custom_order, custom_order_updated_at FROM chapters WHERE id = ?1",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(co, 3);
+        assert_eq!(cots, ts1);
+
+        // 旧时间戳不能覆盖较新偏好与排位
+        let ts_older = now + 500;
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                works: vec![IncomingWorkSync {
+                    sync_uid: Some(w_uid),
+                    rel_path: Some("ArtistB".to_string()),
+                    chapter_sort_mode: Some("alphabet".to_string()),
+                    chapter_display_mode: Some("original_only".to_string()),
+                    chapter_prefs_updated_at: Some(ts_older),
+                    updated_at: ts_older,
+                    ..Default::default()
+                }],
+                chapters: vec![IncomingChapterSync {
+                    sync_uid: Some(c_uid),
+                    rel_path: Some("ArtistB/Ch1.cbz".to_string()),
+                    custom_order: Some(9),
+                    custom_order_updated_at: Some(ts_older),
+                    updated_at: ts_older,
+                    ..Default::default()
+                }],
+                marks: vec![],
+                collections: vec![],
+                collection_items: vec![],
+                durations: vec![],
+                personal_lists: vec![],
+                personal_list_items: vec![],
+                ledger_records: vec![],
+                random_cooldowns: vec![],
+            },
+        )
+        .unwrap();
+
+        let (sm2, co2): (String, i64) = (
+            conn.query_row("SELECT chapter_sort_mode FROM works WHERE id = ?1", [wid], |r| r.get(0)).unwrap(),
+            conn.query_row("SELECT custom_order FROM chapters WHERE id = ?1", [cid], |r| r.get(0)).unwrap(),
+        );
+        assert_eq!(sm2, "custom");
+        assert_eq!(co2, 3);
     }
 }

@@ -29,7 +29,8 @@ const CHAPTER_SELECT_COLUMNS: &str = "
     CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END AS is_flagged,
     cf.marked_at AS flagged_at,
     c.file_size, c.file_mtime, c.updated_at,
-    MAX(c.updated_at, COALESCE(c.custom_cover_updated_at, 0)) AS cover_version";
+    MAX(c.updated_at, COALESCE(c.custom_cover_updated_at, 0)) AS cover_version,
+    c.custom_order";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LibraryRootItem {
@@ -169,6 +170,9 @@ pub struct WorkSummary {
     pub favorite: bool,
     pub reading_mode: String,
     pub spread_offset: i64,
+    pub chapter_sort_mode: String,
+    pub chapter_sort_dir: String,
+    pub chapter_display_mode: String,
     pub chapter_count: i64,
     pub read_chapter_count: i64,
     pub unread_count: i64,
@@ -232,6 +236,7 @@ pub struct ChapterItem {
     pub file_mtime: i64,
     pub updated_at: i64,
     pub cover_version: i64,
+    pub custom_order: i64,
     pub personal_lists: Vec<ChapterPersonalListBadge>,
 }
 
@@ -304,6 +309,45 @@ pub struct WorkPatchRequest {
     pub clear_rating: bool,
     pub artist: Option<String>,
     pub circle: Option<String>,
+    pub chapter_sort_mode: Option<String>,
+    pub chapter_sort_dir: Option<String>,
+    pub chapter_display_mode: Option<String>,
+    #[serde(default)]
+    pub apply_chapter_prefs_to_all: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReorderWorkChaptersRequest {
+    pub chapter_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchWorksRequest {
+    pub work_ids: Vec<i64>,
+    /// `"set_read_state"` | `"add_to_collections"` | `"set_collections"` | `"add_to_personal_lists"` | `"set_hidden"` | `"trash"`
+    pub action: String,
+    pub is_read: Option<bool>,
+    pub hidden: Option<bool>,
+    #[serde(default)]
+    pub collection_ids: Vec<i64>,
+    #[serde(default)]
+    pub list_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchChaptersRequest {
+    pub chapter_ids: Vec<i64>,
+    /// `"set_read_state"` | `"set_good_doujin"` | `"add_to_personal_lists"` | `"trash"`
+    pub action: String,
+    pub is_read: Option<bool>,
+    pub active: Option<bool>,
+    #[serde(default)]
+    pub list_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchMutationResponse {
+    pub affected: usize,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -672,6 +716,9 @@ fn work_scope_cte_and_params(
                 w.favorite,
                 w.reading_mode,
                 w.spread_offset,
+                w.chapter_sort_mode,
+                w.chapter_sort_dir,
+                w.chapter_display_mode,
                 w.hidden_at,
                 COALESCE(NULLIF(w.date_added, 0), w.created_at) AS date_added,
                 MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0)) AS cover_version,
@@ -749,6 +796,9 @@ fn map_work_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSummary> {
         favorite: row.get::<_, i64>("favorite")? != 0,
         reading_mode: row.get("reading_mode")?,
         spread_offset: row.get("spread_offset")?,
+        chapter_sort_mode: row.get("chapter_sort_mode")?,
+        chapter_sort_dir: row.get("chapter_sort_dir")?,
+        chapter_display_mode: row.get("chapter_display_mode")?,
         chapter_count: row.get("chapter_count")?,
         read_chapter_count: row.get("read_chapter_count")?,
         unread_count: row.get("unread_count")?,
@@ -986,6 +1036,9 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
             w.favorite,
             w.reading_mode,
             w.spread_offset,
+            w.chapter_sort_mode,
+            w.chapter_sort_dir,
+            w.chapter_display_mode,
             w.hidden_at,
             COALESCE(NULLIF(w.date_added, 0), w.created_at) AS date_added,
             MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0)) AS cover_version,
@@ -1138,12 +1191,73 @@ pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec
         }
     }
 
-    chapters.sort_by(|a, b| {
-        let ka = crate::sort::chapter_title_sort_key(&a.display_title);
-        let kb = crate::sort::chapter_title_sort_key(&b.display_title);
+    let (sort_mode, sort_dir, display_mode): (String, String, String) = conn
+        .query_row(
+            "SELECT chapter_sort_mode, chapter_sort_dir, chapter_display_mode
+             FROM works WHERE id = ?1",
+            [work_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or_else(|| {
+            (
+                "alphabet".to_string(),
+                "asc".to_string(),
+                "translated_only".to_string(),
+            )
+        });
+
+    let use_original = display_mode == "original_only";
+    let cmp_title = |a: &ChapterItem, b: &ChapterItem| -> std::cmp::Ordering {
+        let ta = if use_original {
+            a.original_title.as_str()
+        } else {
+            a.display_title.as_str()
+        };
+        let tb = if use_original {
+            b.original_title.as_str()
+        } else {
+            b.display_title.as_str()
+        };
+        let ka = crate::sort::chapter_title_sort_key(ta);
+        let kb = crate::sort::chapter_title_sort_key(tb);
         crate::sort::compare_title_natural(&ka, &kb)
-            .then_with(|| crate::sort::compare_title_natural(&a.display_title, &b.display_title))
+            .then_with(|| crate::sort::compare_title_natural(ta, tb))
             .then_with(|| natural_cmp(&a.rel_path, &b.rel_path))
+            .then_with(|| a.id.cmp(&b.id))
+    };
+
+    chapters.sort_by(|a, b| match sort_mode.as_str() {
+        "custom" => {
+            // 对齐 Mihon ChapterSort.kt：手动排序恒为正序，未排位的项排在后面并按自然标题兜底
+            let a_pos = a.custom_order > 0;
+            let b_pos = b.custom_order > 0;
+            match (a_pos, b_pos) {
+                (true, true) => a
+                    .custom_order
+                    .cmp(&b.custom_order)
+                    .then_with(|| cmp_title(a, b)),
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (false, false) => cmp_title(a, b),
+            }
+        }
+        "import_date" => {
+            let base = a.file_mtime.cmp(&b.file_mtime).then_with(|| cmp_title(a, b));
+            if sort_dir == "desc" {
+                base.reverse()
+            } else {
+                base
+            }
+        }
+        _ => {
+            let base = cmp_title(a, b);
+            if sort_dir == "desc" {
+                base.reverse()
+            } else {
+                base
+            }
+        }
     });
     Ok(chapters)
 }
@@ -1174,6 +1288,7 @@ fn map_chapter_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChapterItem> {
         file_mtime: row.get("file_mtime")?,
         updated_at: row.get("updated_at")?,
         cover_version: row.get("cover_version")?,
+        custom_order: row.get("custom_order")?,
         personal_lists: Vec::new(),
     })
 }
@@ -1586,7 +1701,439 @@ pub fn patch_work(conn: &Connection, work_id: i64, patch: &WorkPatchRequest) -> 
         )?;
     }
 
+    let mut chapter_prefs_changed = false;
+    if let Some(sort_mode) = patch.chapter_sort_mode.as_deref() {
+        if !matches!(sort_mode, "alphabet" | "import_date" | "custom") {
+            return Err(CoreError::InvalidInput(format!(
+                "不支持的篇目排序方式: {sort_mode}"
+            )));
+        }
+        conn.execute(
+            "UPDATE works SET chapter_sort_mode = ?1, chapter_prefs_updated_at = ?2, updated_at = ?2 WHERE id = ?3",
+            params![sort_mode, now, work_id],
+        )?;
+        chapter_prefs_changed = true;
+    }
+    if let Some(sort_dir) = patch.chapter_sort_dir.as_deref() {
+        if !matches!(sort_dir, "asc" | "desc") {
+            return Err(CoreError::InvalidInput(format!(
+                "不支持的排序方向: {sort_dir}"
+            )));
+        }
+        conn.execute(
+            "UPDATE works SET chapter_sort_dir = ?1, chapter_prefs_updated_at = ?2, updated_at = ?2 WHERE id = ?3",
+            params![sort_dir, now, work_id],
+        )?;
+        chapter_prefs_changed = true;
+    }
+    if let Some(display_mode) = patch.chapter_display_mode.as_deref() {
+        if !matches!(
+            display_mode,
+            "original_only" | "translated_only" | "translated_and_original" | "chapter_number"
+        ) {
+            return Err(CoreError::InvalidInput(format!(
+                "不支持的篇目显示模式: {display_mode}"
+            )));
+        }
+        conn.execute(
+            "UPDATE works SET chapter_display_mode = ?1, chapter_prefs_updated_at = ?2, updated_at = ?2 WHERE id = ?3",
+            params![display_mode, now, work_id],
+        )?;
+        chapter_prefs_changed = true;
+    }
+    if patch.apply_chapter_prefs_to_all {
+        let (eff_sort, eff_dir, eff_display): (String, String, String) = conn.query_row(
+            "SELECT chapter_sort_mode, chapter_sort_dir, chapter_display_mode FROM works WHERE id = ?1",
+            [work_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        // 全局应用时若当前为 custom 手动排序，避免误把其他未排序作品切到无序 custom，统一回落 alphabet
+        let global_sort = if eff_sort == "custom" {
+            "alphabet"
+        } else {
+            eff_sort.as_str()
+        };
+        conn.execute(
+            "UPDATE works
+             SET chapter_sort_mode = ?1,
+                 chapter_sort_dir = ?2,
+                 chapter_display_mode = ?3,
+                 chapter_prefs_updated_at = ?4,
+                 updated_at = ?4
+             WHERE deleted_at IS NULL",
+            params![global_sort, eff_dir, eff_display, now],
+        )?;
+        let _ = chapter_prefs_changed;
+    }
+
     Ok(())
+}
+
+/// 持久化作品内篇目的手动拖拽排序（写入 `custom_order = 1..=N` 并自动切换作品为 `custom` 正序）。
+pub fn reorder_work_chapters(
+    conn: &mut Connection,
+    work_id: i64,
+    ordered_chapter_ids: &[i64],
+) -> CoreResult<WorkDetailResponse> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM works WHERE id = ?1 AND deleted_at IS NULL",
+            [work_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+    }
+
+    let current_chapters = list_chapters_for_work(conn, work_id)?;
+    let valid_set: HashSet<i64> = current_chapters.iter().map(|c| c.id).collect();
+    let mut final_order: Vec<i64> = Vec::with_capacity(current_chapters.len());
+    let mut seen: HashSet<i64> = HashSet::new();
+
+    for &cid in ordered_chapter_ids {
+        if valid_set.contains(&cid) && seen.insert(cid) {
+            final_order.push(cid);
+        }
+    }
+    // 未在提交列表中的篇目（例如筛选视图下拖拽时）保持原相对顺序附在末尾
+    for ch in &current_chapters {
+        if seen.insert(ch.id) {
+            final_order.push(ch.id);
+        }
+    }
+
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    for (idx, cid) in final_order.into_iter().enumerate() {
+        tx.execute(
+            "UPDATE chapters
+             SET custom_order = ?1, custom_order_updated_at = ?2, updated_at = ?2
+             WHERE id = ?3 AND work_id = ?4",
+            params![(idx + 1) as i64, now, cid, work_id],
+        )?;
+    }
+    tx.execute(
+        "UPDATE works
+         SET chapter_sort_mode = 'custom',
+             chapter_sort_dir = 'asc',
+             chapter_prefs_updated_at = ?1,
+             updated_at = ?1
+         WHERE id = ?2",
+        params![now, work_id],
+    )?;
+    tx.commit()?;
+    get_work_detail(conn, work_id)
+}
+
+/// 清空作品的手动拖拽排序并恢复按名称自然升序。
+pub fn reset_work_chapter_order(
+    conn: &mut Connection,
+    work_id: i64,
+) -> CoreResult<WorkDetailResponse> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM works WHERE id = ?1 AND deleted_at IS NULL",
+            [work_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+    }
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE chapters
+         SET custom_order = 0, custom_order_updated_at = ?1, updated_at = ?1
+         WHERE work_id = ?2 AND deleted_at IS NULL",
+        params![now, work_id],
+    )?;
+    tx.execute(
+        "UPDATE works
+         SET chapter_sort_mode = 'alphabet',
+             chapter_sort_dir = 'asc',
+             chapter_prefs_updated_at = ?1,
+             updated_at = ?1
+         WHERE id = ?2",
+        params![now, work_id],
+    )?;
+    tx.commit()?;
+    get_work_detail(conn, work_id)
+}
+
+/// 批量修改多个作品的状态（已读/未读、分类书架、加入清单、隐藏），单事务原子提交。
+pub fn batch_update_works(
+    conn: &mut Connection,
+    req: &BatchWorksRequest,
+) -> CoreResult<BatchMutationResponse> {
+    if req.work_ids.is_empty() {
+        return Ok(BatchMutationResponse { affected: 0 });
+    }
+    let unique_ids: Vec<i64> = {
+        let mut seen = HashSet::new();
+        req.work_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect()
+    };
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    let mut affected = 0usize;
+
+    match req.action.as_str() {
+        "set_read_state" => {
+            let is_read = req.is_read.unwrap_or(true);
+            for wid in unique_ids {
+                let n = if is_read {
+                    tx.execute(
+                        "UPDATE chapters
+                         SET is_read = 1,
+                             read_page = CASE WHEN page_count > 0 THEN page_count - 1 ELSE read_page END,
+                             marked_read_at = COALESCE(marked_read_at, ?1),
+                             last_read_at = COALESCE(last_read_at, ?1),
+                             updated_at = ?1
+                         WHERE work_id = ?2 AND deleted_at IS NULL",
+                        params![now, wid],
+                    )?
+                } else {
+                    tx.execute(
+                        "UPDATE chapters
+                         SET is_read = 0,
+                             read_page = 0,
+                             marked_read_at = NULL,
+                             last_read_at = NULL,
+                             updated_at = ?1
+                         WHERE work_id = ?2 AND deleted_at IS NULL",
+                        params![now, wid],
+                    )?
+                };
+                if n > 0 {
+                    affected += 1;
+                }
+            }
+        }
+        "set_collections" => {
+            for wid in unique_ids {
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM works WHERE id = ?1 AND deleted_at IS NULL",
+                        [wid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE collection_items SET deleted_at = ?2, updated_at = ?2 WHERE work_id = ?1 AND deleted_at IS NULL",
+                    params![wid, now],
+                )?;
+                for &cid in &req.collection_ids {
+                    tx.execute(
+                        "INSERT INTO collection_items (collection_id, work_id, sort_order, added_at, updated_at, deleted_at)
+                         SELECT id, ?2, 0, ?3, ?3, NULL FROM collections WHERE id = ?1 AND deleted_at IS NULL
+                         ON CONFLICT(collection_id, work_id) DO UPDATE SET
+                            deleted_at = NULL,
+                            updated_at = excluded.updated_at",
+                        params![cid, wid, now],
+                    )?;
+                }
+                affected += 1;
+            }
+        }
+        "add_to_collections" => {
+            for wid in unique_ids {
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM works WHERE id = ?1 AND deleted_at IS NULL",
+                        [wid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    continue;
+                }
+                for &cid in &req.collection_ids {
+                    tx.execute(
+                        "INSERT INTO collection_items (collection_id, work_id, sort_order, added_at, updated_at, deleted_at)
+                         SELECT id, ?2, 0, ?3, ?3, NULL FROM collections WHERE id = ?1 AND deleted_at IS NULL
+                         ON CONFLICT(collection_id, work_id) DO UPDATE SET
+                            deleted_at = NULL,
+                            updated_at = excluded.updated_at",
+                        params![cid, wid, now],
+                    )?;
+                }
+                affected += 1;
+            }
+        }
+        "add_to_personal_lists" => {
+            for wid in unique_ids {
+                let exists: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM works WHERE id = ?1 AND deleted_at IS NULL",
+                        [wid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if exists.is_none() {
+                    continue;
+                }
+                for &lid in &req.list_ids {
+                    tx.execute(
+                        "INSERT INTO personal_list_items (list_id, work_id, chapter_id, chapter_key, note, added_at, updated_at, deleted_at)
+                         SELECT id, ?2, NULL, 0, '', ?3, ?3, NULL FROM personal_lists WHERE id = ?1 AND deleted_at IS NULL
+                         ON CONFLICT(list_id, work_id, chapter_key) DO UPDATE SET
+                            deleted_at = NULL,
+                            updated_at = excluded.updated_at",
+                        params![lid, wid, now],
+                    )?;
+                }
+                affected += 1;
+            }
+        }
+        "set_hidden" => {
+            let hidden_val = if req.hidden.unwrap_or(true) {
+                Some(now)
+            } else {
+                None
+            };
+            for wid in unique_ids {
+                affected += tx.execute(
+                    "UPDATE works SET hidden_at = ?1, hidden_updated_at = ?2, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+                    params![hidden_val, now, wid],
+                )?;
+            }
+        }
+        other => {
+            return Err(CoreError::InvalidInput(format!(
+                "不支持的作品批量操作: {other}"
+            )));
+        }
+    }
+
+    tx.commit()?;
+    Ok(BatchMutationResponse { affected })
+}
+
+/// 批量修改多个篇目的状态（已读/未读、好本子、加入清单），单事务原子提交。
+pub fn batch_update_chapters(
+    conn: &mut Connection,
+    req: &BatchChaptersRequest,
+) -> CoreResult<BatchMutationResponse> {
+    if req.chapter_ids.is_empty() {
+        return Ok(BatchMutationResponse { affected: 0 });
+    }
+    let unique_ids: Vec<i64> = {
+        let mut seen = HashSet::new();
+        req.chapter_ids
+            .iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect()
+    };
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    let mut affected = 0usize;
+
+    match req.action.as_str() {
+        "set_read_state" => {
+            let is_read = req.is_read.unwrap_or(true);
+            for cid in unique_ids {
+                let n = if is_read {
+                    tx.execute(
+                        "UPDATE chapters
+                         SET is_read = 1,
+                             read_page = CASE WHEN page_count > 0 THEN page_count - 1 ELSE read_page END,
+                             marked_read_at = COALESCE(marked_read_at, ?1),
+                             last_read_at = COALESCE(last_read_at, ?1),
+                             updated_at = ?1
+                         WHERE id = ?2 AND deleted_at IS NULL",
+                        params![now, cid],
+                    )?
+                } else {
+                    tx.execute(
+                        "UPDATE chapters
+                         SET is_read = 0,
+                             read_page = 0,
+                             marked_read_at = NULL,
+                             last_read_at = NULL,
+                             updated_at = ?1
+                         WHERE id = ?2 AND deleted_at IS NULL",
+                        params![now, cid],
+                    )?
+                };
+                affected += n;
+            }
+        }
+        "set_good_doujin" => {
+            let active = req.active.unwrap_or(true);
+            for cid in unique_ids {
+                let work_id: Option<i64> = tx
+                    .query_row(
+                        "SELECT work_id FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+                        [cid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(wid) = work_id else { continue };
+                if active {
+                    tx.execute(
+                        "INSERT INTO good_doujins (chapter_id, work_id, marked_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?3, NULL)
+                         ON CONFLICT(chapter_id) DO UPDATE SET
+                            work_id = excluded.work_id,
+                            marked_at = excluded.marked_at,
+                            updated_at = excluded.updated_at,
+                            deleted_at = NULL",
+                        params![cid, wid, now],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE good_doujins SET deleted_at = ?2, updated_at = ?2 WHERE chapter_id = ?1 AND deleted_at IS NULL",
+                        params![cid, now],
+                    )?;
+                }
+                affected += 1;
+            }
+        }
+        "add_to_personal_lists" => {
+            for cid in unique_ids {
+                let work_id: Option<i64> = tx
+                    .query_row(
+                        "SELECT work_id FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+                        [cid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let Some(wid) = work_id else { continue };
+                for &lid in &req.list_ids {
+                    tx.execute(
+                        "INSERT INTO personal_list_items (list_id, work_id, chapter_id, chapter_key, note, added_at, updated_at, deleted_at)
+                         SELECT id, ?2, ?3, ?3, '', ?4, ?4, NULL FROM personal_lists WHERE id = ?1 AND deleted_at IS NULL
+                         ON CONFLICT(list_id, work_id, chapter_key) DO UPDATE SET
+                            chapter_id = excluded.chapter_id,
+                            deleted_at = NULL,
+                            updated_at = excluded.updated_at",
+                        params![lid, wid, cid, now],
+                    )?;
+                    crate::db::personal_lists::sync_default_marks_to_chapter_flag(
+                        &tx, lid, cid, wid, true, now,
+                    )?;
+                }
+                affected += 1;
+            }
+        }
+        other => {
+            return Err(CoreError::InvalidInput(format!(
+                "不支持的篇目批量操作: {other}"
+            )));
+        }
+    }
+
+    tx.commit()?;
+    Ok(BatchMutationResponse { affected })
 }
 
 pub fn patch_chapter(
@@ -3520,5 +4067,120 @@ mod tests {
             .map(|w| w.display_title.as_str())
             .collect();
         assert_eq!(imported_titles, vec!["Ouma Tokiichi", "Oouso", "123 Author"]);
+    }
+
+    #[test]
+    fn chapter_sort_display_reorder_and_batch_operations_work_end_to_end() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/Test', 'Test', 1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, date_added, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistX', 0, 'ArtistX', ?3, ?3, ?3)",
+            params![new_sync_uid(), rid, now],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+
+        // 3 个篇目：原名序 A < B < C，但译名序 丙(C) < 乙(B) < 甲(A)（实际按拼音/unicode：乙/丙/甲，这里用清晰英文+数字验证），导入时间不同
+        let mut cids = Vec::new();
+        for (orig, trans, mtime) in [
+            ("Orig_A", "Zeta 3", 300i64),
+            ("Orig_B", "Alpha 1", 100i64),
+            ("Orig_C", "Beta 2", 200i64),
+        ] {
+            conn.execute(
+                "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, translated_title, page_count, read_page, is_read, file_mtime, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'zip', ?4, ?5, 24, 0, 0, ?6, ?7, ?7)",
+                params![new_sync_uid(), wid, format!("ArtistX/{orig}.cbz"), orig, trans, mtime, now],
+            )
+            .unwrap();
+            cids.push(conn.last_insert_rowid());
+        }
+
+        // 1) 默认 translated_only + alphabet asc -> Alpha 1, Beta 2, Zeta 3
+        let chs = list_chapters_for_work(&conn, wid).unwrap();
+        let titles: Vec<&str> = chs.iter().map(|c| c.display_title.as_str()).collect();
+        assert_eq!(titles, vec!["Alpha 1", "Beta 2", "Zeta 3"]);
+
+        // 2) 切换为 original_only -> 按原名排序 Orig_A, Orig_B, Orig_C
+        patch_work(
+            &conn,
+            wid,
+            &WorkPatchRequest {
+                chapter_display_mode: Some("original_only".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let chs_orig = list_chapters_for_work(&conn, wid).unwrap();
+        let orig_titles: Vec<&str> = chs_orig.iter().map(|c| c.original_title.as_str()).collect();
+        assert_eq!(orig_titles, vec!["Orig_A", "Orig_B", "Orig_C"]);
+
+        // 3) 切换为 import_date desc -> mtime 300(A), 200(C), 100(B)
+        patch_work(
+            &conn,
+            wid,
+            &WorkPatchRequest {
+                chapter_sort_mode: Some("import_date".to_string()),
+                chapter_sort_dir: Some("desc".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let chs_date = list_chapters_for_work(&conn, wid).unwrap();
+        let date_ids: Vec<i64> = chs_date.iter().map(|c| c.id).collect();
+        assert_eq!(date_ids, vec![cids[0], cids[2], cids[1]]);
+
+        // 4) 手动拖拽排序 C -> A -> B
+        let detail_custom = reorder_work_chapters(&mut conn, wid, &[cids[2], cids[0], cids[1]]).unwrap();
+        assert_eq!(detail_custom.work.chapter_sort_mode, "custom");
+        let custom_ids: Vec<i64> = detail_custom.chapters.iter().map(|c| c.id).collect();
+        assert_eq!(custom_ids, vec![cids[2], cids[0], cids[1]]);
+        assert_eq!(detail_custom.chapters[0].custom_order, 1);
+
+        // 5) 批量操作：批量将前两篇标为已读 + 好本子
+        let r1 = batch_update_chapters(
+            &mut conn,
+            &BatchChaptersRequest {
+                chapter_ids: vec![cids[0], cids[1]],
+                action: "set_read_state".to_string(),
+                is_read: Some(true),
+                active: None,
+                list_ids: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(r1.affected, 2);
+        let r2 = batch_update_chapters(
+            &mut conn,
+            &BatchChaptersRequest {
+                chapter_ids: vec![cids[0], cids[2]],
+                action: "set_good_doujin".to_string(),
+                is_read: None,
+                active: Some(true),
+                list_ids: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(r2.affected, 2);
+        let after_batch = get_work_detail(&conn, wid).unwrap();
+        assert_eq!(after_batch.work.read_chapter_count, 2);
+        assert_eq!(after_batch.work.good_doujin_count, 2);
+
+        // 6) 重置手动排序 -> 回到 alphabet asc
+        let reset = reset_work_chapter_order(&mut conn, wid).unwrap();
+        assert_eq!(reset.work.chapter_sort_mode, "alphabet");
+        assert!(reset.chapters.iter().all(|c| c.custom_order == 0));
     }
 }

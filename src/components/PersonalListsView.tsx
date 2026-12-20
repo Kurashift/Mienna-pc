@@ -1,10 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDownAZ,
   BookOpen,
+  Check,
   CheckCircle2,
+  ChevronRight,
+  Circle,
+  Clock,
   Edit3,
   FolderInput,
   Heart,
+  Layers,
+  LayoutGrid,
+  List,
   ListPlus,
   Play,
   Plus,
@@ -13,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  batchChapters,
   chapterCoverUrl,
   createPersonalList,
   deletePersonalList,
@@ -22,7 +31,9 @@ import {
   fetchPersonalLists,
   fetchReadReview,
   movePersonalListItems,
+  removePersonalListItems,
   setChapterGoodDoujin,
+  updateChapterProgress,
   updatePersonalList,
   updatePersonalListItemNote,
   workCoverUrl,
@@ -33,6 +44,7 @@ import {
   type PersonalListSummary,
   type RandomPickRequest,
 } from "../api/client";
+import { useGridDensity } from "../hooks/useGridDensity";
 import { computeChapterProgressUi } from "../reader/readingSession";
 import {
   ConfirmDialog,
@@ -41,6 +53,7 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
+import { MarqueeOverlay, useMarqueeSelection } from "./MarqueeSelection";
 import { DiceHeartIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import {
@@ -54,6 +67,9 @@ type ActiveTabMode =
   | { kind: "list"; listId: number }
   | { kind: "good_doujin" }
   | { kind: "read_review" };
+
+type ListsViewMode = "grid" | "list";
+type ListsSortMode = "recent" | "title" | "group_by_work";
 
 interface PersonalListsViewProps {
   onOpenReader: (chapterId: number, initialPage?: number) => void;
@@ -69,6 +85,42 @@ interface ListEditorState {
   name: string;
   colorKey: PersonalListColorKey;
   iconKey: PersonalListIconKey;
+}
+
+const zhNaturalCollator = new Intl.Collator("zh-CN", {
+  numeric: true,
+  sensitivity: "base",
+});
+
+function viewStorageKey(kind: ActiveTabMode["kind"]): string {
+  return `mienna.lists.viewMode.${kind}`;
+}
+
+function sortStorageKey(kind: ActiveTabMode["kind"]): string {
+  return `mienna.lists.sortMode.${kind}`;
+}
+
+function loadViewMode(kind: ActiveTabMode["kind"]): ListsViewMode {
+  try {
+    const raw = localStorage.getItem(viewStorageKey(kind));
+    if (raw === "grid" || raw === "list") return raw;
+  } catch {
+    // ignore
+  }
+  // 好本子 / 已读完 / 自定义清单默认均采用高密度封面网格，充分释放大横屏视觉效率
+  return "grid";
+}
+
+function loadSortMode(kind: ActiveTabMode["kind"]): ListsSortMode {
+  try {
+    const raw = localStorage.getItem(sortStorageKey(kind));
+    if (raw === "recent" || raw === "title" || raw === "group_by_work") {
+      return raw;
+    }
+  } catch {
+    // ignore
+  }
+  return "recent";
 }
 
 function formatDateShort(ms: number | null): string {
@@ -92,6 +144,13 @@ export function PersonalListsView({
   });
   const [tabInitialized, setTabInitialized] = useState(false);
 
+  const [viewMode, setViewMode] = useState<ListsViewMode>(() =>
+    loadViewMode("good_doujin"),
+  );
+  const [sortMode, setSortMode] = useState<ListsSortMode>(() =>
+    loadSortMode("good_doujin"),
+  );
+
   const [queryText, setQueryText] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [granularity, setGranularity] = useState<"all" | "work" | "chapter">(
@@ -108,10 +167,14 @@ export function PersonalListsView({
   );
   const [editingNoteItem, setEditingNoteItem] =
     useState<PersonalListEntry | null>(null);
-  const [movingItem, setMovingItem] = useState<PersonalListEntry | null>(null);
+  const [movingItemIds, setMovingItemIds] = useState<{
+    sourceListId: number;
+    itemIds: number[];
+  } | null>(null);
   const [pickerTarget, setPickerTarget] = useState<
     | { kind: "work"; workId: number; title: string }
     | { kind: "chapter"; chapterId: number; title: string }
+    | { kind: "batch_chapters"; chapterIds: number[]; title: string }
     | null
   >(null);
   const [entryMenu, setEntryMenu] = useState<{
@@ -124,6 +187,31 @@ export function PersonalListsView({
     y: number;
     chapter: ChapterItem;
   } | null>(null);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setViewMode(loadViewMode(activeTab.kind));
+    setSortMode(loadSortMode(activeTab.kind));
+  }, [activeTab.kind]);
+
+  const updateViewMode = (next: ListsViewMode) => {
+    setViewMode(next);
+    try {
+      localStorage.setItem(viewStorageKey(activeTab.kind), next);
+    } catch {
+      // ignore
+    }
+  };
+
+  const updateSortMode = (next: ListsSortMode) => {
+    setSortMode(next);
+    try {
+      localStorage.setItem(sortStorageKey(activeTab.kind), next);
+    } catch {
+      // ignore
+    }
+  };
 
   useEffect(() => {
     const timer = window.setTimeout(
@@ -164,7 +252,6 @@ export function PersonalListsView({
     try {
       const q = debouncedQuery || undefined;
       if (activeTab.kind === "list") {
-        // 拉取该清单在当前搜索下的全粒度条目，在前端实时计算「全部/作品/篇目」计数并切换
         const items = await fetchPersonalListItems({
           list_id: activeTab.listId,
           q,
@@ -177,7 +264,7 @@ export function PersonalListsView({
         setChapterItems(items);
         setListItems([]);
       } else {
-        const items = await fetchReadReview(q, 250);
+        const items = await fetchReadReview(q, 300);
         setChapterItems(items);
         setListItems([]);
       }
@@ -185,6 +272,10 @@ export function PersonalListsView({
       setLoading(false);
     }
   }, [activeTab, debouncedQuery]);
+
+  useEffect(() => {
+    void loadContent();
+  }, [loadContent, refreshSignal]);
 
   const granularityCounts = useMemo(() => {
     let work = 0;
@@ -197,22 +288,121 @@ export function PersonalListsView({
   }, [listItems]);
 
   const visibleListItems = useMemo(() => {
-    if (granularity === "work") {
-      return listItems.filter((item) => item.chapter_id === null);
+    const filtered =
+      granularity === "work"
+        ? listItems.filter((item) => item.chapter_id === null)
+        : granularity === "chapter"
+          ? listItems.filter((item) => item.chapter_id !== null)
+          : listItems;
+    if (sortMode === "title") {
+      return [...filtered].sort((a, b) =>
+        zhNaturalCollator.compare(
+          a.chapter_title ?? a.work_title,
+          b.chapter_title ?? b.work_title,
+        ),
+      );
     }
-    if (granularity === "chapter") {
-      return listItems.filter((item) => item.chapter_id !== null);
-    }
-    return listItems;
-  }, [listItems, granularity]);
+    return filtered;
+  }, [listItems, granularity, sortMode]);
 
+  const sortedChapterItems = useMemo(() => {
+    if (sortMode === "title") {
+      return [...chapterItems].sort((a, b) =>
+        zhNaturalCollator.compare(a.display_title, b.display_title),
+      );
+    }
+    return chapterItems;
+  }, [chapterItems, sortMode]);
+
+  const groupedListItems = useMemo(() => {
+    if (sortMode !== "group_by_work") return null;
+    const map = new Map<
+      number,
+      { workId: number; workTitle: string; items: PersonalListEntry[] }
+    >();
+    for (const entry of visibleListItems) {
+      const existing = map.get(entry.work_id);
+      if (existing) existing.items.push(entry);
+      else {
+        map.set(entry.work_id, {
+          workId: entry.work_id,
+          workTitle: entry.work_title,
+          items: [entry],
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      zhNaturalCollator.compare(a.workTitle, b.workTitle),
+    );
+  }, [visibleListItems, sortMode]);
+
+  const groupedChapterItems = useMemo(() => {
+    if (sortMode !== "group_by_work") return null;
+    const map = new Map<
+      number,
+      { workId: number; workTitle: string; items: ChapterItem[] }
+    >();
+    for (const ch of sortedChapterItems) {
+      const existing = map.get(ch.work_id);
+      if (existing) existing.items.push(ch);
+      else {
+        map.set(ch.work_id, {
+          workId: ch.work_id,
+          workTitle: ch.work_title,
+          items: [ch],
+        });
+      }
+    }
+    return Array.from(map.values()).sort((a, b) =>
+      zhNaturalCollator.compare(a.workTitle, b.workTitle),
+    );
+  }, [sortedChapterItems, sortMode]);
+
+  const orderedSelectableIds = useMemo(() => {
+    if (activeTab.kind === "list") {
+      if (groupedListItems) {
+        return groupedListItems.flatMap((g) => g.items.map((i) => i.id));
+      }
+      return visibleListItems.map((i) => i.id);
+    }
+    if (groupedChapterItems) {
+      return groupedChapterItems.flatMap((g) => g.items.map((c) => c.id));
+    }
+    return sortedChapterItems.map((c) => c.id);
+  }, [
+    activeTab.kind,
+    groupedListItems,
+    visibleListItems,
+    groupedChapterItems,
+    sortedChapterItems,
+  ]);
+
+  const parseNumericId = useCallback((raw: string) => {
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }, []);
+
+  const { gridStyle, densityToast } = useGridDensity({
+    scope: "lists",
+    containerRef: scrollRef,
+    defaultWidth: 158,
+    disabled: viewMode !== "grid",
+  });
+
+  const marquee = useMarqueeSelection<number>({
+    containerRef: scrollRef,
+    orderedIds: orderedSelectableIds,
+    parseId: parseNumericId,
+  });
+
+  // 切换标签页时退出多选
   useEffect(() => {
-    void loadContent();
-  }, [loadContent, refreshSignal]);
+    marquee.clearSelection();
+  }, [activeTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const currentList =
     activeTab.kind === "list"
-      ? lists.find((l) => l.id === activeTab.listId) ?? null
+      ? (lists.find((l) => l.id === activeTab.listId) ?? null)
       : null;
 
   const handleSaveEditor = async (e: React.FormEvent) => {
@@ -287,7 +477,11 @@ export function PersonalListsView({
         label: "移至其他清单…",
         icon: FolderInput,
         disabled: lists.length <= 1,
-        onSelect: () => setMovingItem(entry),
+        onSelect: () =>
+          setMovingItemIds({
+            sourceListId: entry.list_id,
+            itemIds: [entry.id],
+          }),
       },
       {
         type: "item",
@@ -326,7 +520,7 @@ export function PersonalListsView({
     {
       type: "item",
       id: "lists",
-      label: "加入个人清单…",
+      label: "加入清单…",
       icon: ListPlus,
       onSelect: () =>
         setPickerTarget({
@@ -347,7 +541,429 @@ export function PersonalListsView({
           .catch(() => {});
       },
     },
+    {
+      type: "item",
+      id: "read_toggle",
+      label: ch.is_read ? "标为未读" : "标为已读",
+      icon: ch.is_read ? Circle : CheckCircle2,
+      onSelect: () => {
+        const nextRead = !ch.is_read;
+        const targetPage = nextRead ? Math.max(0, ch.page_count - 1) : 0;
+        void updateChapterProgress(ch.id, targetPage, { isRead: nextRead })
+          .then(() => void loadContent())
+          .catch(() => {});
+      },
+    },
   ];
+
+  const renderEntryCard = (entry: PersonalListEntry) => {
+    const isChapter = entry.chapter_id !== null;
+    const coverSrc = isChapter
+      ? chapterCoverUrl(
+          entry.chapter_id!,
+          entry.chapter_updated_at ?? undefined,
+        )
+      : workCoverUrl(entry.work_id, entry.work_cover_version);
+    const title = isChapter
+      ? (entry.chapter_title ?? entry.work_title)
+      : entry.work_title;
+    const isSelected = marquee.selectedIds.has(entry.id);
+    const prog =
+      isChapter && entry.chapter_page_count
+        ? computeChapterProgressUi(
+            entry.chapter_read_page ?? 0,
+            entry.chapter_page_count,
+            Boolean(entry.chapter_is_read),
+            false,
+          )
+        : null;
+
+    return (
+      <article
+        key={entry.id}
+        data-selectable-card="true"
+        data-selectable-id={entry.id}
+        onClick={(e) => {
+          if (marquee.handleItemClick(e, entry.id)) return;
+          if (entry.chapter_id !== null) {
+            onOpenReader(
+              entry.chapter_id,
+              entry.chapter_is_read ? 0 : (entry.chapter_read_page ?? 0),
+            );
+          } else {
+            onOpenWork(entry.work_id);
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setEntryMenu({ x: e.clientX, y: e.clientY, entry });
+        }}
+        className={`group relative flex cursor-pointer flex-col rounded transition-all select-none ${
+          isSelected
+            ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+            : ""
+        }`}
+      >
+        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+          <CoverImage
+            src={coverSrc}
+            alt={title}
+            className={`h-full w-full transition-transform duration-300 group-hover:scale-[1.03] ${
+              entry.chapter_is_read ? "opacity-65" : ""
+            }`}
+          />
+
+          {marquee.selectionMode ? (
+            <div
+              className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
+                isSelected
+                  ? "border-primary bg-primary text-on-primary"
+                  : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+              }`}
+            >
+              {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
+            </div>
+          ) : (
+            !isChapter && (
+              <span className="absolute top-1 left-1 rounded bg-cover-badge-bg px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                作品
+              </span>
+            )
+          )}
+
+          {prog ? (
+            <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
+              {prog.readPages > 0
+                ? `${prog.readPages}/${prog.totalPages}`
+                : `${prog.totalPages}P`}
+            </div>
+          ) : (
+            <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg/85">
+              {formatDateShort(entry.added_at)}
+            </div>
+          )}
+
+          {prog && prog.percent > 0 && (
+            <div className="absolute right-0 bottom-0 left-0 h-1 bg-cover-badge-bg">
+              <div
+                className={`h-full ${
+                  entry.chapter_is_read ? "bg-tertiary" : "bg-primary"
+                }`}
+                style={{ width: `${prog.percent}%` }}
+              />
+            </div>
+          )}
+        </div>
+
+        <h3
+          title={title}
+          className="mt-1.5 line-clamp-2 min-h-[30px] px-0.5 text-[11px] leading-[15px] font-medium text-on-surface"
+        >
+          {title}
+        </h3>
+        {isChapter && entry.work_title !== title && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenWork(entry.work_id);
+            }}
+            title={`进入作品：${entry.work_title}`}
+            className="mt-0.5 truncate px-0.5 text-left text-[10px] text-on-surface-variant hover:text-primary cursor-pointer"
+          >
+            {entry.work_title}
+          </button>
+        )}
+        {entry.note && (
+          <div
+            title={entry.note}
+            className="mt-0.5 truncate px-0.5 text-[10px] text-primary/90"
+          >
+            {entry.note}
+          </div>
+        )}
+      </article>
+    );
+  };
+
+  const renderEntryRow = (entry: PersonalListEntry) => {
+    const isChapter = entry.chapter_id !== null;
+    const coverSrc = isChapter
+      ? chapterCoverUrl(
+          entry.chapter_id!,
+          entry.chapter_updated_at ?? undefined,
+        )
+      : workCoverUrl(entry.work_id, entry.work_cover_version);
+    const title = isChapter
+      ? (entry.chapter_title ?? entry.work_title)
+      : entry.work_title;
+    const isSelected = marquee.selectedIds.has(entry.id);
+
+    return (
+      <div
+        key={entry.id}
+        data-selectable-card="true"
+        data-selectable-id={entry.id}
+        onClick={(e) => {
+          if (marquee.handleItemClick(e, entry.id)) return;
+          if (entry.chapter_id !== null) {
+            onOpenReader(
+              entry.chapter_id,
+              entry.chapter_is_read ? 0 : (entry.chapter_read_page ?? 0),
+            );
+          } else {
+            onOpenWork(entry.work_id);
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setEntryMenu({ x: e.clientX, y: e.clientY, entry });
+        }}
+        className={`group flex cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
+          isSelected
+            ? "bg-secondary-container/65"
+            : "hover:bg-surface-container-high"
+        }`}
+      >
+        {marquee.selectionMode && (
+          <span
+            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+              isSelected
+                ? "border-primary bg-primary text-on-primary"
+                : "border-outline-variant"
+            }`}
+          >
+            {isSelected && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
+          </span>
+        )}
+        <CoverImage
+          src={coverSrc}
+          alt={title}
+          className="h-16 w-11 shrink-0 rounded-md"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-sm font-medium text-on-surface">
+              {title}
+            </span>
+            <span className="shrink-0 rounded bg-surface-container-highest px-1.5 py-0.5 text-[10px] text-on-surface-variant">
+              {isChapter ? "篇目" : "作品"}
+            </span>
+          </div>
+          {isChapter && entry.work_title !== title && (
+            <div className="mt-0.5 truncate text-xs text-on-surface-variant">
+              {entry.work_title}
+            </div>
+          )}
+          {entry.note && (
+            <div className="mt-1 truncate text-xs text-primary/90">
+              {entry.note}
+            </div>
+          )}
+        </div>
+        <span className="shrink-0 font-mono text-[11px] text-on-surface-variant">
+          {formatDateShort(entry.added_at)}
+        </span>
+      </div>
+    );
+  };
+
+  const renderChapterCard = (ch: ChapterItem) => {
+    const prog = computeChapterProgressUi(
+      ch.read_page,
+      ch.page_count,
+      ch.is_read,
+      Boolean(ch.last_read_at),
+    );
+    const ts =
+      activeTab.kind === "good_doujin"
+        ? ch.good_doujin_at
+        : (ch.marked_read_at ?? ch.last_read_at);
+    const isSelected = marquee.selectedIds.has(ch.id);
+
+    return (
+      <article
+        key={ch.id}
+        data-selectable-card="true"
+        data-selectable-id={ch.id}
+        onClick={(e) => {
+          if (marquee.handleItemClick(e, ch.id)) return;
+          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setChapterMenu({ x: e.clientX, y: e.clientY, chapter: ch });
+        }}
+        className={`group relative flex cursor-pointer flex-col rounded transition-all select-none ${
+          isSelected
+            ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+            : ""
+        }`}
+      >
+        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+          <CoverImage
+            src={chapterCoverUrl(ch.id, ch.cover_version)}
+            alt={ch.display_title}
+            className={`h-full w-full transition-transform duration-300 group-hover:scale-[1.03] ${
+              ch.is_read && activeTab.kind === "good_doujin" ? "opacity-75" : ""
+            }`}
+          />
+
+          {marquee.selectionMode ? (
+            <div
+              className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
+                isSelected
+                  ? "border-primary bg-primary text-on-primary"
+                  : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+              }`}
+            >
+              {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
+            </div>
+          ) : (
+            (ch.is_good_doujin || ch.is_read) && (
+              <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
+                {ch.is_read && (
+                  <CheckCircle2 className="h-3 w-3 text-tertiary" />
+                )}
+                {ch.is_good_doujin && (
+                  <Heart
+                    className="h-3 w-3 text-good-doujin"
+                    fill="currentColor"
+                  />
+                )}
+              </div>
+            )
+          )}
+
+          {prog && (
+            <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
+              {prog.readPages > 0 && !ch.is_read
+                ? `${prog.readPages}/${prog.totalPages}`
+                : `${prog.totalPages}P`}
+            </div>
+          )}
+
+          {ts && ts > 0 && (
+            <div className="absolute right-1 bottom-1.5 rounded bg-cover-badge-bg/85 px-1 py-0.5 font-mono text-[9px] text-cover-badge-fg/85">
+              {formatDateShort(ts)}
+            </div>
+          )}
+
+          {prog && prog.percent > 0 && (
+            <div className="absolute right-0 bottom-0 left-0 h-1 bg-cover-badge-bg">
+              <div
+                className={`h-full ${
+                  ch.is_read ? "bg-tertiary" : "bg-primary"
+                }`}
+                style={{ width: `${prog.percent}%` }}
+              />
+            </div>
+          )}
+        </div>
+
+        <h3
+          title={ch.display_title}
+          className="mt-1.5 line-clamp-2 min-h-[30px] px-0.5 text-[11px] leading-[15px] font-medium text-on-surface"
+        >
+          {ch.display_title}
+        </h3>
+        {ch.work_title !== ch.display_title && sortMode !== "group_by_work" && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenWork(ch.work_id);
+            }}
+            title={`进入作品：${ch.work_title}`}
+            className="mt-0.5 truncate px-0.5 text-left text-[10px] text-on-surface-variant hover:text-primary cursor-pointer"
+          >
+            {ch.work_title}
+          </button>
+        )}
+      </article>
+    );
+  };
+
+  const renderChapterRow = (ch: ChapterItem) => {
+    const prog = computeChapterProgressUi(
+      ch.read_page,
+      ch.page_count,
+      ch.is_read,
+      Boolean(ch.last_read_at),
+    );
+    const ts =
+      activeTab.kind === "good_doujin"
+        ? ch.good_doujin_at
+        : (ch.marked_read_at ?? ch.last_read_at);
+    const isSelected = marquee.selectedIds.has(ch.id);
+
+    return (
+      <div
+        key={ch.id}
+        data-selectable-card="true"
+        data-selectable-id={ch.id}
+        onClick={(e) => {
+          if (marquee.handleItemClick(e, ch.id)) return;
+          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setChapterMenu({ x: e.clientX, y: e.clientY, chapter: ch });
+        }}
+        className={`flex cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
+          isSelected
+            ? "bg-secondary-container/65"
+            : "hover:bg-surface-container-high"
+        }`}
+      >
+        {marquee.selectionMode && (
+          <span
+            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+              isSelected
+                ? "border-primary bg-primary text-on-primary"
+                : "border-outline-variant"
+            }`}
+          >
+            {isSelected && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
+          </span>
+        )}
+        <CoverImage
+          src={chapterCoverUrl(ch.id, ch.cover_version)}
+          alt={ch.display_title}
+          className="h-16 w-11 shrink-0 rounded-md"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="truncate text-sm font-medium text-on-surface">
+              {ch.display_title}
+            </span>
+            {ch.is_good_doujin && (
+              <Heart
+                className="h-3.5 w-3.5 shrink-0 text-good-doujin"
+                fill="currentColor"
+              />
+            )}
+            {ch.is_read && (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-tertiary" />
+            )}
+          </div>
+          {ch.work_title !== ch.display_title && (
+            <div className="mt-0.5 truncate text-xs text-on-surface-variant">
+              {ch.work_title}
+            </div>
+          )}
+          {prog && (
+            <div className="mt-1 font-mono text-[11px] text-on-surface-variant">
+              {prog.readPages} / {prog.totalPages} 页
+            </div>
+          )}
+        </div>
+        <span className="shrink-0 font-mono text-[11px] text-on-surface-variant">
+          {formatDateShort(ts)}
+        </span>
+      </div>
+    );
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -420,17 +1036,17 @@ export function PersonalListsView({
                 iconKey: "flag",
               })
             }
-            title="新建个人清单"
+            title="新建清单"
             className="ml-1 flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-surface-container text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
           >
             <Plus className="h-4 w-4" />
           </button>
         </div>
 
-        {/* 第二行：搜索 + 粒度筛选 + 清单管理操作 */}
+        {/* 第二行：搜索 + 粒度筛选 + 排序/分组 + 封面网格/列表切换 */}
         <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-container-low/70 px-5 py-2">
-          <div className="flex items-center gap-2">
-            <div className="relative w-64 max-w-full">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative w-60 max-w-full">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
               <input
                 type="text"
@@ -455,7 +1071,11 @@ export function PersonalListsView({
                 {(
                   [
                     { id: "all", label: "全部", count: granularityCounts.all },
-                    { id: "work", label: "作品", count: granularityCounts.work },
+                    {
+                      id: "work",
+                      label: "作品",
+                      count: granularityCounts.work,
+                    },
                     {
                       id: "chapter",
                       label: "篇目",
@@ -483,53 +1103,123 @@ export function PersonalListsView({
             )}
           </div>
 
-          {activeTab.kind === "good_doujin" && onRandomPick && (
-            <button
-              type="button"
-              onClick={() => onRandomPick({ pool: "good_doujin" })}
-              title="从好本子随机池开看"
-              className="flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 text-xs font-medium text-good-doujin transition-colors hover:bg-surface-container-highest"
-            >
-              <DiceHeartIcon className="h-4 w-4" />
-              <span>随机好本子</span>
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* 排序 / 按作品分组切换 */}
+            <div className="flex items-center gap-0.5 rounded-full bg-surface-container p-0.5 text-[11px]">
+              {(
+                [
+                  { id: "recent", label: "最近", icon: Clock },
+                  { id: "title", label: "标题", icon: ArrowDownAZ },
+                  { id: "group_by_work", label: "按作品分组", icon: Layers },
+                ] as const
+              ).map((opt) => {
+                const Icon = opt.icon;
+                const active = sortMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => updateSortMode(opt.id)}
+                    className={`flex h-6 cursor-pointer items-center gap-1 rounded-full px-2.5 font-medium transition-colors ${
+                      active
+                        ? "bg-secondary-container text-on-secondary-container"
+                        : "text-on-surface-variant hover:text-on-surface"
+                    }`}
+                  >
+                    <Icon className="h-3 w-3" />
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
+            </div>
 
-          {currentList && (
-            <div className="flex items-center gap-1">
+            {/* 封面网格 ↔ 列表切换 */}
+            <div className="flex items-center rounded-full bg-surface-container p-0.5">
               <button
                 type="button"
-                onClick={() =>
-                  setEditor({
-                    mode: "edit",
-                    listId: currentList.id,
-                    name: currentList.name,
-                    colorKey: currentList.color_key,
-                    iconKey: currentList.icon_key,
-                  })
-                }
-                title="编辑当前清单"
-                className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-3 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                onClick={() => updateViewMode("grid")}
+                title="高密度封面网格"
+                className={`flex h-6 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                  viewMode === "grid"
+                    ? "bg-secondary-container text-on-secondary-container"
+                    : "text-on-surface-variant hover:text-on-surface"
+                }`}
               >
-                <Edit3 className="h-3 w-3" />
-                编辑
+                <LayoutGrid className="h-3.5 w-3.5" />
               </button>
-              {currentList.slug !== "default_marks" && (
+              <button
+                type="button"
+                onClick={() => updateViewMode("list")}
+                title="列表视图"
+                className={`flex h-6 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                  viewMode === "list"
+                    ? "bg-secondary-container text-on-secondary-container"
+                    : "text-on-surface-variant hover:text-on-surface"
+                }`}
+              >
+                <List className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {activeTab.kind === "good_doujin" && onRandomPick && (
+              <button
+                type="button"
+                onClick={() => onRandomPick({ pool: "good_doujin" })}
+                title="从好本子随机池开看"
+                className="flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 text-xs font-medium text-good-doujin transition-colors hover:bg-surface-container-highest"
+              >
+                <DiceHeartIcon className="h-4 w-4" />
+                <span>随机好本子</span>
+              </button>
+            )}
+
+            {currentList && (
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  onClick={() => setDeletingList(currentList)}
-                  title="删除清单"
-                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-error-container hover:text-on-error-container"
+                  onClick={() =>
+                    setEditor({
+                      mode: "edit",
+                      listId: currentList.id,
+                      name: currentList.name,
+                      colorKey: currentList.color_key,
+                      iconKey: currentList.icon_key,
+                    })
+                  }
+                  title="编辑当前清单"
+                  className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-3 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  <Edit3 className="h-3 w-3" />
+                  编辑
                 </button>
-              )}
-            </div>
-          )}
+                {currentList.slug !== "default_marks" && (
+                  <button
+                    type="button"
+                    onClick={() => setDeletingList(currentList)}
+                    title="删除清单"
+                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-error-container hover:text-on-error-container"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
+
+            <span className="pl-1 font-mono text-xs text-on-surface-variant">
+              {activeTab.kind === "list"
+                ? visibleListItems.length
+                : sortedChapterItems.length}
+            </span>
+          </div>
         </div>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-6">
+      {/* 主内容画廊（支持空白区框选 + Ctrl+滚轮密度缩放） */}
+      <div
+        ref={scrollRef}
+        onPointerDown={marquee.onContainerPointerDown}
+        className="min-h-0 flex-1 overflow-y-auto p-5"
+      >
         {loading ? (
           <div className="flex h-64 items-center justify-center text-xs text-on-surface-variant">
             加载中…
@@ -539,142 +1229,261 @@ export function PersonalListsView({
             <div className="flex h-64 items-center justify-center text-xs text-on-surface-variant">
               当前清单暂无条目
             </div>
-          ) : (
-            <div className="mx-auto flex max-w-4xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
-              {visibleListItems.map((entry) => {
-                const isChapter = entry.chapter_id !== null;
-                const coverSrc = isChapter
-                  ? chapterCoverUrl(
-                      entry.chapter_id!,
-                      entry.chapter_updated_at ?? undefined,
-                    )
-                  : workCoverUrl(entry.work_id, entry.work_cover_version);
-                const title = isChapter
-                  ? (entry.chapter_title ?? entry.work_title)
-                  : entry.work_title;
-                return (
-                  <div
-                    key={entry.id}
-                    onClick={() => {
-                      if (entry.chapter_id !== null) {
-                        onOpenReader(
-                          entry.chapter_id,
-                          entry.chapter_is_read
-                            ? 0
-                            : (entry.chapter_read_page ?? 0),
-                        );
-                      } else {
-                        onOpenWork(entry.work_id);
-                      }
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setEntryMenu({ x: e.clientX, y: e.clientY, entry });
-                    }}
-                    className="group flex cursor-pointer items-center gap-4 px-4 py-3 transition-colors hover:bg-surface-container-high"
+          ) : groupedListItems ? (
+            <div className="flex flex-col gap-6">
+              {groupedListItems.map((group) => (
+                <section key={group.workId} className="flex flex-col gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onOpenWork(group.workId)}
+                    className="group flex w-fit cursor-pointer items-center gap-1.5 rounded-full px-1.5 py-0.5 text-left transition-colors hover:bg-surface-container-high"
                   >
-                    <CoverImage
-                      src={coverSrc}
-                      alt={title}
-                      className="h-16 w-11 shrink-0 rounded-md"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-sm font-medium text-on-surface">
-                          {title}
-                        </span>
-                        <span className="shrink-0 rounded bg-surface-container-highest px-1.5 py-0.5 text-[10px] text-on-surface-variant">
-                          {isChapter ? "篇目" : "作品"}
-                        </span>
-                      </div>
-                      {isChapter && entry.work_title !== title && (
-                        <div className="mt-0.5 truncate text-xs text-on-surface-variant">
-                          {entry.work_title}
-                        </div>
-                      )}
-                      {entry.note && (
-                        <div className="mt-1 truncate text-xs text-primary/90">
-                          {entry.note}
-                        </div>
-                      )}
-                    </div>
-                    <span className="shrink-0 font-mono text-[11px] text-on-surface-variant">
-                      {formatDateShort(entry.added_at)}
+                    <h2 className="text-xs font-semibold text-on-surface group-hover:text-primary">
+                      {group.workTitle}
+                    </h2>
+                    <span className="font-mono text-[11px] text-on-surface-variant">
+                      {group.items.length}
                     </span>
-                  </div>
-                );
-              })}
+                    <ChevronRight className="h-3.5 w-3.5 text-on-surface-variant group-hover:text-primary" />
+                  </button>
+
+                  {viewMode === "grid" ? (
+                    <div className="grid gap-3" style={gridStyle}>
+                      {group.items.map(renderEntryCard)}
+                    </div>
+                  ) : (
+                    <div className="flex flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
+                      {group.items.map(renderEntryRow)}
+                    </div>
+                  )}
+                </section>
+              ))}
+            </div>
+          ) : viewMode === "grid" ? (
+            <div className="grid gap-3" style={gridStyle}>
+              {visibleListItems.map(renderEntryCard)}
+            </div>
+          ) : (
+            <div className="mx-auto flex max-w-5xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
+              {visibleListItems.map(renderEntryRow)}
             </div>
           )
-        ) : chapterItems.length === 0 ? (
+        ) : sortedChapterItems.length === 0 ? (
           <div className="flex h-64 items-center justify-center text-xs text-on-surface-variant">
-            {activeTab.kind === "good_doujin" ? "还没有好本子" : "暂无已读完记录"}
+            {activeTab.kind === "good_doujin"
+              ? "还没有好本子"
+              : "暂无已读完记录"}
+          </div>
+        ) : groupedChapterItems ? (
+          <div className="flex flex-col gap-6">
+            {groupedChapterItems.map((group) => (
+              <section key={group.workId} className="flex flex-col gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => onOpenWork(group.workId)}
+                  className="group flex w-fit cursor-pointer items-center gap-1.5 rounded-full px-1.5 py-0.5 text-left transition-colors hover:bg-surface-container-high"
+                >
+                  <h2 className="text-xs font-semibold text-on-surface group-hover:text-primary">
+                    {group.workTitle}
+                  </h2>
+                  <span className="font-mono text-[11px] text-on-surface-variant">
+                    {group.items.length} 篇
+                  </span>
+                  <ChevronRight className="h-3.5 w-3.5 text-on-surface-variant group-hover:text-primary" />
+                </button>
+
+                {viewMode === "grid" ? (
+                  <div className="grid gap-3" style={gridStyle}>
+                    {group.items.map(renderChapterCard)}
+                  </div>
+                ) : (
+                  <div className="flex flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
+                    {group.items.map(renderChapterRow)}
+                  </div>
+                )}
+              </section>
+            ))}
+          </div>
+        ) : viewMode === "grid" ? (
+          <div className="grid gap-3" style={gridStyle}>
+            {sortedChapterItems.map(renderChapterCard)}
           </div>
         ) : (
-          <div className="mx-auto flex max-w-4xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
-            {chapterItems.map((ch) => {
-              const prog = computeChapterProgressUi(
-                ch.read_page,
-                ch.page_count,
-                ch.is_read,
-                Boolean(ch.last_read_at),
-              );
-              const ts =
-                activeTab.kind === "good_doujin"
-                  ? ch.good_doujin_at
-                  : (ch.marked_read_at ?? ch.last_read_at);
-              return (
-                <div
-                  key={ch.id}
-                  onClick={() =>
-                    onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page)
-                  }
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setChapterMenu({ x: e.clientX, y: e.clientY, chapter: ch });
-                  }}
-                  className="flex cursor-pointer items-center gap-4 px-4 py-3 transition-colors hover:bg-surface-container-high"
-                >
-                  <CoverImage
-                    src={chapterCoverUrl(ch.id, ch.cover_version)}
-                    alt={ch.display_title}
-                    className="h-16 w-11 shrink-0 rounded-md"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-sm font-medium text-on-surface">
-                        {ch.display_title}
-                      </span>
-                      {ch.is_good_doujin && (
-                        <Heart
-                          className="h-3.5 w-3.5 shrink-0 text-good-doujin"
-                          fill="currentColor"
-                        />
-                      )}
-                      {ch.is_read && (
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-tertiary" />
-                      )}
-                    </div>
-                    {ch.work_title !== ch.display_title && (
-                      <div className="mt-0.5 truncate text-xs text-on-surface-variant">
-                        {ch.work_title}
-                      </div>
-                    )}
-                    {prog && (
-                      <div className="mt-1 font-mono text-[11px] text-on-surface-variant">
-                        {prog.readPages} / {prog.totalPages} 页
-                      </div>
-                    )}
-                  </div>
-                  <span className="shrink-0 font-mono text-[11px] text-on-surface-variant">
-                    {formatDateShort(ts)}
-                  </span>
-                </div>
-              );
-            })}
+          <div className="mx-auto flex max-w-5xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
+            {sortedChapterItems.map(renderChapterRow)}
           </div>
         )}
       </div>
+
+      {/* 框选矩形遮罩 */}
+      <MarqueeOverlay rect={marquee.marqueeRect} />
+
+      {/* Ctrl+滚轮 密度缩放轻提示 */}
+      {densityToast && (
+        <div className="pointer-events-none fixed right-6 bottom-6 z-50 rounded-full bg-surface-container-highest/95 px-3.5 py-1.5 font-mono text-xs text-on-surface shadow-lg">
+          {densityToast}
+        </div>
+      )}
+
+      {/* 清单页多选底部悬浮工具条 */}
+      {marquee.selectionMode && (
+        <div
+          data-no-marquee="true"
+          className="fixed bottom-5 left-1/2 z-40 flex max-w-[94vw] -translate-x-1/2 flex-wrap items-center gap-1.5 rounded-full border border-outline-variant/60 bg-surface-container-high/96 px-3 py-2 text-xs shadow-2xl backdrop-blur-md"
+        >
+          <span className="px-2 font-mono font-semibold text-primary">
+            已选 {marquee.selectedCount} 项
+          </span>
+          <button
+            type="button"
+            onClick={marquee.selectAll}
+            className="cursor-pointer rounded-full px-2.5 py-1 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+          >
+            全选
+          </button>
+          <button
+            type="button"
+            onClick={marquee.invertSelection}
+            className="cursor-pointer rounded-full px-2.5 py-1 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+          >
+            反选
+          </button>
+
+          <div className="mx-0.5 h-4 w-px bg-outline-variant/50" />
+
+          {activeTab.kind === "list" ? (
+            <>
+              {lists.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setMovingItemIds({
+                      sourceListId: activeTab.listId,
+                      itemIds: Array.from(marquee.selectedIds),
+                    })
+                  }
+                  className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
+                >
+                  <FolderInput className="h-3.5 w-3.5" />
+                  移至其他清单
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const ids = Array.from(marquee.selectedIds);
+                  void removePersonalListItems(ids)
+                    .then(() => {
+                      marquee.clearSelection();
+                      onNotify(`已移出 ${ids.length} 项`);
+                      void loadLists();
+                      void loadContent();
+                    })
+                    .catch(() => {});
+                }}
+                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-error hover:bg-error-container hover:text-on-error-container"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                移出清单
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  setPickerTarget({
+                    kind: "batch_chapters",
+                    chapterIds: Array.from(marquee.selectedIds),
+                    title: `已选 ${marquee.selectedCount} 篇`,
+                  })
+                }
+                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
+              >
+                <ListPlus className="h-3.5 w-3.5" />
+                加入清单
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const ids = Array.from(marquee.selectedIds);
+                  const removing = activeTab.kind === "good_doujin";
+                  void batchChapters({
+                    chapter_ids: ids,
+                    action: "set_good_doujin",
+                    active: !removing,
+                  })
+                    .then(() => {
+                      marquee.clearSelection();
+                      onNotify(
+                        removing
+                          ? `已将 ${ids.length} 篇移出好本子`
+                          : `已将 ${ids.length} 篇加入好本子`,
+                      );
+                      void loadContent();
+                    })
+                    .catch(() => {});
+                }}
+                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-good-doujin hover:bg-surface-container-highest"
+              >
+                <Heart
+                  className="h-3.5 w-3.5"
+                  fill={
+                    activeTab.kind === "good_doujin" ? "none" : "currentColor"
+                  }
+                />
+                {activeTab.kind === "good_doujin" ? "移出好本子" : "标为好本子"}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const ids = Array.from(marquee.selectedIds);
+                  const markRead = activeTab.kind !== "read_review";
+                  void batchChapters({
+                    chapter_ids: ids,
+                    action: "set_read_state",
+                    is_read: markRead,
+                  })
+                    .then(() => {
+                      marquee.clearSelection();
+                      onNotify(
+                        markRead
+                          ? `已将 ${ids.length} 篇标为已读`
+                          : `已将 ${ids.length} 篇标为未读`,
+                      );
+                      void loadContent();
+                    })
+                    .catch(() => {});
+                }}
+                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
+              >
+                {activeTab.kind === "read_review" ? (
+                  <>
+                    <Circle className="h-3.5 w-3.5" />
+                    撤回未读
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />
+                    标为已读
+                  </>
+                )}
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={marquee.clearSelection}
+            title="退出多选 (Esc)"
+            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {/* 新建/编辑清单弹窗 */}
       {editor && (
@@ -689,7 +1498,7 @@ export function PersonalListsView({
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-on-surface">
-                {editor.mode === "create" ? "新建个人清单" : "编辑清单"}
+                {editor.mode === "create" ? "新建清单" : "编辑清单"}
               </h3>
               <button
                 type="button"
@@ -719,9 +1528,7 @@ export function PersonalListsView({
                       key={c.key}
                       type="button"
                       title={c.label}
-                      onClick={() =>
-                        setEditor({ ...editor, colorKey: c.key })
-                      }
+                      onClick={() => setEditor({ ...editor, colorKey: c.key })}
                       className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-transform ${
                         selected
                           ? `ring-2 ring-offset-2 ring-offset-surface-container-high ${c.ringClass} scale-105`
@@ -780,10 +1587,10 @@ export function PersonalListsView({
         </div>
       )}
 
-      {/* 移动条目至其他清单 */}
-      {movingItem && (
+      {/* 移动条目至其他清单（支持单条与批量） */}
+      {movingItemIds && (
         <div
-          onClick={() => setMovingItem(null)}
+          onClick={() => setMovingItemIds(null)}
           className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
         >
           <div
@@ -791,11 +1598,11 @@ export function PersonalListsView({
             className="flex w-full max-w-xs flex-col gap-2 rounded-2xl border border-outline-variant/60 bg-surface-container-high p-5 shadow-2xl"
           >
             <h3 className="text-sm font-semibold text-on-surface">
-              移至其他清单
+              移至其他清单（{movingItemIds.itemIds.length} 项）
             </h3>
             <div className="mt-1 flex flex-col gap-1.5">
               {lists
-                .filter((l) => l.id !== movingItem.list_id)
+                .filter((l) => l.id !== movingItemIds.sourceListId)
                 .map((l) => {
                   const color = getPersonalListColor(l.color_key);
                   const Icon = getPersonalListIcon(l.icon_key);
@@ -804,10 +1611,14 @@ export function PersonalListsView({
                       key={l.id}
                       type="button"
                       onClick={() => {
-                        const target = movingItem;
-                        setMovingItem(null);
-                        void movePersonalListItems([target.id], l.id)
+                        const payload = movingItemIds;
+                        setMovingItemIds(null);
+                        void movePersonalListItems(payload.itemIds, l.id)
                           .then(() => {
+                            marquee.clearSelection();
+                            onNotify(
+                              `已移至「${l.name}」（${payload.itemIds.length} 项）`,
+                            );
                             void loadLists();
                             void loadContent();
                           })
@@ -866,7 +1677,9 @@ export function PersonalListsView({
         <PersonalListPickerModal
           target={pickerTarget}
           onSaved={() => {
+            const wasBatch = pickerTarget.kind === "batch_chapters";
             setPickerTarget(null);
+            if (wasBatch) marquee.clearSelection();
             void loadLists();
             void loadContent();
           }}

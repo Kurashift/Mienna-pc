@@ -47,6 +47,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0007_parity_covers_and_sort",
         sql: include_str!("../../migrations/0007_parity_covers_and_sort.sql"),
     },
+    Migration {
+        version: 8,
+        name: "0008_chapter_order_and_display_prefs",
+        sql: include_str!("../../migrations/0008_chapter_order_and_display_prefs.sql"),
+    },
 ];
 
 fn now_unix_ms() -> i64 {

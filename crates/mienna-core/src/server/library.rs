@@ -8,10 +8,13 @@ use serde::Deserialize;
 
 use crate::{
     db::queries::{
-        self, AuthorGroupItem, ChapterItem, ChaptersListResponse, DirectoryTreeResponse,
-        HiddenWorkItem, WorkDetailResponse, WorkPatchRequest, WorksListResponse, WorksQuery,
+        self, AuthorGroupItem, BatchChaptersRequest, BatchMutationResponse, BatchWorksRequest,
+        ChapterItem, ChaptersListResponse, DirectoryTreeResponse, HiddenWorkItem,
+        ReorderWorkChaptersRequest, WorkDetailResponse, WorkPatchRequest, WorksListResponse,
+        WorksQuery,
     },
     error::CoreResult,
+    library_ops,
     server::AppState,
 };
 
@@ -242,4 +245,77 @@ pub async fn set_chapter_flag_handler(
     })
     .await??;
     Ok(Json(item))
+}
+
+pub async fn reorder_work_chapters_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    Json(req): Json<ReorderWorkChaptersRequest>,
+) -> CoreResult<Json<WorkDetailResponse>> {
+    let db = state.db.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let mut conn = db.get_conn()?;
+        queries::reorder_work_chapters(&mut conn, work_id, &req.chapter_ids)
+    })
+    .await??;
+    Ok(Json(detail))
+}
+
+pub async fn reset_work_chapter_order_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+) -> CoreResult<Json<WorkDetailResponse>> {
+    let db = state.db.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let mut conn = db.get_conn()?;
+        queries::reset_work_chapter_order(&mut conn, work_id)
+    })
+    .await??;
+    Ok(Json(detail))
+}
+
+pub async fn batch_works_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BatchWorksRequest>,
+) -> CoreResult<Json<BatchMutationResponse>> {
+    let db = state.db.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        if req.action == "trash" {
+            let mut affected = 0usize;
+            for wid in req.work_ids {
+                if library_ops::trash_work(&db, wid).is_ok() {
+                    affected += 1;
+                }
+            }
+            Ok(BatchMutationResponse { affected })
+        } else {
+            let mut conn = db.get_conn()?;
+            queries::batch_update_works(&mut conn, &req)
+        }
+    })
+    .await??;
+    Ok(Json(resp))
+}
+
+pub async fn batch_chapters_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BatchChaptersRequest>,
+) -> CoreResult<Json<BatchMutationResponse>> {
+    let db = state.db.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        if req.action == "trash" {
+            let mut affected = 0usize;
+            for cid in req.chapter_ids {
+                if library_ops::trash_chapter(&db, cid).is_ok() {
+                    affected += 1;
+                }
+            }
+            Ok(BatchMutationResponse { affected })
+        } else {
+            let mut conn = db.get_conn()?;
+            queries::batch_update_chapters(&mut conn, &req)
+        }
+    })
+    .await??;
+    Ok(Json(resp))
 }

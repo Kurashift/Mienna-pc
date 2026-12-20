@@ -29,7 +29,6 @@ import {
   fetchWorkPersonalLists,
   openChapter,
   patchWork,
-  setChapterFlag,
   setChapterGoodDoujin,
   setChapterPageAsCover,
   toggleAppFullscreen,
@@ -103,12 +102,16 @@ const BG_STORAGE_KEY = "mienna.reader.bg";
 const CROP_STORAGE_KEY = "mienna.reader.autoCrop";
 const GAP_STORAGE_KEY = "mienna.reader.spreadGapPx";
 const LOOP_LOCAL_CHAPTERS_KEY = "mienna.reader.loopLocalChapters";
+const CORNER_PAGE_NUMBER_KEY = "mienna.reader.showCornerPageNumber";
+const BOTTOM_PROGRESS_LINE_KEY = "mienna.reader.showBottomProgressLine";
 
-function loadLoopLocalChapters(): boolean {
+function loadBoolPref(key: string, defaultValue: boolean): boolean {
   try {
-    return localStorage.getItem(LOOP_LOCAL_CHAPTERS_KEY) !== "0";
+    const raw = localStorage.getItem(key);
+    if (raw === null) return defaultValue;
+    return raw !== "0";
   } catch {
-    return true;
+    return defaultValue;
   }
 }
 
@@ -153,13 +156,18 @@ export function ReaderView({
   );
   const [spreadGapPx, setSpreadGapPx] = useState<SpreadGapPx>(loadSpreadGap);
 
-  // 当前篇目好本子 / 标记 / 个人清单状态
+  // 当前篇目好本子 / 清单状态（顶栏已去掉重复的旗子标记按钮）
   const [isGoodDoujin, setIsGoodDoujin] = useState(false);
-  const [isFlagged, setIsFlagged] = useState(false);
   const [inPersonalLists, setInPersonalLists] = useState(false);
   const [workChapters, setWorkChapters] = useState<ChapterItem[]>([]);
-  const [loopLocalChapters, setLoopLocalChapters] = useState<boolean>(
-    loadLoopLocalChapters,
+  const [loopLocalChapters, setLoopLocalChapters] = useState<boolean>(() =>
+    loadBoolPref(LOOP_LOCAL_CHAPTERS_KEY, true),
+  );
+  const [showCornerPageNumber, setShowCornerPageNumber] = useState<boolean>(
+    () => loadBoolPref(CORNER_PAGE_NUMBER_KEY, true),
+  );
+  const [showBottomProgressLine, setShowBottomProgressLine] = useState<boolean>(
+    () => loadBoolPref(BOTTOM_PROGRESS_LINE_KEY, true),
   );
 
   const [currentPage, setCurrentPage] = useState<number>(initialPage ?? 0);
@@ -316,7 +324,6 @@ export function ReaderView({
         setMode(res.work_reading_mode || "smart_spread");
         setSpreadOffset(res.work_spread_offset);
         setIsGoodDoujin(res.chapter.is_good_doujin);
-        setIsFlagged(res.chapter.is_flagged);
         setInPersonalLists(Boolean(res.in_personal_lists));
         setWorkChapters(res.work_chapters);
 
@@ -700,21 +707,6 @@ export function ReaderView({
     }
   }, [payload, isGoodDoujin, showToast]);
 
-  const handleToggleFlag = useCallback(async () => {
-    if (!payload) return;
-    const next = !isFlagged;
-    setIsFlagged(next);
-    try {
-      const updated = await setChapterFlag(payload.chapter.id, next);
-      setWorkChapters((prev) =>
-        prev.map((c) => (c.id === updated.id ? updated : c)),
-      );
-      showToast(next ? "已标记" : "已取消标记");
-    } catch {
-      setIsFlagged(!next);
-    }
-  }, [payload, isFlagged, showToast]);
-
   // 键盘快捷键（保留完整效率，界面不写冗余提示字）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -834,7 +826,8 @@ export function ReaderView({
         void handleToggleGoodDoujin();
       } else if (matchesShortcut(e, shortcuts.toggleFlag)) {
         e.preventDefault();
-        void handleToggleFlag();
+        setSettingsOpen(false);
+        setListPickerOpen(true);
       } else if (matchesShortcut(e, shortcuts.randomFiltered)) {
         e.preventDefault();
         handleTriggerRandom("filtered");
@@ -875,7 +868,6 @@ export function ReaderView({
     cycleMode,
     handleSwitchEpisode,
     handleToggleGoodDoujin,
-    handleToggleFlag,
     handleCloseSafely,
     handleTriggerRandom,
     handleTriggerRandomBack,
@@ -1059,6 +1051,24 @@ export function ReaderView({
     }
   };
 
+  const updateShowCornerPageNumber = (next: boolean) => {
+    setShowCornerPageNumber(next);
+    try {
+      localStorage.setItem(CORNER_PAGE_NUMBER_KEY, next ? "1" : "0");
+    } catch {
+      // 忽略
+    }
+  };
+
+  const updateShowBottomProgressLine = (next: boolean) => {
+    setShowBottomProgressLine(next);
+    try {
+      localStorage.setItem(BOTTOM_PROGRESS_LINE_KEY, next ? "1" : "0");
+    } catch {
+      // 忽略
+    }
+  };
+
   const visibleSpreadPages =
     mode === "smart_spread" && activeSpread
       ? visualOrderForSpread(activeSpread, direction)
@@ -1126,7 +1136,7 @@ export function ReaderView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {/* 当前篇好本子 / 快捷标记 / 个人清单（带已收录指示点） */}
+          {/* 当前篇好本子 / 清单（已移除重复的旗子标记按钮，保持顶栏简洁） */}
           <button
             type="button"
             onClick={() => void handleToggleGoodDoujin()}
@@ -1143,22 +1153,6 @@ export function ReaderView({
             />
           </button>
 
-          <button
-            type="button"
-            onClick={() => void handleToggleFlag()}
-            title={`${isFlagged ? "取消标记" : "添加标记"} (${formatShortcutLabel(shortcuts.toggleFlag)})`}
-            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
-              isFlagged
-                ? "text-flag"
-                : "text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
-            }`}
-          >
-            <Flag
-              className="h-3.5 w-3.5"
-              fill={isFlagged ? "currentColor" : "none"}
-            />
-          </button>
-
           {payload && (
             <button
               type="button"
@@ -1166,7 +1160,7 @@ export function ReaderView({
                 setSettingsOpen(false);
                 setListPickerOpen(true);
               }}
-              title={inPersonalLists ? "已加入个人清单（点击管理）" : "加入个人清单…"}
+              title={inPersonalLists ? "已加入清单（点击管理）" : "加入清单…"}
               className={`relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-surface-container-high ${
                 inPersonalLists
                   ? "text-primary"
@@ -1446,6 +1440,40 @@ export function ReaderView({
               }`}
             >
               {loopLocalChapters ? "开" : "关"}
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <span className="text-on-surface-variant">右下角常驻页码</span>
+            <button
+              type="button"
+              onClick={() =>
+                updateShowCornerPageNumber(!showCornerPageNumber)
+              }
+              className={`cursor-pointer rounded-full px-3 py-1 font-medium transition-colors ${
+                showCornerPageNumber
+                  ? "bg-primary text-on-primary"
+                  : "bg-surface-container text-on-surface-variant"
+              }`}
+            >
+              {showCornerPageNumber ? "开" : "关"}
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between">
+            <span className="text-on-surface-variant">底部 2px 进度细线</span>
+            <button
+              type="button"
+              onClick={() =>
+                updateShowBottomProgressLine(!showBottomProgressLine)
+              }
+              className={`cursor-pointer rounded-full px-3 py-1 font-medium transition-colors ${
+                showBottomProgressLine
+                  ? "bg-primary text-on-primary"
+                  : "bg-surface-container text-on-surface-variant"
+              }`}
+            >
+              {showBottomProgressLine ? "开" : "关"}
             </button>
           </div>
 
@@ -1860,6 +1888,53 @@ export function ReaderView({
         </div>
       )}
 
+      {/* HUD 隐藏时的 Mihon 同款右下角常驻页码 + 底部 2px 进度细线（自然落位横屏边缘，不遮图） */}
+      {!loading &&
+        !error &&
+        payload &&
+        pages.length > 0 &&
+        !hudVisible &&
+        !overviewOpen &&
+        !episodesOpen && (
+          <>
+            {showCornerPageNumber && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setHudVisible(true);
+                }}
+                title="点击唤出阅读控制栏"
+                className="fixed right-4 bottom-3 z-20 cursor-pointer rounded-md px-1.5 py-0.5 font-mono text-xs font-bold tracking-wider text-cover-badge-fg/85 transition-opacity hover:text-cover-badge-fg [text-shadow:0_1px_3px_var(--color-reader-black),0_0_2px_var(--color-reader-black)]"
+              >
+                {mode === "smart_spread" && activeSpread
+                  ? `${formatSpreadLabel(activeSpread)} / ${pages.length}`
+                  : `${currentPage + 1} / ${pages.length}`}
+              </button>
+            )}
+
+            {showBottomProgressLine && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none fixed inset-x-0 bottom-0 z-20 h-[2px] bg-surface-container-highest/30"
+              >
+                <div
+                  className="h-full bg-primary/75 transition-[width] duration-150"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.max(
+                        0,
+                        ((reportedPage + 1) / Math.max(1, pages.length)) * 100,
+                      ),
+                    ).toFixed(2)}%`,
+                  }}
+                />
+              </div>
+            )}
+          </>
+        )}
+
       {/* 极简底栏：独立缩略页纯图标 + 细进度条 + 页码数字，零多余文字与拥挤控件 */}
       {payload && pages.length > 0 && (
         <footer
@@ -1965,7 +2040,7 @@ export function ReaderView({
           }}
           onSaved={() => {
             setListPickerOpen(false);
-            showToast("已更新个人清单");
+            showToast("已更新清单");
             void Promise.all([
               fetchChapterPersonalLists(payload.chapter.id),
               fetchWorkPersonalLists(payload.chapter.work_id),

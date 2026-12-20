@@ -21,7 +21,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{header, HeaderValue, Method},
     middleware,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Router,
 };
 use tokio::{net::TcpListener, sync::oneshot};
@@ -157,12 +157,23 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
     Router::new()
         // 书库浏览、同源筛选、标记与标签/合集查看
         .route("/works", get(library::list_works_handler))
+        .route("/works/batch", post(library::batch_works_handler))
         .route("/works/hidden", get(library::list_hidden_works_handler))
         .route(
             "/works/{id}",
             get(library::get_work_detail_handler).patch(library::patch_work_handler),
         )
         .route("/works/{id}/chapters", get(library::list_work_chapters_handler))
+        .route(
+            "/works/{id}/chapters/reorder",
+            put(library::reorder_work_chapters_handler)
+                .delete(library::reset_work_chapter_order_handler),
+        )
+        .route(
+            "/works/{id}/cover/upload",
+            post(reader::upload_work_cover_handler).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/works/{id}/cover", delete(reader::reset_work_cover_handler))
         .route(
             "/works/{id}/read-state",
             post(library::set_work_read_state_handler),
@@ -174,6 +185,7 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
         .route("/works/{id}/flag", post(library::set_work_flag_handler))
         .route("/works/{id}/hide", post(library::set_work_hidden_handler))
         .route("/chapters", get(library::list_chapters_handler))
+        .route("/chapters/batch", post(library::batch_chapters_handler))
         .route("/chapters/{id}", patch(organize::patch_chapter_handler))
         .route(
             "/chapters/{id}/good-doujin",
@@ -255,7 +267,15 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
         )
         .route("/chapters/{id}/open", post(reader::open_chapter_handler))
         .route("/chapters/{id}/progress", post(reader::update_progress_handler))
-        .route("/chapters/{id}/cover", post(reader::set_cover_handler))
+        .route(
+            "/chapters/{id}/cover",
+            post(reader::set_cover_handler).delete(reader::reset_chapter_cover_handler),
+        )
+        .route(
+            "/chapters/{id}/cover/upload",
+            post(reader::upload_chapter_cover_handler)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/covers/{work_id}", get(reader::get_work_cover_handler))
         .route("/covers/works/{work_id}", get(reader::get_work_cover_handler))
         .route(
@@ -614,7 +634,7 @@ mod tests {
         assert_eq!(json["database"]["connected"], true);
         assert_eq!(json["database"]["journal_mode"], "wal");
         assert_eq!(json["database"]["foreign_keys"], true);
-        assert_eq!(json["database"]["schema_version"], 7);
+        assert_eq!(json["database"]["schema_version"], 8);
     }
 
     #[tokio::test]

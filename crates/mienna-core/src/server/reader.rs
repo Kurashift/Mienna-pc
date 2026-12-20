@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -397,6 +398,183 @@ pub async fn set_cover_handler(
     })
     .await??;
 
+    Ok(Json(result))
+}
+
+fn resolve_uploaded_cover_bytes(body: &[u8]) -> CoreResult<Vec<u8>> {
+    if body.is_empty() {
+        return Err(CoreError::InvalidInput("封面图片内容为空".to_string()));
+    }
+    // 允许本机桌面端拖放文件时直接传入 {"file_path":"..."}（避免 Tauri 原生拖放无法读取 WebView File 对象）
+    if body.first() == Some(&b'{') {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+            if let Some(fp) = val.get("file_path").and_then(|v| v.as_str()) {
+                let p = std::path::PathBuf::from(fp.trim());
+                if !p.exists() || !p.is_file() {
+                    return Err(CoreError::NotFound(format!("图片文件不存在: {}", p.display())));
+                }
+                let meta = std::fs::metadata(&p)?;
+                if meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+                    return Err(CoreError::InvalidInput(
+                        "封面图片大小需在 1B 至 32MB 之间".to_string(),
+                    ));
+                }
+                return Ok(std::fs::read(&p)?);
+            }
+        }
+    }
+    Ok(body.to_vec())
+}
+
+/// 桌面端直接上传/拖拽本地图片替换作品主封面（自动转码为轻量 WebP 并写入跨端同步寻址池）。
+pub async fn upload_work_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    body: Bytes,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let result = tokio::task::spawn_blocking(move || {
+        let raw_bytes = resolve_uploaded_cover_bytes(&body)?;
+        let webp = encode_thumbnail_webp(&raw_bytes, 480, 720)?;
+        let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
+        let now = now_unix_ms();
+        let conn = st.db.get_conn()?;
+        let affected = conn.execute(
+            "UPDATE works
+             SET custom_cover_hash = ?1,
+                 custom_cover_path = NULL,
+                 cover_source_chapter_rel = NULL,
+                 cover_source_page_index = NULL,
+                 custom_cover_updated_at = ?2,
+                 updated_at = ?2
+             WHERE id = ?3 AND deleted_at IS NULL",
+            rusqlite::params![&hash, now, work_id],
+        )?;
+        if affected == 0 {
+            return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+        }
+        st.sync.mark_dirty();
+        Ok::<_, CoreError>(serde_json::json!({
+            "target": "work",
+            "work_id": work_id,
+            "cover_hash": hash,
+            "updated_at": now
+        }))
+    })
+    .await??;
+    Ok(Json(result))
+}
+
+/// 还原作品封面为默认（清空自定义哈希、路径与页指针，回退至目录 cover.* 或首篇封面）。
+pub async fn reset_work_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let result = tokio::task::spawn_blocking(move || {
+        let now = now_unix_ms();
+        let conn = st.db.get_conn()?;
+        let affected = conn.execute(
+            "UPDATE works
+             SET custom_cover_hash = NULL,
+                 custom_cover_path = NULL,
+                 cover_source_chapter_rel = NULL,
+                 cover_source_page_index = NULL,
+                 custom_cover_updated_at = ?1,
+                 updated_at = ?1
+             WHERE id = ?2 AND deleted_at IS NULL",
+            rusqlite::params![now, work_id],
+        )?;
+        if affected == 0 {
+            return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+        }
+        st.sync.mark_dirty();
+        Ok::<_, CoreError>(serde_json::json!({
+            "target": "work",
+            "work_id": work_id,
+            "reset": true,
+            "updated_at": now
+        }))
+    })
+    .await??;
+    Ok(Json(result))
+}
+
+/// 桌面端直接上传/拖拽本地图片替换单篇封面。
+pub async fn upload_chapter_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+    body: Bytes,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let result = tokio::task::spawn_blocking(move || {
+        let raw_bytes = resolve_uploaded_cover_bytes(&body)?;
+        let webp = encode_thumbnail_webp(&raw_bytes, 480, 720)?;
+        let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
+        let now = now_unix_ms();
+        let conn = st.db.get_conn()?;
+        let affected = conn.execute(
+            "UPDATE chapters
+             SET custom_cover_hash = ?1,
+                 custom_cover_path = NULL,
+                 cover_source_page_index = NULL,
+                 custom_cover_updated_at = ?2,
+                 updated_at = ?2
+             WHERE id = ?3 AND deleted_at IS NULL",
+            rusqlite::params![&hash, now, chapter_id],
+        )?;
+        if affected == 0 {
+            return Err(CoreError::NotFound(format!("未找到篇目 id={chapter_id}")));
+        }
+        st.sync.mark_dirty();
+        Ok::<_, CoreError>(serde_json::json!({
+            "target": "chapter",
+            "chapter_id": chapter_id,
+            "cover_hash": hash,
+            "updated_at": now
+        }))
+    })
+    .await??;
+    Ok(Json(result))
+}
+
+/// 还原篇目封面为默认第 1 页（同步清理旧版 `ch_{id}_custom` 缓存文件）。
+pub async fn reset_chapter_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let result = tokio::task::spawn_blocking(move || {
+        let now = now_unix_ms();
+        let conn = st.db.get_conn()?;
+        let affected = conn.execute(
+            "UPDATE chapters
+             SET custom_cover_hash = NULL,
+                 custom_cover_path = NULL,
+                 cover_source_page_index = NULL,
+                 custom_cover_updated_at = ?1,
+                 updated_at = ?1
+             WHERE id = ?2 AND deleted_at IS NULL",
+            rusqlite::params![now, chapter_id],
+        )?;
+        if affected == 0 {
+            return Err(CoreError::NotFound(format!("未找到篇目 id={chapter_id}")));
+        }
+        let legacy_path = st
+            .thumb_cache
+            .cover_cache_path(&format!("ch_{chapter_id}_custom"));
+        if legacy_path.exists() {
+            let _ = std::fs::remove_file(&legacy_path);
+        }
+        st.sync.mark_dirty();
+        Ok::<_, CoreError>(serde_json::json!({
+            "target": "chapter",
+            "chapter_id": chapter_id,
+            "reset": true,
+            "updated_at": now
+        }))
+    })
+    .await??;
     Ok(Json(result))
 }
 

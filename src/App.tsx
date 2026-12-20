@@ -455,18 +455,62 @@ export function App() {
     return () => controller.abort();
   }, [checkHealth, loadRoots, refreshSyncIndicator, bumpRefresh]);
 
-  // 监听 Tauri 原生窗口拖放事件，支持拖放压缩包/文件夹直接导入
+  // 监听 Tauri 原生窗口拖放事件：拖放图片到封面区直接换封面，其余拖放压缩包/文件夹直接导入
   useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
+    const isImageFile = (p: string) =>
+      /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(p.trim());
+    const findCoverDropTarget = (pos?: { x: number; y: number }) => {
+      if (!pos) return null;
+      const dpr = window.devicePixelRatio || 1;
+      const hit = document
+        .elementFromPoint(pos.x / dpr, pos.y / dpr)
+        ?.closest<HTMLElement>("[data-cover-drop-work], [data-cover-drop-chapter]");
+      if (!hit) return null;
+      if (hit.dataset.coverDropWork) {
+        return { kind: "work" as const, id: Number(hit.dataset.coverDropWork) };
+      }
+      if (hit.dataset.coverDropChapter) {
+        return {
+          kind: "chapter" as const,
+          id: Number(hit.dataset.coverDropChapter),
+        };
+      }
+      return null;
+    };
+
     void getCurrentWebview()
       .onDragDropEvent((event) => {
         if (event.payload.type === "over" || event.payload.type === "enter") {
-          setDragHovering(true);
+          const coverHit = findCoverDropTarget(event.payload.position);
+          window.dispatchEvent(
+            new CustomEvent("mienna:cover-drag-hover", { detail: coverHit }),
+          );
+          setDragHovering(!coverHit);
         } else if (event.payload.type === "leave") {
+          window.dispatchEvent(
+            new CustomEvent("mienna:cover-drag-hover", { detail: null }),
+          );
           setDragHovering(false);
         } else if (event.payload.type === "drop") {
+          window.dispatchEvent(
+            new CustomEvent("mienna:cover-drag-hover", { detail: null }),
+          );
           setDragHovering(false);
+          const coverHit = findCoverDropTarget(event.payload.position);
+          if (
+            coverHit &&
+            event.payload.paths.length === 1 &&
+            isImageFile(event.payload.paths[0])
+          ) {
+            window.dispatchEvent(
+              new CustomEvent("mienna:cover-drop-file", {
+                detail: { ...coverHit, filePath: event.payload.paths[0] },
+              }),
+            );
+            return;
+          }
           if (event.payload.paths.length > 0) {
             setImportModalPaths(event.payload.paths);
           }

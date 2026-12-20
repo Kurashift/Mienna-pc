@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { Check, Plus, X } from "lucide-react";
 import {
+  batchChapters,
+  batchWorks,
   createPersonalList,
   fetchChapterPersonalLists,
   fetchPersonalLists,
@@ -17,7 +19,9 @@ import {
 interface PersonalListPickerModalProps {
   target:
     | { kind: "work"; workId: number; title: string }
-    | { kind: "chapter"; chapterId: number; title: string };
+    | { kind: "chapter"; chapterId: number; title: string }
+    | { kind: "batch_works"; workIds: number[]; title: string }
+    | { kind: "batch_chapters"; chapterIds: number[]; title: string };
   onSaved: () => void;
   onClose: () => void;
 }
@@ -35,13 +39,18 @@ export function PersonalListPickerModal({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
+  const isBatch =
+    target.kind === "batch_works" || target.kind === "batch_chapters";
+
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     const loadCurrent =
       target.kind === "work"
         ? fetchWorkPersonalLists(target.workId)
-        : fetchChapterPersonalLists(target.chapterId);
+        : target.kind === "chapter"
+          ? fetchChapterPersonalLists(target.chapterId)
+          : Promise.resolve({ list_ids: [] as number[], note: "" });
 
     void Promise.all([fetchPersonalLists(), loadCurrent])
       .then(([allLists, current]) => {
@@ -97,8 +106,24 @@ export function PersonalListPickerModal({
       const noteArg = note.trim() !== initialNote.trim() ? note.trim() : undefined;
       if (target.kind === "work") {
         await setWorkPersonalLists(target.workId, ids, noteArg);
-      } else {
+      } else if (target.kind === "chapter") {
         await setChapterPersonalLists(target.chapterId, ids, noteArg);
+      } else if (target.kind === "batch_works") {
+        if (ids.length > 0) {
+          await batchWorks({
+            work_ids: target.workIds,
+            action: "add_to_personal_lists",
+            list_ids: ids,
+          });
+        }
+      } else {
+        if (ids.length > 0) {
+          await batchChapters({
+            chapter_ids: target.chapterIds,
+            action: "add_to_personal_lists",
+            list_ids: ids,
+          });
+        }
       }
       onSaved();
     } finally {
@@ -118,7 +143,7 @@ export function PersonalListPickerModal({
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-sm font-semibold text-on-surface">
-              加入个人清单
+              加入清单
             </h3>
             <p className="mt-0.5 truncate text-xs text-on-surface-variant">
               {target.title}
@@ -207,13 +232,15 @@ export function PersonalListPickerModal({
           </button>
         </div>
 
-        <input
-          type="text"
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          placeholder="可选备注…"
-          className="h-8 w-full rounded-xl bg-surface-container px-3 text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
-        />
+        {!isBatch && (
+          <input
+            type="text"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder="可选备注…"
+            className="h-8 w-full rounded-xl bg-surface-container px-3 text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+          />
+        )}
 
         <div className="flex justify-end gap-2">
           <button

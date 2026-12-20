@@ -1348,6 +1348,7 @@ pub fn find_duplicates(conn: &Connection) -> CoreResult<Vec<DuplicateGroup>> {
                 cf.marked_at AS flagged_at,
                 c.file_size, c.file_mtime, c.updated_at,
                 MAX(c.updated_at, COALESCE(c.custom_cover_updated_at, 0)) AS cover_version,
+                c.custom_order,
                 w.favorite, w.rating, c.content_hash
          FROM chapters c
          JOIN works w ON w.id = c.work_id
@@ -1385,11 +1386,12 @@ pub fn find_duplicates(conn: &Connection) -> CoreResult<Vec<DuplicateGroup>> {
                     file_mtime: row.get(21)?,
                     updated_at: row.get(22)?,
                     cover_version: row.get(23)?,
+                    custom_order: row.get(24)?,
                     personal_lists: Vec::new(),
                 },
-                work_favorite: row.get::<_, i64>(24)? != 0,
-                work_rating: row.get(25)?,
-                content_hash: row.get(26)?,
+                work_favorite: row.get::<_, i64>(25)? != 0,
+                work_rating: row.get(26)?,
+                content_hash: row.get(27)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Check, FolderPlus, Plus } from "lucide-react";
 import {
+  batchWorks,
   createCollection,
   fetchCollections,
   fetchWorkDetail,
@@ -9,7 +10,8 @@ import {
 } from "../api/client";
 
 interface CategoryPickerModalProps {
-  workId: number;
+  workId?: number;
+  workIds?: number[];
   workTitle: string;
   onSaved: (selectedIds: number[]) => void;
   onClose: () => void;
@@ -17,10 +19,12 @@ interface CategoryPickerModalProps {
 
 export function CategoryPickerModal({
   workId,
+  workIds,
   workTitle,
   onSaved,
   onClose,
 }: CategoryPickerModalProps) {
+  const isBatch = Array.isArray(workIds) && workIds.length > 0;
   const [categories, setCategories] = useState<CollectionItem[]>([]);
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [loading, setLoading] = useState(true);
@@ -30,11 +34,16 @@ export function CategoryPickerModal({
 
   useEffect(() => {
     let cancelled = false;
-    void Promise.all([fetchCollections(), fetchWorkDetail(workId)])
-      .then(([cols, detail]) => {
+    const loadTask = isBatch
+      ? fetchCollections().then((cols) => ({ cols, ids: [] as number[] }))
+      : Promise.all([fetchCollections(), fetchWorkDetail(workId!)]).then(
+          ([cols, detail]) => ({ cols, ids: detail.collection_ids }),
+        );
+    void loadTask
+      .then(({ cols, ids }) => {
         if (cancelled) return;
         setCategories(cols);
-        setSelected(new Set(detail.collection_ids));
+        setSelected(new Set(ids));
       })
       .catch((err) => {
         if (!cancelled) {
@@ -47,7 +56,7 @@ export function CategoryPickerModal({
     return () => {
       cancelled = true;
     };
-  }, [workId]);
+  }, [workId, isBatch]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -85,8 +94,17 @@ export function CategoryPickerModal({
     setError(null);
     try {
       const ids = Array.from(selected);
-      const res = await setWorkCollections(workId, ids);
-      onSaved(res.collection_ids);
+      if (isBatch && workIds) {
+        await batchWorks({
+          work_ids: workIds,
+          action: "add_to_collections",
+          collection_ids: ids,
+        });
+        onSaved(ids);
+      } else if (workId !== undefined) {
+        const res = await setWorkCollections(workId, ids);
+        onSaved(res.collection_ids);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存分类失败");
       setSaving(false);

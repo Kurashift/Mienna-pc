@@ -64,6 +64,12 @@ export interface ScanStatus {
 export type ReadStatusFilter = "all" | "remaining" | "in_progress" | "finished";
 export type MarkFilterMode = "none" | "good_doujin" | "flagged";
 export type SortDirection = "asc" | "desc";
+export type ChapterSortMode = "alphabet" | "import_date" | "custom";
+export type ChapterDisplayMode =
+  | "original_only"
+  | "translated_only"
+  | "translated_and_original"
+  | "chapter_number";
 export type WorkSort =
   | "updated"
   | "last_opened"
@@ -136,6 +142,9 @@ export interface WorkSummary {
   favorite: boolean;
   reading_mode: ReadingMode;
   spread_offset: number;
+  chapter_sort_mode: ChapterSortMode;
+  chapter_sort_dir: SortDirection;
+  chapter_display_mode: ChapterDisplayMode;
   chapter_count: number;
   read_chapter_count: number;
   unread_count: number;
@@ -205,6 +214,7 @@ export interface ChapterItem {
   file_mtime: number;
   updated_at: number;
   cover_version: number;
+  custom_order: number;
   personal_lists: ChapterPersonalListBadge[];
 }
 
@@ -797,11 +807,70 @@ export function patchWork(
     clear_rating?: boolean;
     artist?: string;
     circle?: string;
+    chapter_sort_mode?: ChapterSortMode;
+    chapter_sort_dir?: SortDirection;
+    chapter_display_mode?: ChapterDisplayMode;
+    apply_chapter_prefs_to_all?: boolean;
   },
 ): Promise<WorkDetailResponse> {
   return apiRequest(`/api/v1/works/${workId}`, {
     method: "PATCH",
     body: JSON.stringify(patch),
+  });
+}
+
+export function reorderWorkChapters(
+  workId: number,
+  chapterIds: number[],
+): Promise<WorkDetailResponse> {
+  return apiRequest(`/api/v1/works/${workId}/chapters/reorder`, {
+    method: "PUT",
+    body: JSON.stringify({ chapter_ids: chapterIds }),
+  });
+}
+
+export function resetWorkChapterOrder(
+  workId: number,
+): Promise<WorkDetailResponse> {
+  return apiRequest(`/api/v1/works/${workId}/chapters/reorder`, {
+    method: "DELETE",
+  });
+}
+
+export interface BatchMutationResponse {
+  affected: number;
+}
+
+export function batchWorks(payload: {
+  work_ids: number[];
+  action:
+    | "set_read_state"
+    | "set_collections"
+    | "add_to_collections"
+    | "add_to_personal_lists"
+    | "set_hidden"
+    | "trash";
+  is_read?: boolean;
+  hidden?: boolean;
+  collection_ids?: number[];
+  list_ids?: number[];
+}): Promise<BatchMutationResponse> {
+  return apiRequest("/api/v1/works/batch", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function batchChapters(payload: {
+  chapter_ids: number[];
+  action: "set_read_state" | "set_good_doujin" | "add_to_personal_lists" | "trash";
+  is_read?: boolean;
+  active?: boolean;
+  list_ids?: number[];
+}): Promise<BatchMutationResponse> {
+  return apiRequest("/api/v1/chapters/batch", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 
@@ -1122,6 +1191,90 @@ export function setChapterPageAsCover(
   return apiRequest(`/api/v1/chapters/${chapterId}/cover`, {
     method: "POST",
     body: JSON.stringify({ page_index: pageIndex, target }),
+  });
+}
+
+async function uploadBinaryCover(
+  path: string,
+  fileOrBytes: File | Blob | ArrayBuffer,
+): Promise<{ target: string; cover_hash: string; updated_at: number }> {
+  const { baseUrl } = await resolveApiEndpoint();
+  const body =
+    fileOrBytes instanceof ArrayBuffer
+      ? fileOrBytes
+      : await fileOrBytes.arrayBuffer();
+  const resp = await fetch(`${baseUrl}${path}`, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/octet-stream",
+    },
+    body,
+  });
+  if (!resp.ok) {
+    let msg = `上传封面失败 (HTTP ${resp.status})`;
+    try {
+      const errJson = (await resp.json()) as { message?: string };
+      if (errJson.message) msg = errJson.message;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return (await resp.json()) as {
+    target: string;
+    cover_hash: string;
+    updated_at: number;
+  };
+}
+
+export function uploadWorkCover(
+  workId: number,
+  file: File | Blob | ArrayBuffer,
+): Promise<{ target: string; cover_hash: string; updated_at: number }> {
+  return uploadBinaryCover(`/api/v1/works/${workId}/cover/upload`, file);
+}
+
+export function uploadWorkCoverFromPath(
+  workId: number,
+  filePath: string,
+): Promise<{ target: string; cover_hash: string; updated_at: number }> {
+  return apiRequest(`/api/v1/works/${workId}/cover/upload`, {
+    method: "POST",
+    body: JSON.stringify({ file_path: filePath }),
+  });
+}
+
+export function resetWorkCover(
+  workId: number,
+): Promise<{ target: string; reset: boolean; updated_at: number }> {
+  return apiRequest(`/api/v1/works/${workId}/cover`, {
+    method: "DELETE",
+  });
+}
+
+export function uploadChapterCover(
+  chapterId: number,
+  file: File | Blob | ArrayBuffer,
+): Promise<{ target: string; cover_hash: string; updated_at: number }> {
+  return uploadBinaryCover(`/api/v1/chapters/${chapterId}/cover/upload`, file);
+}
+
+export function uploadChapterCoverFromPath(
+  chapterId: number,
+  filePath: string,
+): Promise<{ target: string; cover_hash: string; updated_at: number }> {
+  return apiRequest(`/api/v1/chapters/${chapterId}/cover/upload`, {
+    method: "POST",
+    body: JSON.stringify({ file_path: filePath }),
+  });
+}
+
+export function resetChapterCover(
+  chapterId: number,
+): Promise<{ target: string; reset: boolean; updated_at: number }> {
+  return apiRequest(`/api/v1/chapters/${chapterId}/cover`, {
+    method: "DELETE",
   });
 }
 
@@ -1891,6 +2044,15 @@ export function deletePersonalListItem(
 ): Promise<{ removed: number }> {
   return apiRequest(`/api/v1/personal-lists/items/${itemId}`, {
     method: "DELETE",
+  });
+}
+
+export function removePersonalListItems(
+  itemIds: number[],
+): Promise<{ removed: number }> {
+  return apiRequest("/api/v1/personal-lists/items/remove", {
+    method: "POST",
+    body: JSON.stringify({ item_ids: itemIds }),
   });
 }
 
