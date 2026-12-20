@@ -3,9 +3,11 @@ import {
   ArrowDown,
   ArrowUp,
   BookOpen,
+  BookmarkPlus,
   CheckCircle2,
   Circle,
   Clock,
+  Cloud,
   Dices,
   Edit3,
   Flag,
@@ -28,6 +30,7 @@ import {
   createCollection,
   deleteCollection,
   fetchCollections,
+  fetchPersonalLists,
   fetchWorks,
   patchWork,
   revealInExplorer,
@@ -39,6 +42,7 @@ import {
   type FilterCounts,
   type LibraryRootItem,
   type MarkFilterMode,
+  type PersonalListSummary,
   type RandomPickRequest,
   type ReadStatusFilter,
   type SortDirection,
@@ -54,6 +58,7 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
+import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import {
   formatShortcutLabel,
   matchesShortcut,
@@ -62,9 +67,31 @@ import {
 
 type ShelfDisplayMode = "compact" | "comfortable" | "list";
 
+export interface ShelfFilterState {
+  queryText: string;
+  statusFilter: ReadStatusFilter;
+  markMode: MarkFilterMode;
+  selectedRootId: number | undefined;
+  selectedCategoryId: number | undefined;
+  selectedPersonalListId: number | undefined;
+  sort: WorkSort;
+  sortDir: SortDirection;
+}
+
+export interface SyncIndicatorState {
+  status: "off" | "active" | "syncing";
+  label: string;
+}
+
 interface LibraryViewProps {
   roots: LibraryRootItem[];
   scanning: boolean;
+  filter: ShelfFilterState;
+  onChangeFilter: (
+    updater: (prev: ShelfFilterState) => ShelfFilterState,
+  ) => void;
+  syncIndicator: SyncIndicatorState;
+  onOpenSyncSettings: () => void;
   onScanAll: () => void;
   onOpenAddRoot: () => void;
   onOpenWork: (workId: number, markFilter?: MarkFilterMode) => void;
@@ -136,6 +163,10 @@ function joinWinPath(rootPath: string, relPath: string): string {
 export function LibraryView({
   roots,
   scanning,
+  filter,
+  onChangeFilter,
+  syncIndicator,
+  onOpenSyncSettings,
   onScanAll,
   onOpenAddRoot,
   onOpenWork,
@@ -149,20 +180,62 @@ export function LibraryView({
 }: LibraryViewProps) {
   const [displayMode, setDisplayMode] =
     useState<ShelfDisplayMode>(loadDisplayMode);
-  const [queryText, setQueryText] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<ReadStatusFilter>("all");
-  const [markMode, setMarkMode] = useState<MarkFilterMode>("none");
-  const [selectedRootId, setSelectedRootId] = useState<number | undefined>(
-    undefined,
+  const [debouncedQuery, setDebouncedQuery] = useState(
+    filter.queryText.trim(),
   );
-  const [selectedCategoryId, setSelectedCategoryId] = useState<
-    number | undefined
-  >(undefined);
-  const [sort, setSort] = useState<WorkSort>("title");
-  const [sortDir, setSortDir] = useState<SortDirection>("asc");
+
+  const {
+    queryText,
+    statusFilter,
+    markMode,
+    selectedRootId,
+    selectedCategoryId,
+    selectedPersonalListId,
+    sort,
+    sortDir,
+  } = filter;
+
+  const setQueryText = useCallback(
+    (next: string) =>
+      onChangeFilter((prev) => ({ ...prev, queryText: next })),
+    [onChangeFilter],
+  );
+  const setStatusFilter = useCallback(
+    (next: ReadStatusFilter) =>
+      onChangeFilter((prev) => ({ ...prev, statusFilter: next })),
+    [onChangeFilter],
+  );
+  const setMarkMode = useCallback(
+    (updater: (m: MarkFilterMode) => MarkFilterMode) =>
+      onChangeFilter((prev) => ({
+        ...prev,
+        markMode: updater(prev.markMode),
+      })),
+    [onChangeFilter],
+  );
+  const setSelectedRootId = useCallback(
+    (next: number | undefined) =>
+      onChangeFilter((prev) => ({ ...prev, selectedRootId: next })),
+    [onChangeFilter],
+  );
+  const setSelectedCategoryId = useCallback(
+    (next: number | undefined) =>
+      onChangeFilter((prev) => ({ ...prev, selectedCategoryId: next })),
+    [onChangeFilter],
+  );
+  const setSelectedPersonalListId = useCallback(
+    (next: number | undefined) =>
+      onChangeFilter((prev) => ({ ...prev, selectedPersonalListId: next })),
+    [onChangeFilter],
+  );
+  const setSortDir = useCallback(
+    (updater: (d: SortDirection) => SortDirection) =>
+      onChangeFilter((prev) => ({ ...prev, sortDir: updater(prev.sortDir) })),
+    [onChangeFilter],
+  );
 
   const [categories, setCategories] = useState<CollectionItem[]>([]);
+  const [personalLists, setPersonalLists] = useState<PersonalListSummary[]>([]);
   const [works, setWorks] = useState<WorkSummary[]>([]);
   const [counts, setCounts] = useState<FilterCounts>(EMPTY_COUNTS);
   const [latestOpenedWorkId, setLatestOpenedWorkId] = useState<number | null>(
@@ -182,6 +255,8 @@ export function LibraryView({
     category: CollectionItem;
   } | null>(null);
   const [categoryPickerWork, setCategoryPickerWork] =
+    useState<WorkSummary | null>(null);
+  const [personalListPickerWork, setPersonalListPickerWork] =
     useState<WorkSummary | null>(null);
   const [creatingCategory, setCreatingCategory] = useState(false);
   const [renamingCategory, setRenamingCategory] =
@@ -217,38 +292,65 @@ export function LibraryView({
   };
 
   const handleSelectSort = (nextSort: WorkSort) => {
-    setSort(nextSort);
     const meta = SORT_OPTIONS.find((o) => o.id === nextSort);
-    setSortDir(meta?.defaultDir ?? "desc");
+    onChangeFilter((prev) => ({
+      ...prev,
+      sort: nextSort,
+      sortDir: meta?.defaultDir ?? "desc",
+    }));
   };
 
   const loadCategories = useCallback(async () => {
     try {
-      const list = await fetchCollections();
+      const [list, pls] = await Promise.all([
+        fetchCollections(),
+        fetchPersonalLists().catch(() => [] as PersonalListSummary[]),
+      ]);
       setCategories(list);
-      setSelectedCategoryId((curr) =>
-        curr !== undefined && !list.some((c) => c.id === curr)
-          ? undefined
-          : curr,
-      );
+      setPersonalLists(pls);
+      onChangeFilter((curr) => {
+        const nextCat =
+          curr.selectedCategoryId !== undefined &&
+          !list.some((c) => c.id === curr.selectedCategoryId)
+            ? undefined
+            : curr.selectedCategoryId;
+        const nextPl =
+          curr.selectedPersonalListId !== undefined &&
+          !pls.some((p) => p.id === curr.selectedPersonalListId)
+            ? undefined
+            : curr.selectedPersonalListId;
+        if (
+          nextCat === curr.selectedCategoryId &&
+          nextPl === curr.selectedPersonalListId
+        ) {
+          return curr;
+        }
+        return {
+          ...curr,
+          selectedCategoryId: nextCat,
+          selectedPersonalListId: nextPl,
+        };
+      });
     } catch {
       // 忽略
     }
-  }, []);
+  }, [onChangeFilter]);
 
   useEffect(() => {
     void loadCategories();
   }, [loadCategories, refreshSignal]);
 
   const currentFilteredRandomScope = useCallback(
-    (): RandomPickRequest => ({
+    (anchorWorkId?: number): RandomPickRequest => ({
       pool: "filtered",
       q: debouncedQuery || undefined,
       status: statusFilter,
       mark_mode: markMode,
       root_id: selectedRootId,
       collection_id: selectedCategoryId,
+      personal_list_id: selectedPersonalListId,
       tag_id: activeTagFilter?.id,
+      ...(anchorWorkId !== undefined ? { anchor_work_id: anchorWorkId } : {}),
     }),
     [
       debouncedQuery,
@@ -256,6 +358,7 @@ export function LibraryView({
       markMode,
       selectedRootId,
       selectedCategoryId,
+      selectedPersonalListId,
       activeTagFilter,
     ],
   );
@@ -314,6 +417,7 @@ export function LibraryView({
         mark_mode: markMode,
         root_id: selectedRootId,
         collection_id: selectedCategoryId,
+        personal_list_id: selectedPersonalListId,
         tag_id: activeTagFilter?.id,
         sort,
         sort_dir: sortDir,
@@ -332,6 +436,7 @@ export function LibraryView({
     markMode,
     selectedRootId,
     selectedCategoryId,
+    selectedPersonalListId,
     activeTagFilter,
     sort,
     sortDir,
@@ -369,7 +474,7 @@ export function LibraryView({
           onOpenReader(
             work.resume_chapter_id,
             undefined,
-            currentFilteredRandomScope(),
+            currentFilteredRandomScope(work.id),
           ),
       },
       { type: "divider", id: "d1" },
@@ -379,6 +484,13 @@ export function LibraryView({
         label: "设置分类…",
         icon: Tags,
         onSelect: () => setCategoryPickerWork(work),
+      },
+      {
+        type: "item",
+        id: "personal_lists",
+        label: "加入个人清单…",
+        icon: BookmarkPlus,
+        onSelect: () => setPersonalListPickerWork(work),
       },
       {
         type: "item",
@@ -507,7 +619,7 @@ export function LibraryView({
                 type="text"
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
-                placeholder="搜索作者、篇目、标签 (/)"
+                placeholder={`搜索作者、篇目、标签 (${formatShortcutLabel(shortcuts.focusSearch)})`}
                 className="h-9 w-full rounded-full bg-surface-container-high pr-8 pl-9 text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:outline-none"
               />
               {queryText && (
@@ -597,6 +709,31 @@ export function LibraryView({
                 </button>
               ))}
             </div>
+
+            {syncIndicator.status !== "off" && (
+              <button
+                type="button"
+                onClick={onOpenSyncSettings}
+                title={syncIndicator.label}
+                aria-label={syncIndicator.label}
+                className="relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
+              >
+                {syncIndicator.status === "syncing" ? (
+                  <>
+                    <span className="absolute inset-0 animate-ping rounded-full bg-primary/25" />
+                    <RefreshCw className="relative h-3.5 w-3.5 animate-spin text-primary" />
+                  </>
+                ) : (
+                  <>
+                    <Cloud className="h-3.5 w-3.5 text-on-surface-variant" />
+                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
+                      <span className="absolute h-2.5 w-2.5 animate-ping rounded-full bg-tertiary/65" />
+                      <span className="relative h-1.5 w-1.5 rounded-full bg-tertiary" />
+                    </span>
+                  </>
+                )}
+              </button>
+            )}
 
             <button
               type="button"
@@ -742,6 +879,39 @@ export function LibraryView({
                 </span>
               </button>
             </div>
+
+            {personalLists.length > 0 && (
+              <select
+                value={selectedPersonalListId ?? ""}
+                onChange={(e) =>
+                  setSelectedPersonalListId(
+                    e.target.value ? Number(e.target.value) : undefined,
+                  )
+                }
+                title="按个人清单筛选书架"
+                className={`h-7 cursor-pointer rounded-full px-3 text-xs transition-colors focus:outline-none ${
+                  selectedPersonalListId !== undefined
+                    ? "bg-secondary-container font-medium text-on-secondary-container"
+                    : "bg-surface-container text-on-surface-variant hover:text-on-surface"
+                }`}
+              >
+                <option
+                  value=""
+                  className="bg-surface-container-high text-on-surface"
+                >
+                  全部清单
+                </option>
+                {personalLists.map((pl) => (
+                  <option
+                    key={pl.id}
+                    value={pl.id}
+                    className="bg-surface-container-high text-on-surface"
+                  >
+                    {pl.name} ({pl.item_count})
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -916,7 +1086,7 @@ export function LibraryView({
                         onOpenReader(
                           work.resume_chapter_id,
                           undefined,
-                          currentFilteredRandomScope(),
+                          currentFilteredRandomScope(work.id),
                         );
                       }}
                       title="继续阅读"
@@ -988,6 +1158,23 @@ export function LibraryView({
             void loadData();
           }}
           onClose={() => setCategoryPickerWork(null)}
+        />
+      )}
+
+      {/* 作者级个人清单勾选弹窗 */}
+      {personalListPickerWork && (
+        <PersonalListPickerModal
+          target={{
+            kind: "work",
+            workId: personalListPickerWork.id,
+            title: personalListPickerWork.display_title,
+          }}
+          onSaved={() => {
+            setPersonalListPickerWork(null);
+            void loadCategories();
+            void loadData();
+          }}
+          onClose={() => setPersonalListPickerWork(null)}
         />
       )}
 

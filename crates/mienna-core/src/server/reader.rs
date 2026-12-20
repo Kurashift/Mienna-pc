@@ -66,6 +66,7 @@ pub struct ProgressUpdateRequest {
     pub read_page: i64,
     pub is_read: Option<bool>,
     pub completed: Option<bool>,
+    pub session_duration_ms: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -288,6 +289,7 @@ pub async fn update_progress_handler(
             req.read_page,
             req.is_read,
             req.completed,
+            req.session_duration_ms,
         )
     })
     .await??;

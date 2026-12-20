@@ -103,6 +103,7 @@ export interface WorksQueryParams {
   artist?: string;
   tag_id?: number;
   collection_id?: number;
+  personal_list_id?: number;
   min_rating?: number;
   sort?: WorkSort;
   sort_dir?: SortDirection;
@@ -254,8 +255,10 @@ export interface RandomPickRequest {
   artist?: string;
   tag_id?: number;
   collection_id?: number;
+  personal_list_id?: number;
   min_rating?: number;
   work_id?: number;
+  anchor_work_id?: number;
   exclude_work_id?: number;
   exclude_chapter_id?: number;
 }
@@ -591,6 +594,9 @@ function buildWorksQueryString(params: WorksQueryParams): string {
   if (params.tag_id !== undefined) qs.set("tag_id", String(params.tag_id));
   if (params.collection_id !== undefined) {
     qs.set("collection_id", String(params.collection_id));
+  }
+  if (params.personal_list_id !== undefined) {
+    qs.set("personal_list_id", String(params.personal_list_id));
   }
   if (params.min_rating !== undefined) {
     qs.set("min_rating", String(params.min_rating));
@@ -1035,16 +1041,18 @@ export function fetchLanStatus(): Promise<LanStatusResponse> {
   return apiRequest("/api/v1/lan/settings");
 }
 
-export function updateLanSettings(payload: {
+export async function updateLanSettings(payload: {
   enabled?: boolean;
   port?: number;
   device_name?: string;
   rotate_token?: boolean;
 }): Promise<LanStatusResponse> {
-  return apiRequest("/api/v1/lan/settings", {
+  const res = await apiRequest<LanStatusResponse>("/api/v1/lan/settings", {
     method: "PATCH",
     body: JSON.stringify(payload),
   });
+  notifyRelaySyncListeners();
+  return res;
 }
 
 export function fetchSyncClients(): Promise<SyncClientItem[]> {
@@ -1070,7 +1078,11 @@ export function openChapter(chapterId: number): Promise<ChapterItem> {
 export function updateChapterProgress(
   chapterId: number,
   readPage: number,
-  options?: { isRead?: boolean; completed?: boolean },
+  options?: {
+    isRead?: boolean;
+    completed?: boolean;
+    sessionDurationMs?: number;
+  },
 ): Promise<ChapterItem> {
   return apiRequest(`/api/v1/chapters/${chapterId}/progress`, {
     method: "POST",
@@ -1079,6 +1091,10 @@ export function updateChapterProgress(
       ...(options?.isRead !== undefined ? { is_read: options.isRead } : {}),
       ...(options?.completed !== undefined
         ? { completed: options.completed }
+        : {}),
+      ...(options?.sessionDurationMs !== undefined &&
+      options.sessionDurationMs > 0
+        ? { session_duration_ms: Math.round(options.sessionDurationMs) }
         : {}),
     }),
   });
@@ -1381,6 +1397,9 @@ export interface RelaySyncReport {
   applied_marks: number;
   applied_collections: number;
   applied_durations: number;
+  applied_personal_lists?: number;
+  applied_ledger_records?: number;
+  applied_cooldowns?: number;
   uploaded_covers: number;
   downloaded_covers: number;
   unmatched_details: UnmatchedSyncItem[];
@@ -1433,7 +1452,7 @@ export function fetchRelayConfig(): Promise<RelayConfig> {
   return apiRequest<RelayConfig>("/api/v1/sync/relay/config");
 }
 
-export function updateRelayConfig(payload: {
+export async function updateRelayConfig(payload: {
   mode?: RelayMode;
   cloud_url?: string;
   cloud_passphrase?: string;
@@ -1443,16 +1462,27 @@ export function updateRelayConfig(payload: {
   webdav_password?: string;
   device_name?: string;
 }): Promise<RelayConfig> {
-  return apiRequest<RelayConfig>("/api/v1/sync/relay/config", {
+  const res = await apiRequest<RelayConfig>("/api/v1/sync/relay/config", {
     method: "PUT",
     body: JSON.stringify(payload),
   });
+  notifyRelaySyncListeners();
+  return res;
 }
 
-export function runRelaySync(): Promise<RelaySyncReport> {
-  return apiRequest<RelaySyncReport>("/api/v1/sync/relay/run", {
-    method: "POST",
-  });
+let manualRelaySyncCount = 0;
+
+export async function runRelaySync(): Promise<RelaySyncReport> {
+  manualRelaySyncCount += 1;
+  notifyRelaySyncListeners();
+  try {
+    return await apiRequest<RelaySyncReport>("/api/v1/sync/relay/run", {
+      method: "POST",
+    });
+  } finally {
+    manualRelaySyncCount = Math.max(0, manualRelaySyncCount - 1);
+    notifyRelaySyncListeners();
+  }
 }
 
 export function localQrSvgUrl(text: string): string {
@@ -1477,7 +1507,7 @@ function notifyRelaySyncListeners() {
 }
 
 export function isRelaySyncRunning(): boolean {
-  return silentRelaySyncInFlight;
+  return silentRelaySyncInFlight || manualRelaySyncCount > 0;
 }
 
 export function subscribeRelaySyncState(listener: () => void): () => void {
@@ -1560,5 +1590,270 @@ export function pushChapterToPhone(
       peer_token: peer.token,
       chapter_id: chapterId,
     }),
+  });
+}
+
+// ============================================================
+// 自定义个人清单、统一历史与阅读统计概览（对齐 Mihon Vienna）
+// ============================================================
+
+export type PersonalListColorKey =
+  | "amber"
+  | "coral"
+  | "teal"
+  | "blue"
+  | "purple"
+  | "green"
+  | "rose"
+  | "slate";
+
+export type PersonalListIconKey =
+  | "flag"
+  | "block"
+  | "person"
+  | "bookmark"
+  | "star"
+  | "folder"
+  | "schedule"
+  | "label";
+
+export interface PersonalListSummary {
+  id: number;
+  sync_uid: string;
+  slug: string | null;
+  name: string;
+  color_key: PersonalListColorKey;
+  icon_key: PersonalListIconKey;
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
+  item_count: number;
+}
+
+export interface PersonalListEntry {
+  id: number;
+  list_id: number;
+  list_name: string;
+  list_color_key: PersonalListColorKey;
+  list_icon_key: PersonalListIconKey;
+  work_id: number;
+  work_title: string;
+  work_cover_version: number;
+  work_rel_path: string;
+  chapter_id: number | null;
+  chapter_title: string | null;
+  chapter_read_page: number | null;
+  chapter_page_count: number | null;
+  chapter_is_read: boolean | null;
+  chapter_updated_at: number | null;
+  note: string;
+  added_at: number;
+}
+
+export interface ReadingOverview {
+  read_work_count: number;
+  completed_work_count: number;
+  read_chapter_count: number;
+  total_read_duration_ms: number;
+}
+
+export interface UnifiedHistoryEntry {
+  entry_key: string;
+  source_kind: "local" | "remote_ledger";
+  chapter: ChapterItem | null;
+  record_key: string | null;
+  work_title: string;
+  chapter_title: string;
+  source_id: number;
+  read_at: number;
+  read_duration_ms: number;
+  is_read: boolean;
+}
+
+export interface UnifiedHistoryResponse {
+  items: UnifiedHistoryEntry[];
+  overview: ReadingOverview;
+}
+
+export function fetchPersonalLists(): Promise<PersonalListSummary[]> {
+  return apiRequest("/api/v1/personal-lists");
+}
+
+export function createPersonalList(payload: {
+  name: string;
+  color_key?: PersonalListColorKey;
+  icon_key?: PersonalListIconKey;
+}): Promise<PersonalListSummary> {
+  return apiRequest("/api/v1/personal-lists", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function updatePersonalList(
+  listId: number,
+  payload: {
+    name?: string;
+    color_key?: PersonalListColorKey;
+    icon_key?: PersonalListIconKey;
+  },
+): Promise<PersonalListSummary> {
+  return apiRequest(`/api/v1/personal-lists/${listId}`, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function reorderPersonalLists(
+  orderedIds: number[],
+): Promise<{ reordered: boolean }> {
+  return apiRequest("/api/v1/personal-lists/reorder", {
+    method: "POST",
+    body: JSON.stringify({ ordered_ids: orderedIds }),
+  });
+}
+
+export function deletePersonalList(
+  listId: number,
+): Promise<{ deleted: boolean }> {
+  return apiRequest(`/api/v1/personal-lists/${listId}`, {
+    method: "DELETE",
+  });
+}
+
+export function fetchPersonalListItems(params?: {
+  list_id?: number;
+  q?: string;
+  granularity?: "all" | "work" | "chapter";
+}): Promise<PersonalListEntry[]> {
+  const qs = new URLSearchParams();
+  if (params?.list_id !== undefined) qs.set("list_id", String(params.list_id));
+  if (params?.q && params.q.trim()) qs.set("q", params.q.trim());
+  if (params?.granularity && params.granularity !== "all") {
+    qs.set("granularity", params.granularity);
+  }
+  const str = qs.toString();
+  return apiRequest(`/api/v1/personal-lists/items${str ? `?${str}` : ""}`);
+}
+
+export function fetchWorkPersonalLists(
+  workId: number,
+): Promise<{ list_ids: number[]; note: string }> {
+  return apiRequest(`/api/v1/works/${workId}/personal-lists`);
+}
+
+export function setWorkPersonalLists(
+  workId: number,
+  listIds: number[],
+  note?: string,
+): Promise<{ list_ids: number[] }> {
+  return apiRequest(`/api/v1/works/${workId}/personal-lists`, {
+    method: "POST",
+    body: JSON.stringify({
+      list_ids: listIds,
+      ...(note !== undefined ? { note } : {}),
+    }),
+  });
+}
+
+export function fetchChapterPersonalLists(
+  chapterId: number,
+): Promise<{ list_ids: number[]; note: string }> {
+  return apiRequest(`/api/v1/chapters/${chapterId}/personal-lists`);
+}
+
+export function setChapterPersonalLists(
+  chapterId: number,
+  listIds: number[],
+  note?: string,
+): Promise<{ list_ids: number[] }> {
+  return apiRequest(`/api/v1/chapters/${chapterId}/personal-lists`, {
+    method: "POST",
+    body: JSON.stringify({
+      list_ids: listIds,
+      ...(note !== undefined ? { note } : {}),
+    }),
+  });
+}
+
+export function updatePersonalListItemNote(
+  itemId: number,
+  note: string,
+): Promise<{ updated: boolean }> {
+  return apiRequest(`/api/v1/personal-lists/items/${itemId}`, {
+    method: "PATCH",
+    body: JSON.stringify({ note }),
+  });
+}
+
+export function deletePersonalListItem(
+  itemId: number,
+): Promise<{ removed: number }> {
+  return apiRequest(`/api/v1/personal-lists/items/${itemId}`, {
+    method: "DELETE",
+  });
+}
+
+export function movePersonalListItems(
+  itemIds: number[],
+  targetListId: number,
+): Promise<{ moved: number }> {
+  return apiRequest("/api/v1/personal-lists/items/move", {
+    method: "POST",
+    body: JSON.stringify({
+      item_ids: itemIds,
+      target_list_id: targetListId,
+    }),
+  });
+}
+
+export function fetchGoodDoujins(q?: string): Promise<ChapterItem[]> {
+  const qs = new URLSearchParams();
+  if (q && q.trim()) qs.set("q", q.trim());
+  const str = qs.toString();
+  return apiRequest(`/api/v1/good-doujins${str ? `?${str}` : ""}`);
+}
+
+export function fetchReadReview(
+  q?: string,
+  limit = 200,
+): Promise<ChapterItem[]> {
+  const qs = new URLSearchParams();
+  if (q && q.trim()) qs.set("q", q.trim());
+  qs.set("limit", String(limit));
+  return apiRequest(`/api/v1/read-review?${qs.toString()}`);
+}
+
+export function fetchUnifiedHistory(params?: {
+  q?: string;
+  limit?: number;
+}): Promise<UnifiedHistoryResponse> {
+  const qs = new URLSearchParams();
+  if (params?.q && params.q.trim()) qs.set("q", params.q.trim());
+  if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  const str = qs.toString();
+  return apiRequest(`/api/v1/history/unified${str ? `?${str}` : ""}`);
+}
+
+export function fetchReadingOverview(): Promise<ReadingOverview> {
+  return apiRequest("/api/v1/history/overview");
+}
+
+export function hideHistoryEntries(payload: {
+  chapter_ids?: number[];
+  ledger_keys?: string[];
+}): Promise<{ hidden: number }> {
+  return apiRequest("/api/v1/history/hide", {
+    method: "POST",
+    body: JSON.stringify({
+      chapter_ids: payload.chapter_ids ?? [],
+      ledger_keys: payload.ledger_keys ?? [],
+    }),
+  });
+}
+
+export function clearAllHistory(): Promise<{ cleared: number }> {
+  return apiRequest("/api/v1/history/clear", {
+    method: "POST",
   });
 }

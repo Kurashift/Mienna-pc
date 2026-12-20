@@ -1,4 +1,5 @@
 pub mod migrations;
+pub mod personal_lists;
 pub mod queries;
 
 use std::{
@@ -149,7 +150,7 @@ mod tests {
         assert!(health.connected);
         assert_eq!(health.journal_mode, "wal");
         assert!(health.foreign_keys);
-        assert_eq!(health.schema_version, 4);
+        assert_eq!(health.schema_version, 5);
 
         // 验证核心表全部存在
         let conn = db.get_conn().expect("get conn");
@@ -173,6 +174,8 @@ mod tests {
             "reading_duration_buckets",
             "reading_ledger",
             "sync_relay_peers",
+            "personal_lists",
+            "personal_list_items",
         ];
         for table in expected_tables {
             let exists: i64 = conn
@@ -191,6 +194,6 @@ mod tests {
         let db_reopened = Database::open(&db_path).expect("reopen database");
         let health2 = db_reopened.check_health().expect("check health after reopen");
         assert_eq!(health2.journal_mode, "wal");
-        assert_eq!(health2.schema_version, 4);
+        assert_eq!(health2.schema_version, 5);
     }
 }

@@ -14,12 +14,14 @@ import {
   HardDrive,
   Keyboard,
   Languages,
+  Plus,
   RefreshCw,
   RotateCcw,
   Sliders,
   Trash2,
   Upload,
   Wrench,
+  X,
 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import {
@@ -49,6 +51,20 @@ import {
 import { LanSyncPanel } from "./LanSyncPanel";
 import { LibraryToolsView } from "./LibraryToolsView";
 
+export type SettingsCategory = "library" | "general" | "data" | "advanced";
+export type DataSubPage =
+  | "index"
+  | "sync"
+  | "translations"
+  | "backup"
+  | "maintenance";
+
+export interface SettingsNavigationTarget {
+  category: SettingsCategory;
+  dataSubPage?: DataSubPage;
+  token: number;
+}
+
 interface SettingsViewProps {
   roots: LibraryRootItem[];
   health: HealthState;
@@ -57,10 +73,8 @@ interface SettingsViewProps {
   onOpenImport: () => void;
   onNotify: (msg: string) => void;
   refreshSignal: number;
+  initialNavigation?: SettingsNavigationTarget | null;
 }
-
-type SettingsCategory = "library" | "general" | "data" | "advanced";
-type DataSubPage = "index" | "sync" | "translations" | "backup" | "maintenance";
 
 const SETTINGS_CATEGORIES: Array<{
   id: SettingsCategory;
@@ -80,9 +94,22 @@ export function SettingsView({
   onRootsChanged,
   onOpenImport,
   onNotify,
+  initialNavigation,
 }: SettingsViewProps) {
-  const [category, setCategory] = useState<SettingsCategory>("library");
-  const [dataSubPage, setDataSubPage] = useState<DataSubPage>("index");
+  const [category, setCategory] = useState<SettingsCategory>(
+    initialNavigation?.category ?? "library",
+  );
+  const [dataSubPage, setDataSubPage] = useState<DataSubPage>(
+    initialNavigation?.dataSubPage ?? "index",
+  );
+
+  useEffect(() => {
+    if (!initialNavigation) return;
+    setCategory(initialNavigation.category);
+    if (initialNavigation.category === "data") {
+      setDataSubPage(initialNavigation.dataSubPage ?? "index");
+    }
+  }, [initialNavigation]);
 
   // 书库目录状态
   const [manualPath, setManualPath] = useState("");
@@ -90,11 +117,13 @@ export function SettingsView({
   const [scanningId, setScanningId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 常规：快捷键与关闭行为
-  const { shortcuts, updateShortcut, resetShortcuts } = useShortcuts();
-  const [recordingAction, setRecordingAction] = useState<ShortcutAction | null>(
-    null,
-  );
+  // 常规：快捷键（主/副双绑定）与关闭行为
+  const { shortcuts, updateShortcut, removeShortcutSlot, resetShortcuts } =
+    useShortcuts();
+  const [recordingSlot, setRecordingSlot] = useState<{
+    action: ShortcutAction;
+    slotIndex: number;
+  } | null>(null);
   const [closeBehavior, setCloseBehavior] = useCloseBehavior();
 
   // 数据与存储：.tachibk 备份与恢复
@@ -107,23 +136,23 @@ export function SettingsView({
 
   // 快捷键录制模式：捕获阶段拦截
   useEffect(() => {
-    if (!recordingAction) return;
+    if (!recordingSlot) return;
     const onCaptureKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopImmediatePropagation();
       if (e.key === "Escape") {
-        setRecordingAction(null);
+        setRecordingSlot(null);
         return;
       }
       const binding = keyboardEventToBinding(e);
       if (!binding) return;
-      updateShortcut(recordingAction, binding);
-      setRecordingAction(null);
+      updateShortcut(recordingSlot.action, binding, recordingSlot.slotIndex);
+      setRecordingSlot(null);
       onNotify(`已更新为 ${formatShortcutLabel(binding)}`);
     };
     window.addEventListener("keydown", onCaptureKey, true);
     return () => window.removeEventListener("keydown", onCaptureKey, true);
-  }, [recordingAction, updateShortcut, onNotify]);
+  }, [recordingSlot, updateShortcut, onNotify]);
 
   const handleSelectCategory = (next: SettingsCategory) => {
     setCategory(next);
@@ -464,7 +493,7 @@ export function SettingsView({
                   <button
                     type="button"
                     onClick={() => {
-                      setRecordingAction(null);
+                      setRecordingSlot(null);
                       resetShortcuts();
                       onNotify("已恢复默认快捷键");
                     }}
@@ -477,29 +506,94 @@ export function SettingsView({
 
                 <div className="grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
                   {SHORTCUT_DEFS.map((def) => {
-                    const isRecording = recordingAction === def.action;
-                    const current = shortcuts[def.action];
+                    const bindings = shortcuts[def.action] ?? [];
+                    const primary = bindings[0] ?? "";
+                    const secondary = bindings[1] ?? "";
+                    const isRec0 =
+                      recordingSlot?.action === def.action &&
+                      recordingSlot.slotIndex === 0;
+                    const isRec1 =
+                      recordingSlot?.action === def.action &&
+                      recordingSlot.slotIndex === 1;
                     return (
                       <div
                         key={def.action}
                         className="flex items-center justify-between gap-2 border-b border-outline-variant/30 py-2"
                       >
-                        <span className="text-xs text-on-surface">
+                        <span className="truncate text-xs text-on-surface">
                           {def.label}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setRecordingAction(isRecording ? null : def.action)
-                          }
-                          className={`min-w-16 cursor-pointer rounded-lg px-2.5 py-1 text-center font-mono text-[11px] font-medium transition-colors ${
-                            isRecording
-                              ? "bg-primary text-on-primary"
-                              : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
-                          }`}
-                        >
-                          {isRecording ? "按键…" : formatShortcutLabel(current)}
-                        </button>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRecordingSlot(
+                                isRec0
+                                  ? null
+                                  : { action: def.action, slotIndex: 0 },
+                              )
+                            }
+                            className={`min-w-12 cursor-pointer rounded-lg px-2 py-1 text-center font-mono text-[11px] font-medium transition-colors ${
+                              isRec0
+                                ? "bg-primary text-on-primary"
+                                : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                            }`}
+                          >
+                            {isRec0
+                              ? "按键…"
+                              : formatShortcutLabel(primary)}
+                          </button>
+
+                          {secondary || isRec1 ? (
+                            <div className="flex items-center">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRecordingSlot(
+                                    isRec1
+                                      ? null
+                                      : { action: def.action, slotIndex: 1 },
+                                  )
+                                }
+                                className={`min-w-10 cursor-pointer rounded-lg px-2 py-1 text-center font-mono text-[11px] font-medium transition-colors ${
+                                  isRec1
+                                    ? "bg-primary text-on-primary"
+                                    : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                                }`}
+                              >
+                                {isRec1
+                                  ? "按键…"
+                                  : formatShortcutLabel(secondary)}
+                              </button>
+                              {secondary && !isRec1 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    removeShortcutSlot(def.action, 1)
+                                  }
+                                  title="清除副键"
+                                  className="ml-0.5 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-on-surface-variant/60 hover:bg-surface-container-highest hover:text-on-surface"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setRecordingSlot({
+                                  action: def.action,
+                                  slotIndex: 1,
+                                })
+                              }
+                              title="添加备用快捷键"
+                              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-on-surface-variant/60 transition-colors hover:bg-surface-container-high hover:text-on-surface"
+                            >
+                              <Plus className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
                       </div>
                     );
                   })}

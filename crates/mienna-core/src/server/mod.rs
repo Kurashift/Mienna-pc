@@ -3,6 +3,7 @@ pub mod lan;
 pub mod library;
 pub mod ops;
 pub mod organize;
+pub mod personal_lists;
 pub mod random;
 pub mod reader;
 pub mod roots;
@@ -148,6 +149,65 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
         )
         .route("/authors", get(library::list_authors_handler))
         .route("/history", get(library::list_history_handler))
+        .route(
+            "/history/unified",
+            get(personal_lists::list_unified_history_handler),
+        )
+        .route(
+            "/history/overview",
+            get(personal_lists::get_reading_overview_handler),
+        )
+        .route("/history/hide", post(personal_lists::hide_history_handler))
+        .route("/history/clear", post(personal_lists::clear_history_handler))
+        .route(
+            "/personal-lists",
+            get(personal_lists::list_personal_lists_handler)
+                .post(personal_lists::create_personal_list_handler),
+        )
+        .route(
+            "/personal-lists/reorder",
+            post(personal_lists::reorder_personal_lists_handler),
+        )
+        .route(
+            "/personal-lists/{id}",
+            patch(personal_lists::update_personal_list_handler)
+                .delete(personal_lists::delete_personal_list_handler),
+        )
+        .route(
+            "/personal-lists/items",
+            get(personal_lists::list_personal_list_items_handler),
+        )
+        .route(
+            "/personal-lists/items/remove",
+            post(personal_lists::batch_remove_personal_list_items_handler),
+        )
+        .route(
+            "/personal-lists/items/move",
+            post(personal_lists::move_personal_list_items_handler),
+        )
+        .route(
+            "/personal-lists/items/{id}",
+            patch(personal_lists::update_personal_list_item_note_handler)
+                .delete(personal_lists::delete_personal_list_item_handler),
+        )
+        .route(
+            "/works/{id}/personal-lists",
+            get(personal_lists::get_work_personal_lists_handler)
+                .post(personal_lists::set_work_personal_lists_handler),
+        )
+        .route(
+            "/chapters/{id}/personal-lists",
+            get(personal_lists::get_chapter_personal_lists_handler)
+                .post(personal_lists::set_chapter_personal_lists_handler),
+        )
+        .route(
+            "/good-doujins",
+            get(personal_lists::list_good_doujins_handler),
+        )
+        .route(
+            "/read-review",
+            get(personal_lists::list_read_review_handler),
+        )
         .route("/tree", get(library::browse_tree_handler))
         .route("/tags", get(organize::list_tags_handler))
         .route("/collections", get(organize::list_collections_handler))
@@ -466,7 +526,7 @@ mod tests {
         assert_eq!(json["database"]["connected"], true);
         assert_eq!(json["database"]["journal_mode"], "wal");
         assert_eq!(json["database"]["foreign_keys"], true);
-        assert_eq!(json["database"]["schema_version"], 4);
+        assert_eq!(json["database"]["schema_version"], 5);
     }
 
     #[tokio::test]

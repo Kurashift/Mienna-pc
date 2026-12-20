@@ -1884,7 +1884,7 @@ mod tests {
         // 写入进度与中文译名
         {
             let conn = db.get_conn().unwrap();
-            queries::update_chapter_progress(&conn, ch_id, 1, Some(true), None).unwrap();
+            queries::update_chapter_progress(&conn, ch_id, 1, Some(true), None, None).unwrap();
             queries::patch_work(
                 &conn,
                 work_id,

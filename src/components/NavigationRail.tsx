@@ -1,7 +1,16 @@
-import { BookOpen, Clock, Laptop, Moon, Settings, Smartphone, Sun } from "lucide-react";
+import {
+  BookOpen,
+  Bookmark,
+  Clock,
+  Laptop,
+  Moon,
+  Settings,
+  Smartphone,
+  Sun,
+} from "lucide-react";
 import type { LibrarySourceMode } from "../api/client";
 
-export type NavTab = "library" | "history" | "settings";
+export type NavTab = "library" | "lists" | "history" | "settings";
 export type ThemeId = "mihon-dark" | "mihon-light";
 
 interface NavigationRailProps {
@@ -21,6 +30,7 @@ const NAV_ITEMS: Array<{
   icon: typeof BookOpen;
 }> = [
   { id: "library", label: "书架", icon: BookOpen },
+  { id: "lists", label: "清单", icon: Bookmark },
   { id: "history", label: "历史", icon: Clock },
   { id: "settings", label: "设置", icon: Settings },
 ];

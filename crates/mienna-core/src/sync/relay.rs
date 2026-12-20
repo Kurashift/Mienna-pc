@@ -25,7 +25,9 @@ use crate::{
     sync::{
         get_sync_changes, load_sync_cover, merge_sync_changes, store_sync_cover,
         CollectionItemSyncRecord, CollectionSyncRecord, DurationBucketSyncRecord,
-        IncomingChapterSync, IncomingWorkSync, MarkSyncRecord, SyncMergeRequest, UnmatchedSyncItem,
+        IncomingChapterSync, IncomingWorkSync, MarkSyncRecord, PersonalListItemSyncRecord,
+        PersonalListSyncRecord, RandomCooldownSyncRecord, ReadingLedgerSyncRecord,
+        SyncMergeRequest, UnmatchedSyncItem,
     },
 };
 
@@ -118,6 +120,14 @@ pub struct SyncRelayEnvelope {
     pub collection_items: Vec<CollectionItemSyncRecord>,
     #[serde(default)]
     pub durations: Vec<DurationBucketSyncRecord>,
+    #[serde(default)]
+    pub personal_lists: Vec<PersonalListSyncRecord>,
+    #[serde(default)]
+    pub personal_list_items: Vec<PersonalListItemSyncRecord>,
+    #[serde(default)]
+    pub ledger_records: Vec<ReadingLedgerSyncRecord>,
+    #[serde(default)]
+    pub random_cooldowns: Vec<RandomCooldownSyncRecord>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,6 +140,9 @@ pub struct RelaySyncReport {
     pub applied_marks: usize,
     pub applied_collections: usize,
     pub applied_durations: usize,
+    pub applied_personal_lists: usize,
+    pub applied_ledger_records: usize,
+    pub applied_cooldowns: usize,
     pub uploaded_covers: usize,
     pub downloaded_covers: usize,
     pub unmatched_details: Vec<UnmatchedSyncItem>,
@@ -225,6 +238,8 @@ pub fn build_local_envelope(
                 last_read_at: c.last_read_at,
                 marked_read_at: c.marked_read_at,
                 last_opened_at: c.last_opened_at,
+                history_hidden_at: c.history_hidden_at,
+                history_visibility_updated_at: Some(c.history_visibility_updated_at),
                 custom_cover_hash: c.custom_cover_hash,
                 custom_cover_updated_at: Some(c.custom_cover_updated_at),
                 updated_at: c.updated_at,
@@ -243,6 +258,10 @@ pub fn build_local_envelope(
         collections: snapshot.collections,
         collection_items: snapshot.collection_items,
         durations: snapshot.durations,
+        personal_lists: snapshot.personal_lists,
+        personal_list_items: snapshot.personal_list_items,
+        ledger_records: snapshot.ledger_records,
+        random_cooldowns: snapshot.random_cooldowns,
     };
 
     Ok((envelope, cover_hashes.into_iter().collect()))
@@ -303,6 +322,10 @@ fn apply_peer_envelope(
         collections: env.collections,
         collection_items: env.collection_items,
         durations: env.durations,
+        personal_lists: env.personal_lists,
+        personal_list_items: env.personal_list_items,
+        ledger_records: env.ledger_records,
+        random_cooldowns: env.random_cooldowns,
     };
     let merged = merge_sync_changes(conn, &req)?;
     report.peers_merged += 1;
@@ -311,6 +334,9 @@ fn apply_peer_envelope(
     report.applied_marks += merged.applied_marks;
     report.applied_collections += merged.applied_collections;
     report.applied_durations += merged.applied_durations;
+    report.applied_personal_lists += merged.applied_personal_lists;
+    report.applied_ledger_records += merged.applied_ledger_records;
+    report.applied_cooldowns += merged.applied_cooldowns;
     report.unmatched_details.extend(merged.unmatched_details);
 
     let now = now_unix_ms();
@@ -350,6 +376,9 @@ pub fn run_folder_relay_sync(
         applied_marks: 0,
         applied_collections: 0,
         applied_durations: 0,
+        applied_personal_lists: 0,
+        applied_ledger_records: 0,
+        applied_cooldowns: 0,
         uploaded_covers: 0,
         downloaded_covers: 0,
         unmatched_details: Vec::new(),
@@ -537,6 +566,9 @@ pub async fn run_webdav_relay_sync(
             applied_marks: 0,
             applied_collections: 0,
             applied_durations: 0,
+            applied_personal_lists: 0,
+            applied_ledger_records: 0,
+            applied_cooldowns: 0,
             uploaded_covers: 0,
             downloaded_covers,
             unmatched_details: Vec::new(),
@@ -890,6 +922,9 @@ pub async fn run_cloud_relay_sync(
             applied_marks: 0,
             applied_collections: 0,
             applied_durations: 0,
+            applied_personal_lists: 0,
+            applied_ledger_records: 0,
+            applied_cooldowns: 0,
             uploaded_covers: 0,
             downloaded_covers,
             unmatched_details: Vec::new(),

@@ -1,24 +1,37 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   BookOpen,
+  BookmarkPlus,
   CheckCircle2,
   Circle,
   Clock,
   Flag,
   Heart,
   Play,
+  Search,
+  Smartphone,
+  Trash2,
+  X,
 } from "lucide-react";
 import {
   chapterCoverUrl,
-  fetchHistory,
+  clearAllHistory,
+  fetchUnifiedHistory,
+  hideHistoryEntries,
   setChapterFlag,
   setChapterGoodDoujin,
   updateChapterProgress,
-  type ChapterItem,
+  type ReadingOverview,
+  type UnifiedHistoryEntry,
 } from "../api/client";
 import { computeChapterProgressUi } from "../reader/readingSession";
-import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
+import {
+  ConfirmDialog,
+  ContextMenu,
+  type ContextMenuEntry,
+} from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
+import { PersonalListPickerModal } from "./PersonalListPickerModal";
 
 interface HistoryViewProps {
   onOpenReader: (chapterId: number, initialPage?: number) => void;
@@ -27,18 +40,42 @@ interface HistoryViewProps {
   refreshSignal: number;
 }
 
-function formatTime(ms: number | null): string {
+function formatTimeOfDay(ms: number): string {
   if (!ms) return "";
-  const diffSec = Math.floor((Date.now() - ms) / 1000);
-  if (diffSec < 60) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  return new Date(ms).toLocaleDateString("zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
+  return new Date(ms).toLocaleTimeString("zh-CN", {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function formatDuration(ms: number): string {
+  if (!ms || ms < 60_000) return ms >= 1000 ? "<1 分钟" : "0 分钟";
+  const totalMin = Math.round(ms / 60_000);
+  if (totalMin < 60) return `${totalMin} 分钟`;
+  const hours = totalMin / 60;
+  return `${hours >= 10 ? Math.round(hours) : hours.toFixed(1)} 小时`;
+}
+
+function dateGroupLabel(ms: number): string {
+  const now = new Date();
+  const target = new Date(ms);
+  const startOfToday = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+  ).getTime();
+  const startOfTarget = new Date(
+    target.getFullYear(),
+    target.getMonth(),
+    target.getDate(),
+  ).getTime();
+  const diffDays = Math.round((startOfToday - startOfTarget) / 86_400_000);
+  if (diffDays === 0) return "今天";
+  if (diffDays === 1) return "昨天";
+  if (target.getFullYear() === now.getFullYear()) {
+    return `${target.getMonth() + 1} 月 ${target.getDate()} 日`;
+  }
+  return `${target.getFullYear()} 年 ${target.getMonth() + 1} 月 ${target.getDate()} 日`;
 }
 
 export function HistoryView({
@@ -47,92 +84,215 @@ export function HistoryView({
   onNotify,
   refreshSignal,
 }: HistoryViewProps) {
-  const [items, setItems] = useState<ChapterItem[]>([]);
+  const [items, setItems] = useState<UnifiedHistoryEntry[]>([]);
+  const [overview, setOverview] = useState<ReadingOverview | null>(null);
+  const [queryText, setQueryText] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [loading, setLoading] = useState(true);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [listPickerChapter, setListPickerChapter] = useState<{
+    chapterId: number;
+    title: string;
+  } | null>(null);
   const [menuState, setMenuState] = useState<{
     x: number;
     y: number;
-    chapter: ChapterItem;
+    entry: UnifiedHistoryEntry;
   } | null>(null);
+
+  useEffect(() => {
+    const timer = window.setTimeout(
+      () => setDebouncedQuery(queryText.trim()),
+      160,
+    );
+    return () => window.clearTimeout(timer);
+  }, [queryText]);
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await fetchHistory(150);
-      setItems(res);
+      const res = await fetchUnifiedHistory({
+        q: debouncedQuery || undefined,
+        limit: 200,
+      });
+      setItems(res.items);
+      setOverview(res.overview);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [debouncedQuery]);
 
   useEffect(() => {
     void load();
   }, [load, refreshSignal]);
 
-  const buildMenuEntries = (ch: ChapterItem): ContextMenuEntry[] => [
-    {
-      type: "item",
-      id: "resume",
-      label: "继续阅读",
-      icon: Play,
-      onSelect: () => onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page),
-    },
-    {
-      type: "item",
-      id: "work",
-      label: "打开所属作品",
-      icon: BookOpen,
-      onSelect: () => onOpenWork(ch.work_id),
-    },
-    { type: "divider", id: "d1" },
-    {
-      type: "item",
-      id: "good_doujin",
-      label: ch.is_good_doujin ? "移出好本子" : "标为好本子",
-      icon: Heart,
-      iconClassName: ch.is_good_doujin ? "text-good-doujin" : undefined,
-      onSelect: () => {
-        void setChapterGoodDoujin(ch.id, !ch.is_good_doujin)
-          .then(() => {
-            onNotify(ch.is_good_doujin ? "已移出好本子" : "已加入好本子");
-            void load();
-          })
-          .catch(() => {});
+  const grouped = useMemo(() => {
+    const result: Array<{ label: string; entries: UnifiedHistoryEntry[] }> = [];
+    for (const entry of items) {
+      const label = dateGroupLabel(entry.read_at);
+      const last = result[result.length - 1];
+      if (last && last.label === label) {
+        last.entries.push(entry);
+      } else {
+        result.push({ label, entries: [entry] });
+      }
+    }
+    return result;
+  }, [items]);
+
+  const handleHideEntry = async (entry: UnifiedHistoryEntry) => {
+    try {
+      await hideHistoryEntries({
+        chapter_ids: entry.chapter ? [entry.chapter.id] : [],
+        ledger_keys: entry.record_key ? [entry.record_key] : [],
+      });
+      void load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "移除历史失败");
+    }
+  };
+
+  const buildMenuEntries = (entry: UnifiedHistoryEntry): ContextMenuEntry[] => {
+    const ch = entry.chapter;
+    if (!ch) {
+      return [
+        {
+          type: "item",
+          id: "hide",
+          label: "从历史移除",
+          icon: Trash2,
+          danger: true,
+          onSelect: () => void handleHideEntry(entry),
+        },
+      ];
+    }
+
+    return [
+      {
+        type: "item",
+        id: "resume",
+        label: "继续阅读",
+        icon: Play,
+        onSelect: () => onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page),
       },
-    },
-    {
-      type: "item",
-      id: "flag",
-      label: ch.is_flagged ? "取消标记" : "添加标记",
-      icon: Flag,
-      iconClassName: ch.is_flagged ? "text-flag" : undefined,
-      onSelect: () => {
-        void setChapterFlag(ch.id, !ch.is_flagged)
-          .then(() => void load())
-          .catch(() => {});
+      {
+        type: "item",
+        id: "work",
+        label: "打开所属作者",
+        icon: BookOpen,
+        onSelect: () => onOpenWork(ch.work_id),
       },
-    },
-    {
-      type: "item",
-      id: "read",
-      label: ch.is_read ? "标为未读" : "标为已读",
-      icon: ch.is_read ? Circle : CheckCircle2,
-      onSelect: () => {
-        const nextRead = !ch.is_read;
-        const targetPage = nextRead ? Math.max(0, ch.page_count - 1) : 0;
-        void updateChapterProgress(ch.id, targetPage, { isRead: nextRead })
-          .then(() => void load())
-          .catch(() => {});
+      { type: "divider", id: "d1" },
+      {
+        type: "item",
+        id: "good_doujin",
+        label: ch.is_good_doujin ? "移出好本子" : "标为好本子",
+        icon: Heart,
+        iconClassName: ch.is_good_doujin ? "text-good-doujin" : undefined,
+        onSelect: () => {
+          void setChapterGoodDoujin(ch.id, !ch.is_good_doujin)
+            .then(() => void load())
+            .catch(() => {});
+        },
       },
-    },
-  ];
+      {
+        type: "item",
+        id: "flag",
+        label: ch.is_flagged ? "取消标记" : "添加标记",
+        icon: Flag,
+        iconClassName: ch.is_flagged ? "text-flag" : undefined,
+        onSelect: () => {
+          void setChapterFlag(ch.id, !ch.is_flagged)
+            .then(() => void load())
+            .catch(() => {});
+        },
+      },
+      {
+        type: "item",
+        id: "personal_list",
+        label: "加入个人清单…",
+        icon: BookmarkPlus,
+        onSelect: () =>
+          setListPickerChapter({ chapterId: ch.id, title: ch.display_title }),
+      },
+      {
+        type: "item",
+        id: "read",
+        label: ch.is_read ? "标为未读" : "标为已读",
+        icon: ch.is_read ? Circle : CheckCircle2,
+        onSelect: () => {
+          const nextRead = !ch.is_read;
+          const targetPage = nextRead ? Math.max(0, ch.page_count - 1) : 0;
+          void updateChapterProgress(ch.id, targetPage, { isRead: nextRead })
+            .then(() => void load())
+            .catch(() => {});
+        },
+      },
+      { type: "divider", id: "d2" },
+      {
+        type: "item",
+        id: "hide",
+        label: "从历史移除",
+        icon: Trash2,
+        danger: true,
+        onSelect: () => void handleHideEntry(entry),
+      },
+    ];
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-outline-variant/60 bg-surface-container-lowest/70 px-6">
-        <div className="flex items-center gap-2.5">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-outline-variant/60 bg-surface-container-lowest/70 px-6 py-3">
+        <div className="flex flex-wrap items-baseline gap-3">
           <h1 className="text-base font-semibold text-on-surface">阅读历史</h1>
-          <span className="text-xs text-on-surface-variant">{items.length}</span>
+          {overview && (
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-on-surface-variant">
+              <span>{overview.read_work_count} 作品</span>
+              <span className="opacity-40">·</span>
+              <span>{overview.completed_work_count} 看完</span>
+              <span className="opacity-40">·</span>
+              <span>{overview.read_chapter_count} 篇</span>
+              {overview.total_read_duration_ms >= 60_000 && (
+                <>
+                  <span className="opacity-40">·</span>
+                  <span>{formatDuration(overview.total_read_duration_ms)}</span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <div className="relative w-56 max-w-full">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
+            <input
+              type="text"
+              value={queryText}
+              onChange={(e) => setQueryText(e.target.value)}
+              placeholder="搜索历史"
+              className="h-8 w-full rounded-full bg-surface-container-high pr-7 pl-8 text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:outline-none"
+            />
+            {queryText && (
+              <button
+                type="button"
+                onClick={() => setQueryText("")}
+                className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-on-surface-variant hover:text-on-surface"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          {items.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setConfirmClearOpen(true)}
+              title="清空历史列表（保留永久阅读统计）"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-error-container hover:text-on-error-container"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </header>
 
@@ -143,102 +303,192 @@ export function HistoryView({
             <span className="text-xs">暂无阅读记录</span>
           </div>
         ) : (
-          <div className="mx-auto flex max-w-4xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-low">
-            {items.map((ch) => {
-              const prog = computeChapterProgressUi(
-                ch.read_page,
-                ch.page_count,
-                ch.is_read,
-                Boolean(ch.last_read_at),
-              );
-              const displayTime = ch.last_opened_at ?? ch.last_read_at;
-              return (
-                <div
-                  key={ch.id}
-                  onClick={() =>
-                    onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page)
-                  }
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    setMenuState({ x: e.clientX, y: e.clientY, chapter: ch });
-                  }}
-                  className="flex cursor-pointer items-center gap-4 px-4 py-3 transition-colors hover:bg-surface-container-high"
-                >
-                  <CoverImage
-                    src={chapterCoverUrl(ch.id, ch.updated_at)}
-                    alt={ch.display_title}
-                    className={`h-16 w-11 shrink-0 rounded-md ${
-                      ch.is_read ? "opacity-60" : ""
-                    }`}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span
-                        className={`truncate text-sm font-medium ${
-                          ch.is_read
-                            ? "text-on-surface-variant"
-                            : "text-on-surface"
+          <div className="mx-auto flex max-w-4xl flex-col gap-5">
+            {grouped.map((group) => (
+              <section key={group.label} className="flex flex-col gap-2">
+                <h2 className="px-1 text-xs font-medium text-on-surface-variant">
+                  {group.label}
+                </h2>
+                <div className="flex flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-low">
+                  {group.entries.map((entry) => {
+                    const ch = entry.chapter;
+                    const prog = ch
+                      ? computeChapterProgressUi(
+                          ch.read_page,
+                          ch.page_count,
+                          ch.is_read,
+                          Boolean(ch.last_read_at),
+                        )
+                      : null;
+
+                    return (
+                      <div
+                        key={entry.entry_key}
+                        onClick={() => {
+                          if (ch) {
+                            onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
+                          }
+                        }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setMenuState({
+                            x: e.clientX,
+                            y: e.clientY,
+                            entry,
+                          });
+                        }}
+                        className={`group flex items-center gap-4 px-4 py-3 transition-colors ${
+                          ch
+                            ? "cursor-pointer hover:bg-surface-container-high"
+                            : "cursor-default hover:bg-surface-container/70"
                         }`}
                       >
-                        {ch.display_title}
-                      </span>
-                      {ch.is_good_doujin && (
-                        <Heart
-                          className="h-3.5 w-3.5 shrink-0 text-good-doujin"
-                          fill="currentColor"
-                        />
-                      )}
-                      {ch.is_flagged && (
-                        <Flag
-                          className="h-3.5 w-3.5 shrink-0 text-flag"
-                          fill="currentColor"
-                        />
-                      )}
-                    </div>
-                    {ch.work_title !== ch.display_title && (
-                      <div className="mt-0.5 truncate text-xs text-on-surface-variant">
-                        {ch.work_title}
+                        {ch ? (
+                          <CoverImage
+                            src={chapterCoverUrl(ch.id, ch.updated_at)}
+                            alt={entry.chapter_title}
+                            className={`h-16 w-11 shrink-0 rounded-md ${
+                              ch.is_read ? "opacity-60" : ""
+                            }`}
+                          />
+                        ) : (
+                          <div className="flex h-16 w-11 shrink-0 items-center justify-center rounded-md bg-surface-container-high text-on-surface-variant">
+                            <Smartphone className="h-4 w-4 opacity-75" />
+                          </div>
+                        )}
+
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`truncate text-sm font-medium ${
+                                entry.is_read
+                                  ? "text-on-surface-variant"
+                                  : "text-on-surface"
+                              }`}
+                            >
+                              {entry.chapter_title}
+                            </span>
+                            {!ch && (
+                              <span className="shrink-0 rounded bg-surface-container-highest px-1.5 py-0.5 text-[10px] text-on-surface-variant">
+                                来自手机
+                              </span>
+                            )}
+                            {ch?.is_good_doujin && (
+                              <Heart
+                                className="h-3.5 w-3.5 shrink-0 text-good-doujin"
+                                fill="currentColor"
+                              />
+                            )}
+                            {ch?.is_flagged && (
+                              <Flag
+                                className="h-3.5 w-3.5 shrink-0 text-flag"
+                                fill="currentColor"
+                              />
+                            )}
+                          </div>
+
+                          {entry.work_title &&
+                            entry.work_title !== entry.chapter_title && (
+                              <div className="mt-0.5 truncate text-xs text-on-surface-variant">
+                                {entry.work_title}
+                              </div>
+                            )}
+
+                          <div className="mt-1 flex items-center gap-3 text-[11px] text-on-surface-variant">
+                            {prog ? (
+                              <span className="font-mono">
+                                {prog.readPages} / {prog.totalPages} 页
+                              </span>
+                            ) : ch ? (
+                              <span>第 {ch.read_page + 1} 页</span>
+                            ) : null}
+                            {entry.is_read && (
+                              <span className="text-tertiary">已读</span>
+                            )}
+                            {entry.read_duration_ms >= 60_000 && (
+                              <span className="font-mono opacity-80">
+                                {formatDuration(entry.read_duration_ms)}
+                              </span>
+                            )}
+                          </div>
+
+                          {prog && prog.percent > 0 && (
+                            <div className="mt-1.5 h-1 max-w-xs overflow-hidden rounded-full bg-surface-container-highest">
+                              <div
+                                className={`h-full ${
+                                  entry.is_read ? "bg-tertiary" : "bg-primary"
+                                }`}
+                                style={{ width: `${prog.percent}%` }}
+                              />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="font-mono text-xs text-on-surface-variant">
+                            {formatTimeOfDay(entry.read_at)}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleHideEntry(entry);
+                            }}
+                            title="从历史移除"
+                            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant/60 opacity-0 transition-opacity group-hover:opacity-100 hover:bg-surface-container-highest hover:text-error"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
-                    )}
-                    <div className="mt-1 flex items-center gap-3 text-[11px] text-on-surface-variant">
-                      {prog ? (
-                        <span className="font-mono">
-                          {prog.readPages} / {prog.totalPages} 页
-                        </span>
-                      ) : (
-                        <span>第 {ch.read_page + 1} 页</span>
-                      )}
-                      {ch.is_read && (
-                        <span className="text-tertiary">已读</span>
-                      )}
-                    </div>
-                    {prog && prog.percent > 0 && (
-                      <div className="mt-1.5 h-1 max-w-xs overflow-hidden rounded-full bg-surface-container-highest">
-                        <div
-                          className={`h-full ${
-                            ch.is_read ? "bg-tertiary" : "bg-primary"
-                          }`}
-                          style={{ width: `${prog.percent}%` }}
-                        />
-                      </div>
-                    )}
-                  </div>
-                  <span className="shrink-0 text-xs text-on-surface-variant">
-                    {formatTime(displayTime)}
-                  </span>
+                    );
+                  })}
                 </div>
-              );
-            })}
+              </section>
+            ))}
           </div>
         )}
       </div>
+
+      {confirmClearOpen && (
+        <ConfirmDialog
+          title="清空阅读历史？"
+          description="仅从历史列表中隐藏记录，不会影响已读状态与永久阅读统计。"
+          confirmLabel="清空"
+          danger
+          onConfirm={() => {
+            setConfirmClearOpen(false);
+            void clearAllHistory()
+              .then(() => void load())
+              .catch((err) =>
+                onNotify(err instanceof Error ? err.message : "清空失败"),
+              );
+          }}
+          onCancel={() => setConfirmClearOpen(false)}
+        />
+      )}
+
+      {listPickerChapter && (
+        <PersonalListPickerModal
+          target={{
+            kind: "chapter",
+            chapterId: listPickerChapter.chapterId,
+            title: listPickerChapter.title,
+          }}
+          onSaved={() => {
+            setListPickerChapter(null);
+            void load();
+          }}
+          onClose={() => setListPickerChapter(null)}
+        />
+      )}
 
       {menuState && (
         <ContextMenu
           x={menuState.x}
           y={menuState.y}
-          header={menuState.chapter.display_title}
-          entries={buildMenuEntries(menuState.chapter)}
+          header={menuState.entry.chapter_title}
+          entries={buildMenuEntries(menuState.entry)}
           onClose={() => setMenuState(null)}
         />
       )}

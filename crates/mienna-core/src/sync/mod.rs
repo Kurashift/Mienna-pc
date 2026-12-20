@@ -111,6 +111,10 @@ pub struct ChapterSyncRecord {
     #[serde(default)]
     pub last_opened_at: Option<i64>,
     #[serde(default)]
+    pub history_hidden_at: Option<i64>,
+    #[serde(default)]
+    pub history_visibility_updated_at: i64,
+    #[serde(default)]
     pub custom_cover_hash: Option<String>,
     #[serde(default)]
     pub custom_cover_updated_at: i64,
@@ -164,6 +168,89 @@ pub struct DurationBucketSyncRecord {
     pub updated_at: i64,
 }
 
+/// 自定义个人清单定义（100% 对齐 Mihon `PersonalListStore`）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalListSyncRecord {
+    pub sync_uid: Option<String>,
+    pub slug: Option<String>,
+    pub name: String,
+    #[serde(default = "default_list_color")]
+    pub color_key: String,
+    #[serde(default = "default_list_icon")]
+    pub icon_key: String,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+fn default_list_color() -> String {
+    "amber".to_string()
+}
+
+fn default_list_icon() -> String {
+    "flag".to_string()
+}
+
+/// 自定义个人清单条目（同时支持作品级 `chapter_* == None` 与篇目级 + 备注 + 删除墓碑）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonalListItemSyncRecord {
+    pub list_sync_uid: Option<String>,
+    pub list_slug: Option<String>,
+    pub list_name: Option<String>,
+    pub work_sync_uid: Option<String>,
+    pub work_rel_path: Option<String>,
+    pub chapter_sync_uid: Option<String>,
+    pub chapter_rel_path: Option<String>,
+    #[serde(default)]
+    pub note: String,
+    pub added_at: i64,
+    #[serde(default)]
+    pub deleted_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+/// 永久阅读账本同步记录（覆盖手机线上源、已删除文件及跨端历史可见性）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadingLedgerSyncRecord {
+    pub record_key: String,
+    pub work_key: String,
+    #[serde(default)]
+    pub source_id: i64,
+    pub manga_url: String,
+    pub manga_title: String,
+    pub chapter_url: String,
+    pub chapter_name: String,
+    #[serde(default)]
+    pub read_at: i64,
+    #[serde(default)]
+    pub read_duration: i64,
+    #[serde(default)]
+    pub has_read_activity: bool,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub state_version: i64,
+    #[serde(default)]
+    pub state_actor: String,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub visibility_updated_at: i64,
+    pub updated_at: i64,
+}
+
+/// 作品级随机冷却同步记录（1 小时 / 50 部窗口）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RandomCooldownSyncRecord {
+    pub work_sync_uid: Option<String>,
+    pub work_rel_path: Option<String>,
+    pub picked_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnmatchedSyncItem {
     pub kind: String,
@@ -185,6 +272,14 @@ pub struct SyncChangesResponse {
     pub collection_items: Vec<CollectionItemSyncRecord>,
     #[serde(default)]
     pub durations: Vec<DurationBucketSyncRecord>,
+    #[serde(default)]
+    pub personal_lists: Vec<PersonalListSyncRecord>,
+    #[serde(default)]
+    pub personal_list_items: Vec<PersonalListItemSyncRecord>,
+    #[serde(default)]
+    pub ledger_records: Vec<ReadingLedgerSyncRecord>,
+    #[serde(default)]
+    pub random_cooldowns: Vec<RandomCooldownSyncRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -227,6 +322,10 @@ pub struct IncomingChapterSync {
     #[serde(default)]
     pub last_opened_at: Option<i64>,
     #[serde(default)]
+    pub history_hidden_at: Option<i64>,
+    #[serde(default)]
+    pub history_visibility_updated_at: Option<i64>,
+    #[serde(default)]
     pub custom_cover_hash: Option<String>,
     #[serde(default)]
     pub custom_cover_updated_at: Option<i64>,
@@ -252,6 +351,14 @@ pub struct SyncMergeRequest {
     pub collection_items: Vec<CollectionItemSyncRecord>,
     #[serde(default)]
     pub durations: Vec<DurationBucketSyncRecord>,
+    #[serde(default)]
+    pub personal_lists: Vec<PersonalListSyncRecord>,
+    #[serde(default)]
+    pub personal_list_items: Vec<PersonalListItemSyncRecord>,
+    #[serde(default)]
+    pub ledger_records: Vec<ReadingLedgerSyncRecord>,
+    #[serde(default)]
+    pub random_cooldowns: Vec<RandomCooldownSyncRecord>,
 }
 
 fn default_client_name() -> String {
@@ -269,6 +376,12 @@ pub struct SyncMergeResponse {
     pub applied_collections: usize,
     #[serde(default)]
     pub applied_durations: usize,
+    #[serde(default)]
+    pub applied_personal_lists: usize,
+    #[serde(default)]
+    pub applied_ledger_records: usize,
+    #[serde(default)]
+    pub applied_cooldowns: usize,
     pub unmatched_works: usize,
     pub unmatched_chapters: usize,
     #[serde(default)]
@@ -283,6 +396,14 @@ pub struct SyncMergeResponse {
     pub server_collection_items: Vec<CollectionItemSyncRecord>,
     #[serde(default)]
     pub server_durations: Vec<DurationBucketSyncRecord>,
+    #[serde(default)]
+    pub server_personal_lists: Vec<PersonalListSyncRecord>,
+    #[serde(default)]
+    pub server_personal_list_items: Vec<PersonalListItemSyncRecord>,
+    #[serde(default)]
+    pub server_ledger_records: Vec<ReadingLedgerSyncRecord>,
+    #[serde(default)]
+    pub server_random_cooldowns: Vec<RandomCooldownSyncRecord>,
 }
 
 pub fn normalize_rel_path(raw: &str) -> String {
@@ -332,6 +453,7 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 c.original_title, c.translated_title, c.page_count,
                 c.read_page, c.is_read, c.bookmark, c.bookmark_updated_at,
                 c.last_read_at, c.marked_read_at, c.last_opened_at,
+                c.history_hidden_at, c.history_visibility_updated_at,
                 c.custom_cover_hash, c.custom_cover_updated_at,
                 c.updated_at, c.deleted_at
          FROM chapters c
@@ -356,10 +478,12 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 last_read_at: r.get(11)?,
                 marked_read_at: r.get(12)?,
                 last_opened_at: r.get(13)?,
-                custom_cover_hash: r.get(14)?,
-                custom_cover_updated_at: r.get(15)?,
-                updated_at: r.get(16)?,
-                deleted_at: r.get(17)?,
+                history_hidden_at: r.get(14)?,
+                history_visibility_updated_at: r.get(15)?,
+                custom_cover_hash: r.get(16)?,
+                custom_cover_updated_at: r.get(17)?,
+                updated_at: r.get(18)?,
+                deleted_at: r.get(19)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -450,6 +574,112 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
+    // 自定义个人清单定义与条目（含作品级/篇目级与墓碑）
+    let mut pl_stmt = conn.prepare(
+        "SELECT sync_uid, slug, name, color_key, icon_key, sort_order, created_at, deleted_at, updated_at
+         FROM personal_lists
+         WHERE updated_at > ?1
+         ORDER BY sort_order ASC, id ASC",
+    )?;
+    let personal_lists = pl_stmt
+        .query_map([since], |r| {
+            Ok(PersonalListSyncRecord {
+                sync_uid: Some(r.get::<_, String>(0)?),
+                slug: r.get(1)?,
+                name: r.get(2)?,
+                color_key: r.get(3)?,
+                icon_key: r.get(4)?,
+                sort_order: r.get(5)?,
+                created_at: r.get(6)?,
+                deleted_at: r.get(7)?,
+                updated_at: r.get(8)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut pli_stmt = conn.prepare(
+        "SELECT pl.sync_uid, pl.slug, pl.name,
+                w.sync_uid, w.rel_path,
+                c.sync_uid, c.rel_path,
+                pli.note, pli.added_at, pli.deleted_at, pli.updated_at
+         FROM personal_list_items pli
+         JOIN personal_lists pl ON pl.id = pli.list_id
+         JOIN works w ON w.id = pli.work_id
+         LEFT JOIN chapters c ON c.id = pli.chapter_id
+         WHERE pli.updated_at > ?1 AND w.deleted_at IS NULL
+         ORDER BY pli.updated_at ASC",
+    )?;
+    let personal_list_items = pli_stmt
+        .query_map([since], |r| {
+            Ok(PersonalListItemSyncRecord {
+                list_sync_uid: Some(r.get::<_, String>(0)?),
+                list_slug: r.get(1)?,
+                list_name: Some(r.get::<_, String>(2)?),
+                work_sync_uid: Some(r.get::<_, String>(3)?),
+                work_rel_path: Some(r.get::<_, String>(4)?),
+                chapter_sync_uid: r.get(5)?,
+                chapter_rel_path: r.get(6)?,
+                note: r.get(7)?,
+                added_at: r.get(8)?,
+                deleted_at: r.get(9)?,
+                updated_at: r.get(10)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // 永久阅读账本记录
+    let mut ledger_stmt = conn.prepare(
+        "SELECT record_key, work_key, source_id, manga_url, manga_title,
+                chapter_url, chapter_name, read_at, read_duration,
+                has_read_activity, completed, state_version, state_actor,
+                hidden, visibility_updated_at, updated_at
+         FROM reading_ledger
+         WHERE updated_at > ?1
+         ORDER BY updated_at ASC",
+    )?;
+    let ledger_records = ledger_stmt
+        .query_map([since], |r| {
+            Ok(ReadingLedgerSyncRecord {
+                record_key: r.get(0)?,
+                work_key: r.get(1)?,
+                source_id: r.get(2)?,
+                manga_url: r.get(3)?,
+                manga_title: r.get(4)?,
+                chapter_url: r.get(5)?,
+                chapter_name: r.get(6)?,
+                read_at: r.get(7)?,
+                read_duration: r.get(8)?,
+                has_read_activity: r.get::<_, i64>(9)? != 0,
+                completed: r.get::<_, i64>(10)? != 0,
+                state_version: r.get(11)?,
+                state_actor: r.get(12)?,
+                hidden: r.get::<_, i64>(13)? != 0,
+                visibility_updated_at: r.get(14)?,
+                updated_at: r.get(15)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // 随机冷却池（仅同步 1 小时窗口内最新的 50 条）
+    let cooldown_cutoff = server_time - 60 * 60 * 1000;
+    let mut cd_stmt = conn.prepare(
+        "SELECT w.sync_uid, w.rel_path, rc.picked_at
+         FROM random_cooldown rc
+         JOIN works w ON w.id = rc.work_id
+         WHERE rc.picked_at >= ?1 AND w.deleted_at IS NULL
+         ORDER BY rc.picked_at DESC
+         LIMIT 50",
+    )?;
+    let random_cooldowns = cd_stmt
+        .query_map([cooldown_cutoff], |r| {
+            Ok(RandomCooldownSyncRecord {
+                work_sync_uid: Some(r.get::<_, String>(0)?),
+                work_rel_path: Some(r.get::<_, String>(1)?),
+                picked_at: r.get(2)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
     Ok(SyncChangesResponse {
         server_time,
         works,
@@ -458,6 +688,10 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
         collections,
         collection_items,
         durations,
+        personal_lists,
+        personal_list_items,
+        ledger_records,
+        random_cooldowns,
     })
 }
 
@@ -549,6 +783,9 @@ pub fn merge_sync_changes(
     let mut applied_marks = 0usize;
     let mut applied_collections = 0usize;
     let mut applied_durations = 0usize;
+    let mut applied_personal_lists = 0usize;
+    let mut applied_ledger_records = 0usize;
+    let mut applied_cooldowns = 0usize;
     let mut unmatched_works = 0usize;
     let mut unmatched_chapters = 0usize;
     let mut unmatched_details: Vec<UnmatchedSyncItem> = Vec::new();
@@ -780,6 +1017,8 @@ pub fn merge_sync_changes(
             local_last_read,
             local_marked_read,
             local_last_opened,
+            local_history_hidden_at,
+            local_history_vis_updated,
             local_cover_hash,
             local_cover_updated,
             local_updated,
@@ -792,12 +1031,15 @@ pub fn merge_sync_changes(
             Option<i64>,
             Option<i64>,
             Option<i64>,
+            Option<i64>,
+            i64,
             Option<String>,
             i64,
             i64,
         ) = tx.query_row(
             "SELECT translated_title, read_page, is_read, bookmark, bookmark_updated_at,
                     last_read_at, marked_read_at, last_opened_at,
+                    history_hidden_at, history_visibility_updated_at,
                     custom_cover_hash, custom_cover_updated_at, updated_at
              FROM chapters WHERE id = ?1",
             [chapter_id],
@@ -814,6 +1056,8 @@ pub fn merge_sync_changes(
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
                 ))
             },
         )?;
@@ -849,10 +1093,28 @@ pub fn merge_sync_changes(
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
-        let merged_last_opened = match (local_last_opened, inc.last_opened_at) {
+        let remote_activity = match (inc.last_opened_at, inc.last_read_at) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
+        let merged_last_opened = match (local_last_opened, remote_activity) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+
+        let effective_read_at = merged_last_opened
+            .unwrap_or(0)
+            .max(merged_last_read.unwrap_or(0));
+        let (mut merged_history_hidden, merged_history_vis_updated) =
+            match inc.history_visibility_updated_at {
+                Some(rts) if rts > local_history_vis_updated => (inc.history_hidden_at, rts),
+                _ => (local_history_hidden_at, local_history_vis_updated),
+            };
+        if let Some(h_ts) = merged_history_hidden {
+            if effective_read_at > h_ts {
+                merged_history_hidden = None;
+            }
+        }
 
         let mut merged_read_page = local_read_page;
         if let Some(rp) = inc.read_page.map(|p| p.max(0)) {
@@ -905,6 +1167,8 @@ pub fn merge_sync_changes(
         if merged_last_read != local_last_read
             || merged_marked_read != local_marked_read
             || merged_last_opened != local_last_opened
+            || merged_history_hidden != local_history_hidden_at
+            || merged_history_vis_updated != local_history_vis_updated
         {
             changed = true;
         }
@@ -921,10 +1185,12 @@ pub fn merge_sync_changes(
                      last_read_at = ?6,
                      marked_read_at = ?7,
                      last_opened_at = ?8,
-                     custom_cover_hash = ?9,
-                     custom_cover_updated_at = ?10,
-                     updated_at = ?11
-                 WHERE id = ?12",
+                     history_hidden_at = ?9,
+                     history_visibility_updated_at = ?10,
+                     custom_cover_hash = ?11,
+                     custom_cover_updated_at = ?12,
+                     updated_at = ?13
+                 WHERE id = ?14",
                 params![
                     merged_trans,
                     merged_read_page,
@@ -934,6 +1200,8 @@ pub fn merge_sync_changes(
                     merged_last_read,
                     merged_marked_read,
                     merged_last_opened,
+                    merged_history_hidden,
+                    merged_history_vis_updated,
                     merged_cover_hash,
                     merged_cover_updated,
                     new_ts,
@@ -994,6 +1262,15 @@ pub fn merge_sync_changes(
                     mark.updated_at.max(now),
                 ],
             )?;
+            if mark.list_type == "flag" {
+                let _ = crate::db::personal_lists::sync_chapter_flag_to_default_marks(
+                    &tx,
+                    chapter_id,
+                    work_id,
+                    mark.deleted_at.is_none(),
+                    mark.updated_at.max(now),
+                );
+            }
             applied_marks += 1;
         }
     }
@@ -1152,6 +1429,391 @@ pub fn merge_sync_changes(
         }
     }
 
+    // 6) 合并完整自定义个人清单（PersonalListStore 对称互通 + 墓碑 LWW）
+    let mut pl_id_by_uid: HashMap<String, i64> = HashMap::new();
+    let mut pl_id_by_slug: HashMap<String, i64> = HashMap::new();
+    let mut pl_id_by_name: HashMap<String, i64> = HashMap::new();
+    {
+        let mut stmt = tx.prepare("SELECT id, sync_uid, slug, name FROM personal_lists")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            pl_id_by_uid.insert(row.1, row.0);
+            if let Some(slug) = row.2 {
+                pl_id_by_slug.insert(slug, row.0);
+            }
+            pl_id_by_name.insert(row.3, row.0);
+        }
+    }
+
+    for pl in &req.personal_lists {
+        let clean_name = pl.name.trim();
+        if clean_name.is_empty() {
+            continue;
+        }
+        let clean_slug = pl
+            .slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let color = crate::db::personal_lists::normalize_color_key(&pl.color_key);
+        let icon = crate::db::personal_lists::normalize_icon_key(&pl.icon_key);
+
+        let existing_id = pl
+            .sync_uid
+            .as_deref()
+            .and_then(|u| pl_id_by_uid.get(u).copied())
+            .or_else(|| clean_slug.as_deref().and_then(|s| pl_id_by_slug.get(s).copied()))
+            .or_else(|| pl_id_by_name.get(clean_name).copied());
+
+        if let Some(lid) = existing_id {
+            let local_ts: i64 = tx.query_row(
+                "SELECT updated_at FROM personal_lists WHERE id = ?1",
+                [lid],
+                |r| r.get(0),
+            )?;
+            if pl.updated_at > local_ts {
+                tx.execute(
+                    "UPDATE personal_lists
+                     SET name = ?1, color_key = ?2, icon_key = ?3, sort_order = ?4,
+                         deleted_at = ?5, updated_at = ?6
+                     WHERE id = ?7",
+                    params![
+                        clean_name,
+                        color,
+                        icon,
+                        pl.sort_order,
+                        pl.deleted_at,
+                        pl.updated_at,
+                        lid
+                    ],
+                )?;
+                applied_personal_lists += 1;
+            }
+        } else if pl.deleted_at.is_none() {
+            let uid = pl
+                .sync_uid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .unwrap_or_else(|| {
+                    clean_slug
+                        .as_deref()
+                        .map(|s| format!("preset:{s}"))
+                        .unwrap_or_else(new_sync_uid)
+                });
+            let created = if pl.created_at > 0 { pl.created_at } else { now };
+            let updated = pl.updated_at.max(created);
+            tx.execute(
+                "INSERT INTO personal_lists (sync_uid, slug, name, color_key, icon_key, sort_order, created_at, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+                params![uid, clean_slug, clean_name, color, icon, pl.sort_order, created, updated],
+            )?;
+            let new_id = tx.last_insert_rowid();
+            pl_id_by_uid.insert(uid, new_id);
+            if let Some(slug) = clean_slug {
+                pl_id_by_slug.insert(slug, new_id);
+            }
+            pl_id_by_name.insert(clean_name.to_string(), new_id);
+            applied_personal_lists += 1;
+        }
+    }
+
+    for item in &req.personal_list_items {
+        let Some(lid) = item
+            .list_sync_uid
+            .as_deref()
+            .and_then(|u| pl_id_by_uid.get(u).copied())
+            .or_else(|| {
+                item.list_slug
+                    .as_deref()
+                    .map(str::trim)
+                    .and_then(|s| pl_id_by_slug.get(s).copied())
+            })
+            .or_else(|| {
+                item.list_name
+                    .as_deref()
+                    .map(str::trim)
+                    .and_then(|n| pl_id_by_name.get(n).copied())
+            })
+        else {
+            continue;
+        };
+
+        let is_chapter_level = item
+            .chapter_sync_uid
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || item
+                .chapter_rel_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        let (work_id, chapter_id_opt, chapter_key) = if is_chapter_level {
+            let Some((cid, wid)) = find_local_chapter_id(
+                &tx,
+                item.chapter_sync_uid.as_deref(),
+                None,
+                item.chapter_rel_path.as_deref(),
+            )?
+            else {
+                if item.deleted_at.is_none() {
+                    unmatched_details.push(UnmatchedSyncItem {
+                        kind: "personal_list_item".to_string(),
+                        rel_path: item.chapter_rel_path.clone(),
+                        sync_uid: item.chapter_sync_uid.clone(),
+                        reason: "个人清单篇目在本机书库未找到".to_string(),
+                    });
+                }
+                continue;
+            };
+            (wid, Some(cid), cid)
+        } else {
+            let Some(wid) = find_local_work_id(
+                &tx,
+                item.work_sync_uid.as_deref(),
+                item.work_rel_path.as_deref(),
+            )?
+            else {
+                if item.deleted_at.is_none() {
+                    unmatched_details.push(UnmatchedSyncItem {
+                        kind: "personal_list_item".to_string(),
+                        rel_path: item.work_rel_path.clone(),
+                        sync_uid: item.work_sync_uid.clone(),
+                        reason: "个人清单作品在本机书库未找到".to_string(),
+                    });
+                }
+                continue;
+            };
+            (wid, None, 0)
+        };
+
+        let existing_ts: Option<i64> = tx
+            .query_row(
+                "SELECT updated_at FROM personal_list_items
+                 WHERE list_id = ?1 AND work_id = ?2 AND chapter_key = ?3",
+                params![lid, work_id, chapter_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_ts.is_none_or(|lts| item.updated_at > lts) {
+            tx.execute(
+                "INSERT INTO personal_list_items (list_id, work_id, chapter_id, chapter_key, note, added_at, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(list_id, work_id, chapter_key) DO UPDATE SET
+                    chapter_id = excluded.chapter_id,
+                    note = excluded.note,
+                    added_at = excluded.added_at,
+                    updated_at = excluded.updated_at,
+                    deleted_at = excluded.deleted_at",
+                params![
+                    lid,
+                    work_id,
+                    chapter_id_opt,
+                    chapter_key,
+                    item.note.trim(),
+                    item.added_at.max(1),
+                    item.updated_at.max(now),
+                    item.deleted_at,
+                ],
+            )?;
+            if let Some(cid) = chapter_id_opt {
+                let _ = crate::db::personal_lists::sync_default_marks_to_chapter_flag(
+                    &tx,
+                    lid,
+                    cid,
+                    work_id,
+                    item.deleted_at.is_none(),
+                    item.updated_at.max(now),
+                );
+            }
+            applied_personal_lists += 1;
+        }
+    }
+
+    // 7) 合并永久阅读账本（reading_ledger）—— 承载手机线上源历史与跨端历史兜底同步
+    for rec in &req.ledger_records {
+        if rec.record_key.trim().is_empty() {
+            continue;
+        }
+        let existing: Option<(i64, i64, i64, i64, i64, i64, i64)> = tx
+            .query_row(
+                "SELECT read_at, read_duration, has_read_activity, completed, state_version, hidden, visibility_updated_at
+                 FROM reading_ledger WHERE record_key = ?1",
+                [&rec.record_key],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        let (m_read_at, m_dur, m_act, m_comp, m_sv, m_actor, m_hidden, m_vis_ts) =
+            if let Some((l_ra, l_dur, l_act, l_comp, l_sv, l_hid, l_vis)) = existing {
+                let ra = l_ra.max(rec.read_at);
+                let dur = l_dur.max(rec.read_duration);
+                let act = if l_act != 0 || rec.has_read_activity { 1 } else { 0 };
+                let (comp, sv, actor) = if rec.state_version > l_sv {
+                    (i64::from(rec.completed), rec.state_version, rec.state_actor.clone())
+                } else if rec.state_version == l_sv && rec.completed {
+                    (1, l_sv, rec.state_actor.clone())
+                } else {
+                    (l_comp, l_sv, rec.state_actor.clone())
+                };
+                let (mut hid, vis_ts) = if rec.visibility_updated_at > l_vis {
+                    (i64::from(rec.hidden), rec.visibility_updated_at)
+                } else {
+                    (l_hid, l_vis)
+                };
+                if ra > vis_ts && ra > 0 {
+                    hid = 0;
+                }
+                (ra, dur, act, comp, sv, actor, hid, vis_ts)
+            } else {
+                (
+                    rec.read_at,
+                    rec.read_duration,
+                    i64::from(rec.has_read_activity),
+                    i64::from(rec.completed),
+                    rec.state_version,
+                    rec.state_actor.clone(),
+                    i64::from(rec.hidden),
+                    rec.visibility_updated_at,
+                )
+            };
+
+        tx.execute(
+            "INSERT INTO reading_ledger (
+                record_key, work_key, source_id, manga_url, manga_title,
+                chapter_url, chapter_name, read_at, read_duration,
+                has_read_activity, completed, state_version, state_actor,
+                hidden, visibility_updated_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(record_key) DO UPDATE SET
+                manga_title = CASE WHEN TRIM(excluded.manga_title) != '' THEN excluded.manga_title ELSE reading_ledger.manga_title END,
+                chapter_name = CASE WHEN TRIM(excluded.chapter_name) != '' THEN excluded.chapter_name ELSE reading_ledger.chapter_name END,
+                read_at = excluded.read_at,
+                read_duration = excluded.read_duration,
+                has_read_activity = excluded.has_read_activity,
+                completed = excluded.completed,
+                state_version = excluded.state_version,
+                state_actor = excluded.state_actor,
+                hidden = excluded.hidden,
+                visibility_updated_at = excluded.visibility_updated_at,
+                updated_at = MAX(reading_ledger.updated_at, excluded.updated_at)",
+            params![
+                rec.record_key,
+                rec.work_key,
+                rec.source_id,
+                rec.manga_url,
+                rec.manga_title,
+                rec.chapter_url,
+                rec.chapter_name,
+                m_read_at,
+                m_dur,
+                m_act,
+                m_comp,
+                m_sv,
+                m_actor,
+                m_hidden,
+                m_vis_ts,
+                rec.updated_at.max(now),
+            ],
+        )?;
+        applied_ledger_records += 1;
+
+        if rec.source_id == 0 {
+            let norm_rel = normalize_rel_path(&rec.chapter_url);
+            if let Some((cid, _)) = find_local_chapter_id(&tx, None, None, Some(&norm_rel))? {
+                if m_read_at > 0 {
+                    tx.execute(
+                        "UPDATE chapters
+                         SET last_read_at = MAX(COALESCE(last_read_at, 0), ?1),
+                             last_opened_at = MAX(COALESCE(last_opened_at, 0), ?1),
+                             is_read = CASE WHEN ?2 = 1 THEN 1 ELSE is_read END,
+                             history_hidden_at = CASE
+                                 WHEN ?3 = 1 AND ?4 > history_visibility_updated_at AND ?4 >= MAX(COALESCE(last_opened_at, 0), COALESCE(last_read_at, 0), ?1)
+                                 THEN ?4
+                                 WHEN ?3 = 0 AND ?1 > COALESCE(history_hidden_at, 0)
+                                 THEN NULL
+                                 ELSE history_hidden_at
+                             END,
+                             history_visibility_updated_at = MAX(history_visibility_updated_at, ?4),
+                             updated_at = MAX(updated_at, ?5)
+                         WHERE id = ?6",
+                        params![m_read_at, m_comp, m_hidden, m_vis_ts, now, cid],
+                    )?;
+                }
+                if m_dur > 0 && !req.client_id.trim().is_empty() {
+                    tx.execute(
+                        "INSERT INTO reading_duration_buckets (chapter_id, client_id, duration_ms, updated_at)
+                         VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(chapter_id, client_id) DO UPDATE SET
+                            duration_ms = MAX(duration_ms, excluded.duration_ms),
+                            updated_at = MAX(updated_at, excluded.updated_at)",
+                        params![cid, req.client_id.trim(), m_dur, rec.updated_at.max(now)],
+                    )?;
+                }
+            }
+        }
+    }
+
+    // 8) 合并随机冷却池（仅接受 1 小时窗口内的作品冷却记录并维持 50 部上限）
+    let cooldown_cutoff = now - 60 * 60 * 1000;
+    tx.execute("DELETE FROM random_cooldown WHERE picked_at < ?1", [cooldown_cutoff])?;
+    for cd in &req.random_cooldowns {
+        if cd.picked_at < cooldown_cutoff {
+            continue;
+        }
+        let Some(work_id) =
+            find_local_work_id(&tx, cd.work_sync_uid.as_deref(), cd.work_rel_path.as_deref())?
+        else {
+            continue;
+        };
+        let first_ch_id: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM chapters WHERE work_id = ?1 AND deleted_at IS NULL ORDER BY rel_path ASC LIMIT 1",
+                [work_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(ch_id) = first_ch_id else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO random_cooldown (work_id, chapter_id, picked_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(work_id) DO UPDATE SET
+                picked_at = MAX(picked_at, excluded.picked_at)",
+            params![work_id, ch_id, cd.picked_at],
+        )?;
+        applied_cooldowns += 1;
+    }
+    if applied_cooldowns > 0 {
+        tx.execute(
+            "DELETE FROM random_cooldown
+             WHERE id NOT IN (
+                 SELECT id FROM random_cooldown ORDER BY picked_at DESC, id DESC LIMIT 50
+             )",
+            [],
+        )?;
+    }
+
     if !req.client_id.trim().is_empty() {
         upsert_sync_client(&tx, &req.client_id, &req.device_name, Some(now))?;
     }
@@ -1168,6 +1830,9 @@ pub fn merge_sync_changes(
         applied_marks,
         applied_collections,
         applied_durations,
+        applied_personal_lists,
+        applied_ledger_records,
+        applied_cooldowns,
         unmatched_works,
         unmatched_chapters,
         unmatched_details,
@@ -1177,6 +1842,10 @@ pub fn merge_sync_changes(
         server_collections: delta.collections,
         server_collection_items: delta.collection_items,
         server_durations: delta.durations,
+        server_personal_lists: delta.personal_lists,
+        server_personal_list_items: delta.personal_list_items,
+        server_ledger_records: delta.ledger_records,
+        server_random_cooldowns: delta.random_cooldowns,
     })
 }
 
@@ -1276,6 +1945,10 @@ mod tests {
                     duration_ms: 120_000,
                     updated_at: t0 + 5000,
                 }],
+                personal_lists: vec![],
+                personal_list_items: vec![],
+                ledger_records: vec![],
+                random_cooldowns: vec![],
             },
         )
         .unwrap();
@@ -1317,10 +1990,155 @@ mod tests {
                 collections: vec![],
                 collection_items: vec![],
                 durations: vec![],
+                personal_lists: vec![],
+                personal_list_items: vec![],
+                ledger_records: vec![],
+                random_cooldowns: vec![],
             },
         )
         .unwrap();
         assert_eq!(resp2.applied_marks, 1);
         assert!(resp2.server_marks[0].deleted_at.is_some());
+    }
+
+    #[test]
+    fn sync_v2_merges_personal_lists_ledger_cooldown_and_history_visibility() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let t0 = now_unix_ms() - 60_000;
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/Lib', 'Lib', 1, ?1, ?1)",
+            [t0],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        let w_uid = new_sync_uid();
+        let c_uid = new_sync_uid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistX', 0, 'ArtistX', ?3, ?3)",
+            params![w_uid, rid, t0],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, last_opened_at, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistX/Ep1.cbz', 'zip', 'Ep1', 25, 1, 0, ?3, ?3, ?3)",
+            params![c_uid, wid, t0],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+
+        let t1 = t0 + 20_000;
+        let resp = merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "mihon-phone-test".to_string(),
+                device_name: "Pixel".to_string(),
+                since: 0,
+                works: vec![],
+                chapters: vec![IncomingChapterSync {
+                    sync_uid: Some(c_uid.clone()),
+                    rel_path: Some("ArtistX/Ep1.cbz".to_string()),
+                    read_page: Some(12),
+                    is_read: Some(false),
+                    last_read_at: Some(t1),
+                    last_opened_at: Some(t1),
+                    updated_at: t1,
+                    ..Default::default()
+                }],
+                marks: vec![],
+                collections: vec![],
+                collection_items: vec![],
+                durations: vec![],
+                personal_lists: vec![PersonalListSyncRecord {
+                    sync_uid: Some("pl-custom-1".to_string()),
+                    slug: None,
+                    name: "待精读".to_string(),
+                    color_key: "purple".to_string(),
+                    icon_key: "star".to_string(),
+                    sort_order: 5,
+                    created_at: t1,
+                    updated_at: t1,
+                    deleted_at: None,
+                }],
+                personal_list_items: vec![PersonalListItemSyncRecord {
+                    list_sync_uid: Some("pl-custom-1".to_string()),
+                    list_slug: None,
+                    list_name: Some("待精读".to_string()),
+                    work_sync_uid: Some(w_uid.clone()),
+                    work_rel_path: Some("ArtistX".to_string()),
+                    chapter_sync_uid: None,
+                    chapter_rel_path: None,
+                    note: "画风很稳".to_string(),
+                    added_at: t1,
+                    updated_at: t1,
+                    deleted_at: None,
+                }],
+                ledger_records: vec![ReadingLedgerSyncRecord {
+                    record_key: "online:999:/m/1:/c/1".to_string(),
+                    work_key: "online:999:/m/1".to_string(),
+                    source_id: 999,
+                    manga_url: "/m/1".to_string(),
+                    manga_title: "手机线上连载".to_string(),
+                    chapter_url: "/c/1".to_string(),
+                    chapter_name: "第 5 话".to_string(),
+                    read_at: t1,
+                    read_duration: 45_000,
+                    has_read_activity: true,
+                    completed: true,
+                    state_version: 2,
+                    state_actor: "phone".to_string(),
+                    hidden: false,
+                    visibility_updated_at: t1,
+                    updated_at: t1,
+                }],
+                random_cooldowns: vec![RandomCooldownSyncRecord {
+                    work_sync_uid: Some(w_uid.clone()),
+                    work_rel_path: Some("ArtistX".to_string()),
+                    picked_at: t1,
+                }],
+            },
+        )
+        .unwrap();
+
+        assert_eq!(resp.applied_chapters, 1);
+        assert_eq!(resp.applied_personal_lists, 2); // 1 清单 + 1 条目
+        assert_eq!(resp.applied_ledger_records, 1);
+        assert_eq!(resp.applied_cooldowns, 1);
+
+        // 验证本地章节 last_opened_at 已同步推进至 t1
+        let opened_at: Option<i64> = conn
+            .query_row(
+                "SELECT last_opened_at FROM chapters WHERE id = ?1",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(opened_at, Some(t1));
+
+        // 验证个人清单与备注可读
+        let lists = crate::db::personal_lists::list_personal_lists(&conn).unwrap();
+        let custom = lists.iter().find(|l| l.name == "待精读").unwrap();
+        assert_eq!(custom.color_key, "purple");
+        assert_eq!(custom.item_count, 1);
+        let items =
+            crate::db::personal_lists::list_personal_list_items(&conn, Some(custom.id), None, None)
+                .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].note, "画风很稳");
+
+        // 验证冷却池已写入
+        let cool_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM random_cooldown WHERE work_id = ?1",
+                [wid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cool_count, 1);
     }
 }

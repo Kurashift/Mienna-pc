@@ -2,20 +2,24 @@ import { useCallback, useEffect, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Minimize2, Power, Upload } from "lucide-react";
+import { Minimize2, Power, Upload, X } from "lucide-react";
 import {
   createRoot,
   exitApp,
   fetchHealth,
+  fetchLanStatus,
+  fetchRelayConfig,
   fetchRoots,
   getLibrarySourceMode,
   hideAppToTray,
   isPhonePeerConfigured,
+  isRelaySyncRunning,
   loadPhonePeerConfig,
   pickFolderDialog,
   pickRandomChapter,
   setLibrarySourceMode,
   subscribeLibrarySource,
+  subscribeRelaySyncState,
   toggleAppFullscreen,
   triggerScan,
   triggerSilentRelaySync,
@@ -35,17 +39,25 @@ import {
 import type { HealthState } from "./components/BackendStatusPanel";
 import { HistoryView } from "./components/HistoryView";
 import { ImportModal } from "./components/ImportModal";
-import { LibraryView } from "./components/LibraryView";
+import {
+  LibraryView,
+  type ShelfFilterState,
+  type SyncIndicatorState,
+} from "./components/LibraryView";
 import {
   NavigationRail,
   type NavTab,
   type ThemeId,
 } from "./components/NavigationRail";
+import { PersonalListsView } from "./components/PersonalListsView";
 import {
   ReaderView,
   type RandomHistoryEntry,
 } from "./components/ReaderView";
-import { SettingsView } from "./components/SettingsView";
+import {
+  SettingsView,
+  type SettingsNavigationTarget,
+} from "./components/SettingsView";
 import { WorkDetailView } from "./components/WorkDetailView";
 
 interface ReaderSession {
@@ -57,6 +69,55 @@ interface ReaderSession {
 interface SelectedWorkState {
   workId: number;
   markFilter?: MarkFilterMode;
+}
+
+const SHELF_FILTER_STORAGE_KEY = "mienna.shelf.filter.v1";
+
+function loadInitialShelfFilter(): ShelfFilterState {
+  const defaults: ShelfFilterState = {
+    queryText: "",
+    statusFilter: "all",
+    markMode: "none",
+    selectedRootId: undefined,
+    selectedCategoryId: undefined,
+    selectedPersonalListId: undefined,
+    sort: "title",
+    sortDir: "asc",
+  };
+  try {
+    const raw = localStorage.getItem(SHELF_FILTER_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<ShelfFilterState>;
+    return {
+      ...defaults,
+      statusFilter:
+        parsed.statusFilter === "remaining" ||
+        parsed.statusFilter === "in_progress" ||
+        parsed.statusFilter === "finished"
+          ? parsed.statusFilter
+          : "all",
+      markMode:
+        parsed.markMode === "good_doujin" || parsed.markMode === "flagged"
+          ? parsed.markMode
+          : "none",
+      selectedRootId:
+        typeof parsed.selectedRootId === "number"
+          ? parsed.selectedRootId
+          : undefined,
+      selectedCategoryId:
+        typeof parsed.selectedCategoryId === "number"
+          ? parsed.selectedCategoryId
+          : undefined,
+      selectedPersonalListId:
+        typeof parsed.selectedPersonalListId === "number"
+          ? parsed.selectedPersonalListId
+          : undefined,
+      sort: parsed.sort ?? "title",
+      sortDir: parsed.sortDir === "desc" ? "desc" : "asc",
+    };
+  } catch {
+    return defaults;
+  }
 }
 
 export function App() {
@@ -76,10 +137,23 @@ export function App() {
     () => loadPhonePeerConfig().deviceName,
   );
 
+  // 单一事实来源：书架全局筛选上下文（供书架展示与阅读器跨作者随机共用）
+  const [shelfFilter, setShelfFilter] = useState<ShelfFilterState>(
+    loadInitialShelfFilter,
+  );
+  const [activeTagFilter, setActiveTagFilter] = useState<TagItem | null>(null);
+
+  // 顶栏同步呼吸状态 + 设置一步直达导航指令
+  const [syncIndicator, setSyncIndicator] = useState<SyncIndicatorState>({
+    status: "off",
+    label: "",
+  });
+  const [settingsNav, setSettingsNav] =
+    useState<SettingsNavigationTarget | null>(null);
+
   const [selectedWork, setSelectedWork] = useState<SelectedWorkState | null>(
     null,
   );
-  const [activeTagFilter, setActiveTagFilter] = useState<TagItem | null>(null);
   const [readerSession, setReaderSession] = useState<ReaderSession | null>(
     null,
   );
@@ -92,9 +166,8 @@ export function App() {
     null,
   );
 
-  // 退出选择弹窗（最小化到托盘 / 直接退出 + 不再提醒）
+  // 极简留白关闭弹窗（点击即执行，不再二次确认）
   const [closeModalOpen, setCloseModalOpen] = useState(false);
-  const [closeChoice, setCloseChoice] = useState<"tray" | "exit">("tray");
   const [rememberCloseChoice, setRememberCloseChoice] = useState(false);
 
   const { shortcuts } = useShortcuts();
@@ -116,6 +189,77 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
+    try {
+      const toPersist = {
+        statusFilter: shelfFilter.statusFilter,
+        markMode: shelfFilter.markMode,
+        selectedRootId: shelfFilter.selectedRootId,
+        selectedCategoryId: shelfFilter.selectedCategoryId,
+        selectedPersonalListId: shelfFilter.selectedPersonalListId,
+        sort: shelfFilter.sort,
+        sortDir: shelfFilter.sortDir,
+      };
+      localStorage.setItem(SHELF_FILTER_STORAGE_KEY, JSON.stringify(toPersist));
+    } catch {
+      // 忽略
+    }
+  }, [shelfFilter]);
+
+  const refreshSyncIndicator = useCallback(async () => {
+    const syncingNow = isRelaySyncRunning();
+    try {
+      const [relay, lan] = await Promise.all([
+        fetchRelayConfig().catch(() => null),
+        fetchLanStatus().catch(() => null),
+      ]);
+      const cloudReady =
+        relay?.mode === "cloud" &&
+        relay.cloud_url.trim().length > 0 &&
+        relay.cloud_passphrase.trim().length >= 4;
+      const folderReady =
+        relay?.mode === "folder" && relay.folder_path.trim().length > 0;
+      const webdavReady =
+        relay?.mode === "webdav" && relay.webdav_url.trim().length > 0;
+      const lanRunning = Boolean(lan?.running);
+      const phoneLinked = isPhonePeerConfigured();
+
+      const activeChannels: string[] = [];
+      if (cloudReady) activeChannels.push("云同步");
+      else if (webdavReady) activeChannels.push("WebDAV");
+      else if (folderReady) activeChannels.push("共享目录");
+      if (lanRunning) activeChannels.push("局域网共享");
+      else if (phoneLinked) activeChannels.push("手机共享");
+
+      if (syncingNow) {
+        setSyncIndicator({
+          status: "syncing",
+          label: "正在同步数据…（点击查看多端同步）",
+        });
+      } else if (activeChannels.length > 0) {
+        setSyncIndicator({
+          status: "active",
+          label: `${activeChannels.join(" · ")}运行中（点击查看多端同步）`,
+        });
+      } else {
+        setSyncIndicator({ status: "off", label: "" });
+      }
+    } catch {
+      if (syncingNow) {
+        setSyncIndicator({
+          status: "syncing",
+          label: "正在同步数据…",
+        });
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    return subscribeRelaySyncState(() => {
+      void refreshSyncIndicator();
+    });
+  }, [refreshSyncIndicator]);
+
+  useEffect(() => {
     return subscribeLibrarySource(() => {
       const nextMode = getLibrarySourceMode();
       const cfg = loadPhonePeerConfig();
@@ -125,8 +269,25 @@ export function App() {
       setSelectedWork(null);
       setReaderSession(null);
       setRefreshSignal((n) => n + 1);
+      void refreshSyncIndicator();
     });
-  }, []);
+  }, [refreshSyncIndicator]);
+
+  // 窗口切回前台时自动静默同步一次（60 秒冷却），确保手机刚看的进度/历史立刻出现在 PC
+  useEffect(() => {
+    const onResume = () => {
+      if (document.visibilityState === "hidden") return;
+      void triggerSilentRelaySync(60_000).then((synced) => {
+        if (synced) bumpRefresh();
+      });
+    };
+    window.addEventListener("focus", onResume);
+    document.addEventListener("visibilitychange", onResume);
+    return () => {
+      window.removeEventListener("focus", onResume);
+      document.removeEventListener("visibilitychange", onResume);
+    };
+  }, [bumpRefresh]);
 
   // 全局全屏快捷键（默认 F11，支持在设置中自定义）
   useEffect(() => {
@@ -146,7 +307,7 @@ export function App() {
     return () => window.removeEventListener("keydown", onGlobalKeyDown);
   }, [shortcuts.toggleFullscreen]);
 
-  // 监听主窗口关闭请求：按用户偏好直接执行或弹出业界通用退出选择弹窗
+  // 监听主窗口关闭请求：按用户偏好直接执行或弹出极简留白关闭卡片
   useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
@@ -171,27 +332,29 @@ export function App() {
     };
   }, []);
 
-  const handleConfirmCloseAction = useCallback(() => {
-    setCloseModalOpen(false);
-    if (rememberCloseChoice) {
-      saveCloseBehavior(closeChoice);
-    }
-    if (closeChoice === "tray") {
-      void hideAppToTray();
-    } else {
-      void exitApp();
-    }
-  }, [closeChoice, rememberCloseChoice]);
+  const executeCloseAction = useCallback(
+    (choice: "tray" | "exit") => {
+      setCloseModalOpen(false);
+      if (rememberCloseChoice) {
+        saveCloseBehavior(choice);
+      }
+      if (choice === "tray") {
+        void hideAppToTray();
+      } else {
+        void exitApp();
+      }
+    },
+    [rememberCloseChoice],
+  );
 
   useEffect(() => {
     if (!closeModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") setCloseModalOpen(false);
-      else if (e.key === "Enter") handleConfirmCloseAction();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [closeModalOpen, handleConfirmCloseAction]);
+  }, [closeModalOpen]);
 
   // 全局屏蔽无意义的浏览器原生右键菜单（输入框与纯文本选中场景除外）
   useEffect(() => {
@@ -242,13 +405,15 @@ export function App() {
     const controller = new AbortController();
     void checkHealth(controller.signal).then(() => {
       void loadRoots();
+      void refreshSyncIndicator();
       // 启动后在后台静默同步一次（未配置或离线时自动跳过，不打扰阅读）
       void triggerSilentRelaySync(0).then((synced) => {
         if (synced) bumpRefresh();
+        void refreshSyncIndicator();
       });
     });
     return () => controller.abort();
-  }, [checkHealth, loadRoots, bumpRefresh]);
+  }, [checkHealth, loadRoots, refreshSyncIndicator, bumpRefresh]);
 
   // 监听 Tauri 原生窗口拖放事件，支持拖放压缩包/文件夹直接导入
   useEffect(() => {
@@ -322,16 +487,38 @@ export function App() {
     setImportModalPaths([]);
   }, [roots.length, showNotice]);
 
+  // 单一事实来源：构造当前书架筛选对应的普通随机上下文（不锁定 work_id）
+  const buildActiveShelfRandomScope = useCallback(
+    (anchorWorkId?: number): RandomPickRequest => ({
+      pool: "filtered",
+      q: shelfFilter.queryText.trim() || undefined,
+      status: shelfFilter.statusFilter,
+      mark_mode: shelfFilter.markMode,
+      root_id: shelfFilter.selectedRootId,
+      collection_id: shelfFilter.selectedCategoryId,
+      personal_list_id: shelfFilter.selectedPersonalListId,
+      tag_id: activeTagFilter?.id,
+      ...(anchorWorkId !== undefined ? { anchor_work_id: anchorWorkId } : {}),
+    }),
+    [shelfFilter, activeTagFilter],
+  );
+
   const handleOpenReader = useCallback(
     (
       chapterId: number,
       initialPage?: number,
-      randomScope: RandomPickRequest = {},
+      randomScope?: RandomPickRequest,
     ) => {
+      const mergedScope: RandomPickRequest = {
+        ...buildActiveShelfRandomScope(randomScope?.anchor_work_id),
+        ...(randomScope ?? {}),
+        pool: "filtered",
+        work_id: undefined,
+      };
       setRandomStack([]);
-      setReaderSession({ chapterId, initialPage, randomScope });
+      setReaderSession({ chapterId, initialPage, randomScope: mergedScope });
     },
-    [],
+    [buildActiveShelfRandomScope],
   );
 
   const handleSelectChapterInReader = useCallback(
@@ -339,10 +526,10 @@ export function App() {
       setReaderSession((prev) => ({
         chapterId,
         initialPage,
-        randomScope: prev?.randomScope ?? {},
+        randomScope: prev?.randomScope ?? buildActiveShelfRandomScope(),
       }));
     },
-    [],
+    [buildActiveShelfRandomScope],
   );
 
   const handleRandomPickFromShelf = useCallback(
@@ -350,10 +537,24 @@ export function App() {
       try {
         const picked = await pickRandomChapter(scope);
         setRandomStack([]);
+        // 即便单次抽取来自详情页「本合集随机」（pool: in_work），进入阅读器后的后续普通随机仍跨作者遵循当前书架筛选 + 锚点分类
+        const readerScope: RandomPickRequest =
+          scope.pool === "good_doujin"
+            ? {
+                ...buildActiveShelfRandomScope(picked.work_id),
+                pool: "filtered",
+              }
+            : {
+                ...buildActiveShelfRandomScope(picked.work_id),
+                ...(scope.pool === "in_work" ? {} : scope),
+                pool: "filtered",
+                work_id: undefined,
+                anchor_work_id: picked.work_id,
+              };
         setReaderSession({
           chapterId: picked.chapter_id,
           initialPage: picked.read_page,
-          randomScope: scope,
+          randomScope: readerScope,
         });
         if (picked.cooldown_reset) {
           showNotice("本池冷却已自动重置");
@@ -362,7 +563,7 @@ export function App() {
         showNotice(err instanceof Error ? err.message : "没有可抽取的作品");
       }
     },
-    [showNotice],
+    [buildActiveShelfRandomScope, showNotice],
   );
 
   const handleRandomNextInReader = useCallback(
@@ -372,19 +573,21 @@ export function App() {
       currentChapterId: number,
       currentPage: number,
     ) => {
-      const baseScope = readerSession?.randomScope ?? {};
+      const baseScope = buildActiveShelfRandomScope(currentWorkId);
       const requestScope: RandomPickRequest =
         pool === "good_doujin"
           ? {
               pool: "good_doujin",
-              root_id: baseScope.root_id,
+              root_id: shelfFilter.selectedRootId,
               exclude_work_id: currentWorkId,
               exclude_chapter_id: currentChapterId,
             }
           : {
               ...baseScope,
-              pool: baseScope.work_id ? "in_work" : "filtered",
-              exclude_work_id: baseScope.work_id ? undefined : currentWorkId,
+              pool: "filtered",
+              work_id: undefined,
+              anchor_work_id: currentWorkId,
+              exclude_work_id: currentWorkId,
               exclude_chapter_id: currentChapterId,
             };
 
@@ -397,10 +600,7 @@ export function App() {
         setReaderSession({
           chapterId: picked.chapter_id,
           initialPage: picked.read_page,
-          randomScope:
-            pool === "good_doujin"
-              ? { pool: "good_doujin", root_id: baseScope.root_id }
-              : baseScope,
+          randomScope: buildActiveShelfRandomScope(picked.work_id),
         });
         if (picked.cooldown_reset) {
           showNotice(
@@ -413,7 +613,7 @@ export function App() {
         showNotice(err instanceof Error ? err.message : "没有更多候选本子");
       }
     },
-    [readerSession, showNotice],
+    [buildActiveShelfRandomScope, shelfFilter.selectedRootId, showNotice],
   );
 
   const handleRandomBackInReader = useCallback(() => {
@@ -423,24 +623,36 @@ export function App() {
       setReaderSession((curr) => ({
         chapterId: last.chapterId,
         initialPage: last.pageIndex,
-        randomScope: curr?.randomScope ?? {},
+        randomScope: curr?.randomScope ?? buildActiveShelfRandomScope(),
       }));
       return prev.slice(0, -1);
     });
-  }, []);
+  }, [buildActiveShelfRandomScope]);
 
   const handleCloseReader = useCallback(() => {
     setReaderSession(null);
     setRandomStack([]);
     bumpRefresh();
     // 退出阅读器后在后台静默推送最新阅读进度（仅在启用云同步/离线中转时生效）
-    void triggerSilentRelaySync(3_000);
+    void triggerSilentRelaySync(3_000).then((synced) => {
+      if (synced) bumpRefresh();
+    });
   }, [bumpRefresh]);
 
   const handleSelectTab = (tab: NavTab) => {
     setSelectedWork(null);
     setActiveTab(tab);
   };
+
+  const handleOpenSyncSettings = useCallback(() => {
+    setSelectedWork(null);
+    setSettingsNav({
+      category: "data",
+      dataSubPage: "sync",
+      token: Date.now(),
+    });
+    setActiveTab("settings");
+  }, []);
 
   const handleToggleTheme = () => {
     setTheme((prev) => (prev === "mihon-dark" ? "mihon-light" : "mihon-dark"));
@@ -492,6 +704,10 @@ export function App() {
           <LibraryView
             roots={roots}
             scanning={scanning}
+            filter={shelfFilter}
+            onChangeFilter={setShelfFilter}
+            syncIndicator={syncIndicator}
+            onOpenSyncSettings={handleOpenSyncSettings}
             onScanAll={() => void handleScanAll()}
             onOpenAddRoot={() => void handleOpenAddRoot()}
             onOpenWork={(workId, markFilter) =>
@@ -506,6 +722,15 @@ export function App() {
               void loadRoots();
               bumpRefresh();
             }}
+            refreshSignal={refreshSignal}
+          />
+        ) : activeTab === "lists" ? (
+          <PersonalListsView
+            onOpenReader={(chapterId, page) =>
+              handleOpenReader(chapterId, page)
+            }
+            onOpenWork={(workId) => setSelectedWork({ workId })}
+            onNotify={showNotice}
             refreshSignal={refreshSignal}
           />
         ) : activeTab === "history" ? (
@@ -529,6 +754,7 @@ export function App() {
             onOpenImport={handleOpenImport}
             onNotify={showNotice}
             refreshSignal={refreshSignal}
+            initialNavigation={settingsNav}
           />
         )}
       </div>
@@ -574,7 +800,7 @@ export function App() {
         />
       )}
 
-      {/* 业界通用关闭选择弹窗（最小化到托盘 / 直接退出 + 不再提醒） */}
+      {/* 极简留白关闭卡片：一步直点，无冗长副标题与冗余确认按钮 */}
       {closeModalOpen && (
         <div
           onClick={() => setCloseModalOpen(false)}
@@ -582,80 +808,51 @@ export function App() {
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex w-full max-w-sm flex-col gap-4 rounded-2xl border border-outline-variant/70 bg-surface-container-high p-5 shadow-2xl"
+            className="flex w-full max-w-[300px] flex-col gap-5 rounded-3xl border border-outline-variant/50 bg-surface-container-high p-6 shadow-2xl"
           >
-            <h3 className="text-sm font-semibold text-on-surface">
-              关闭 Mienna
-            </h3>
-
-            <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-on-surface">
+                关闭 Mienna
+              </h3>
               <button
                 type="button"
-                onClick={() => setCloseChoice("tray")}
-                className={`flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
-                  closeChoice === "tray"
-                    ? "border-primary bg-secondary-container/70 text-on-surface"
-                    : "border-outline-variant/50 bg-surface-container text-on-surface-variant hover:bg-surface-container-highest"
-                }`}
+                onClick={() => setCloseModalOpen(false)}
+                aria-label="取消"
+                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
               >
-                <Minimize2 className="h-4 w-4 shrink-0 text-primary" />
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-medium text-on-surface">
-                    最小化到系统托盘
-                  </div>
-                  <div className="mt-0.5 text-[11px] text-on-surface-variant">
-                    点击右下角托盘图标秒开，保持后台待命
-                  </div>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setCloseChoice("exit")}
-                className={`flex cursor-pointer items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
-                  closeChoice === "exit"
-                    ? "border-primary bg-secondary-container/70 text-on-surface"
-                    : "border-outline-variant/50 bg-surface-container text-on-surface-variant hover:bg-surface-container-highest"
-                }`}
-              >
-                <Power className="h-4 w-4 shrink-0 text-error" />
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-medium text-on-surface">
-                    直接退出程序
-                  </div>
-                  <div className="mt-0.5 text-[11px] text-on-surface-variant">
-                    完全关闭窗口与本地服务进程
-                  </div>
-                </div>
+                <X className="h-4 w-4" />
               </button>
             </div>
 
-            <label className="flex cursor-pointer items-center gap-2 text-xs text-on-surface-variant select-none">
+            <div className="flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={() => executeCloseAction("tray")}
+                className="flex h-11 cursor-pointer items-center justify-center gap-2 rounded-2xl bg-secondary-container text-xs font-medium text-on-secondary-container transition-opacity hover:opacity-90"
+              >
+                <Minimize2 className="h-4 w-4" />
+                最小化到托盘
+              </button>
+
+              <button
+                type="button"
+                onClick={() => executeCloseAction("exit")}
+                className="flex h-11 cursor-pointer items-center justify-center gap-2 rounded-2xl bg-surface-container text-xs font-medium text-on-surface transition-colors hover:bg-error-container hover:text-on-error-container"
+              >
+                <Power className="h-4 w-4" />
+                直接退出
+              </button>
+            </div>
+
+            <label className="flex cursor-pointer items-center justify-center gap-2 pt-0.5 text-[11px] text-on-surface-variant select-none">
               <input
                 type="checkbox"
                 checked={rememberCloseChoice}
                 onChange={(e) => setRememberCloseChoice(e.target.checked)}
                 className="h-3.5 w-3.5 accent-primary"
               />
-              <span>记住我的选择，不再提醒（可在设置中修改）</span>
+              <span>记住选择</span>
             </label>
-
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setCloseModalOpen(false)}
-                className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-              >
-                取消
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmCloseAction}
-                className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary hover:opacity-90"
-              >
-                确定
-              </button>
-            </div>
           </div>
         </div>
       )}

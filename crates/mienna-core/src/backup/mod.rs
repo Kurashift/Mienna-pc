@@ -31,6 +31,40 @@ pub struct TachibkBackup {
     pub backup_marks: Vec<TachibkMarks>,
     #[prost(message, optional, tag = "108")]
     pub reading_ledger: Option<TachibkReadingLedger>,
+    #[prost(message, repeated, tag = "109")]
+    pub backup_personal_lists: Vec<TachibkPersonalList>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TachibkPersonalList {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, optional, tag = "2")]
+    pub slug: Option<String>,
+    #[prost(string, tag = "3")]
+    pub color_key: String,
+    #[prost(string, tag = "4")]
+    pub icon_key: String,
+    #[prost(int32, tag = "5")]
+    pub sort_order: i32,
+    #[prost(int64, tag = "6")]
+    pub created_at: i64,
+    #[prost(message, repeated, tag = "7")]
+    pub items: Vec<TachibkPersonalListItem>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TachibkPersonalListItem {
+    #[prost(int64, tag = "1")]
+    pub source_id: i64,
+    #[prost(string, tag = "2")]
+    pub manga_url: String,
+    #[prost(string, optional, tag = "3")]
+    pub chapter_url: Option<String>,
+    #[prost(string, tag = "4")]
+    pub note: String,
+    #[prost(int64, tag = "5")]
+    pub added_at: i64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -528,6 +562,7 @@ pub fn import_tachibk_bytes(
                      bookmark = ?4,
                      bookmark_updated_at = CASE WHEN ?4 != bookmark THEN ?5 ELSE bookmark_updated_at END,
                      last_read_at = ?6,
+                     last_opened_at = CASE WHEN ?6 IS NOT NULL THEN MAX(COALESCE(last_opened_at, 0), ?6) ELSE last_opened_at END,
                      marked_read_at = ?7,
                      custom_cover_path = COALESCE(?8, custom_cover_path),
                      custom_cover_hash = COALESCE(?9, custom_cover_hash),
@@ -604,7 +639,122 @@ pub fn import_tachibk_bytes(
             ),
             params![chapter_id, work_id, marked_at, now],
         )?;
+        if mark.list_type == 0 {
+            let _ = crate::db::personal_lists::sync_chapter_flag_to_default_marks(
+                &tx,
+                chapter_id,
+                work_id,
+                true,
+                marked_at.max(now),
+            );
+        }
         report.imported_marks += 1;
+    }
+
+    // 3.5) 导入完整自定义个人清单（BackupPersonalList, tag 109）
+    for plist in &backup.backup_personal_lists {
+        let clean_name = plist.name.trim();
+        if clean_name.is_empty() {
+            continue;
+        }
+        let clean_slug = plist
+            .slug
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let color = crate::db::personal_lists::normalize_color_key(&plist.color_key);
+        let icon = crate::db::personal_lists::normalize_icon_key(&plist.icon_key);
+
+        let existing_id: Option<i64> = if let Some(ref slug) = clean_slug {
+            tx.query_row(
+                "SELECT id FROM personal_lists WHERE slug = ?1",
+                [slug],
+                |r| r.get(0),
+            )
+            .optional()?
+        } else {
+            tx.query_row(
+                "SELECT id FROM personal_lists WHERE name = ?1 LIMIT 1",
+                [clean_name],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+
+        let lid = if let Some(id) = existing_id {
+            tx.execute(
+                "UPDATE personal_lists SET name = ?1, color_key = ?2, icon_key = ?3, deleted_at = NULL, updated_at = ?4 WHERE id = ?5",
+                params![clean_name, color, icon, now, id],
+            )?;
+            id
+        } else {
+            let uid = clean_slug
+                .as_deref()
+                .map(|s| format!("preset:{s}"))
+                .unwrap_or_else(new_sync_uid);
+            let created = if plist.created_at > 0 {
+                plist.created_at
+            } else {
+                now
+            };
+            tx.execute(
+                "INSERT INTO personal_lists (sync_uid, slug, name, color_key, icon_key, sort_order, created_at, updated_at, deleted_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL)",
+                params![
+                    uid,
+                    clean_slug,
+                    clean_name,
+                    color,
+                    icon,
+                    i64::from(plist.sort_order),
+                    created,
+                    now
+                ],
+            )?;
+            tx.last_insert_rowid()
+        };
+
+        for item in &plist.items {
+            if item.source_id != 0 {
+                continue;
+            }
+            let added_at = item.added_at.max(1);
+            if let Some(ref ch_url) = item.chapter_url {
+                let norm_ch = normalize_rel_path(ch_url);
+                if let Some((cid, wid)) = find_local_chapter_id(&tx, None, None, Some(&norm_ch))? {
+                    tx.execute(
+                        "INSERT INTO personal_list_items (list_id, work_id, chapter_id, chapter_key, note, added_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6, NULL)
+                         ON CONFLICT(list_id, work_id, chapter_key) DO UPDATE SET
+                            note = CASE WHEN TRIM(excluded.note) != '' THEN excluded.note ELSE personal_list_items.note END,
+                            added_at = MAX(personal_list_items.added_at, excluded.added_at),
+                            updated_at = MAX(personal_list_items.updated_at, excluded.updated_at),
+                            deleted_at = NULL",
+                        params![lid, wid, cid, item.note.trim(), added_at, now],
+                    )?;
+                    let _ = crate::db::personal_lists::sync_default_marks_to_chapter_flag(
+                        &tx, lid, cid, wid, true, now,
+                    );
+                    report.imported_marks += 1;
+                }
+            } else {
+                let norm_work = normalize_rel_path(&item.manga_url);
+                if let Some(wid) = find_local_work_id(&tx, None, Some(&norm_work))? {
+                    tx.execute(
+                        "INSERT INTO personal_list_items (list_id, work_id, chapter_id, chapter_key, note, added_at, updated_at, deleted_at)
+                         VALUES (?1, ?2, NULL, 0, ?3, ?4, ?5, NULL)
+                         ON CONFLICT(list_id, work_id, chapter_key) DO UPDATE SET
+                            note = CASE WHEN TRIM(excluded.note) != '' THEN excluded.note ELSE personal_list_items.note END,
+                            added_at = MAX(personal_list_items.added_at, excluded.added_at),
+                            updated_at = MAX(personal_list_items.updated_at, excluded.updated_at),
+                            deleted_at = NULL",
+                        params![lid, wid, item.note.trim(), added_at, now],
+                    )?;
+                    report.imported_marks += 1;
+                }
+            }
+        }
     }
 
     // 4) 导入永久阅读时长账本（BackupReadingLedger）
@@ -642,20 +792,32 @@ pub fn import_tachibk_bytes(
             )?;
             report.imported_ledger_records += 1;
 
-            // 若该永久记录指向本地篇目且带时长，也同步进时长桶
-            if rec.source_id == 0 && rec.read_duration > 0 {
+            // 若该永久记录指向本地篇目，同步补齐时长桶与历史时间
+            if rec.source_id == 0 {
                 let norm_rel = normalize_rel_path(&rec.chapter_url);
                 if let Some((chapter_id, _)) =
                     find_local_chapter_id(&tx, None, None, Some(&norm_rel))?
                 {
-                    tx.execute(
-                        "INSERT INTO reading_duration_buckets (chapter_id, client_id, duration_ms, updated_at)
-                         VALUES (?1, 'mihon-ledger', ?2, ?3)
-                         ON CONFLICT(chapter_id, client_id) DO UPDATE SET
-                            duration_ms = MAX(duration_ms, excluded.duration_ms),
-                            updated_at = excluded.updated_at",
-                        params![chapter_id, rec.read_duration, now],
-                    )?;
+                    if rec.read_at > 0 && !rec.hidden {
+                        tx.execute(
+                            "UPDATE chapters
+                             SET last_read_at = MAX(COALESCE(last_read_at, 0), ?1),
+                                 last_opened_at = MAX(COALESCE(last_opened_at, 0), ?1),
+                                 updated_at = MAX(updated_at, ?2)
+                             WHERE id = ?3",
+                            params![rec.read_at, now, chapter_id],
+                        )?;
+                    }
+                    if rec.read_duration > 0 {
+                        tx.execute(
+                            "INSERT INTO reading_duration_buckets (chapter_id, client_id, duration_ms, updated_at)
+                             VALUES (?1, 'mihon-ledger', ?2, ?3)
+                             ON CONFLICT(chapter_id, client_id) DO UPDATE SET
+                                duration_ms = MAX(duration_ms, excluded.duration_ms),
+                                updated_at = excluded.updated_at",
+                            params![chapter_id, rec.read_duration, now],
+                        )?;
+                    }
                 }
             }
         }
@@ -879,6 +1041,100 @@ pub fn export_tachibk_bytes(
         backup_marks.extend(rows);
     }
 
+    // 5) 完整自定义个人清单（BackupPersonalList, tag 109）
+    let mut backup_personal_lists = Vec::new();
+    {
+        let mut pl_stmt = conn.prepare(
+            "SELECT id, slug, name, color_key, icon_key, sort_order, created_at
+             FROM personal_lists
+             WHERE deleted_at IS NULL
+             ORDER BY sort_order ASC, id ASC",
+        )?;
+        type PersonalListRow = (i64, Option<String>, String, String, String, i64, i64);
+        let lists: Vec<PersonalListRow> = pl_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (lid, slug, name, color_key, icon_key, sort_order, created_at) in lists {
+            let mut item_stmt = conn.prepare(
+                "SELECT w.rel_path, c.rel_path, i.note, i.added_at
+                 FROM personal_list_items i
+                 JOIN works w ON w.id = i.work_id AND w.deleted_at IS NULL
+                 LEFT JOIN chapters c ON c.id = i.chapter_id AND c.deleted_at IS NULL
+                 WHERE i.list_id = ?1 AND i.deleted_at IS NULL
+                   AND (i.chapter_id IS NULL OR c.id IS NOT NULL)",
+            )?;
+            let items: Vec<TachibkPersonalListItem> = item_stmt
+                .query_map([lid], |r| {
+                    Ok(TachibkPersonalListItem {
+                        source_id: 0,
+                        manga_url: r.get(0)?,
+                        chapter_url: r.get(1)?,
+                        note: r.get(2)?,
+                        added_at: r.get(3)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            backup_personal_lists.push(TachibkPersonalList {
+                name,
+                slug,
+                color_key,
+                icon_key,
+                sort_order: sort_order as i32,
+                created_at,
+                items,
+            });
+        }
+    }
+
+    // 6) 永久阅读账本（tag 108）
+    let reading_ledger = {
+        let mut l_stmt = conn.prepare(
+            "SELECT record_key, work_key, source_id, manga_url, manga_title,
+                    chapter_url, chapter_name, read_at, read_duration,
+                    has_read_activity, completed, state_version, state_actor, hidden
+             FROM reading_ledger",
+        )?;
+        let records: Vec<TachibkReadingRecord> = l_stmt
+            .query_map([], |r| {
+                Ok(TachibkReadingRecord {
+                    record_key: r.get(0)?,
+                    work_key: r.get(1)?,
+                    source_id: r.get(2)?,
+                    manga_url: r.get(3)?,
+                    manga_title: r.get(4)?,
+                    chapter_url: r.get(5)?,
+                    chapter_name: r.get(6)?,
+                    read_at: r.get(7)?,
+                    read_duration: r.get(8)?,
+                    has_read_activity: r.get::<_, i64>(9)? != 0,
+                    completed: r.get::<_, i64>(10)? != 0,
+                    state_version: r.get(11)?,
+                    state_actor: r.get(12)?,
+                    hidden: r.get::<_, i64>(13)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if records.is_empty() {
+            None
+        } else {
+            Some(TachibkReadingLedger {
+                schema_version: 1,
+                records,
+            })
+        }
+    };
+
     let backup = TachibkBackup {
         backup_manga,
         backup_categories,
@@ -887,7 +1143,8 @@ pub fn export_tachibk_bytes(
             source_id: 0,
         }],
         backup_marks,
-        reading_ledger: None,
+        reading_ledger,
+        backup_personal_lists,
     };
 
     let mut proto_buf = Vec::new();
@@ -1012,5 +1269,92 @@ mod tests {
         assert_eq!(page, 24);
         assert_eq!(is_read, 1);
         assert_eq!(bookmark, 1);
+    }
+
+    #[test]
+    fn tachibk_roundtrips_personal_lists_tag_109() {
+        let tmp_src = tempdir().unwrap();
+        let tmp_dst = tempdir().unwrap();
+        let db_src = Database::open(tmp_src.path().join("src.db")).unwrap();
+        let db_dst = Database::open(tmp_dst.path().join("dst.db")).unwrap();
+        let cache_src = ThumbnailCache::new(tmp_src.path().join("cache")).unwrap();
+        let cache_dst = ThumbnailCache::new(tmp_dst.path().join("cache")).unwrap();
+        let t0 = 1_700_000_000_000i64;
+
+        for db in [&db_src, &db_dst] {
+            let conn = db.get_conn().unwrap();
+            conn.execute(
+                "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at) VALUES ('D:/M', 'M', 1, ?1, ?1)",
+                [t0],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, created_at, updated_at)
+                 VALUES (?1, ?2, 'ArtistP', 0, 'ArtistP', ?3, ?3)",
+                params![new_sync_uid(), rid, t0],
+            )
+            .unwrap();
+            let wid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, created_at, updated_at)
+                 VALUES (?1, ?2, 'ArtistP/Vol1.cbz', 'zip', 'Vol1.cbz', 15, ?3, ?3)",
+                params![new_sync_uid(), wid, t0],
+            )
+            .unwrap();
+        }
+
+        // 在源库创建自定义清单并加入作品级与篇目级条目
+        {
+            let mut conn = db_src.get_conn().unwrap();
+            let pl = crate::db::personal_lists::create_personal_list(
+                &conn,
+                "神作归档",
+                Some("rose"),
+                Some("star"),
+            )
+            .unwrap();
+            crate::db::personal_lists::set_work_personal_lists(
+                &mut conn,
+                1,
+                &[pl.id],
+                Some("整作者神作"),
+            )
+            .unwrap();
+            crate::db::personal_lists::set_chapter_personal_lists(
+                &mut conn,
+                1,
+                &[pl.id],
+                Some("必看单篇"),
+            )
+            .unwrap();
+        }
+
+        let exported = {
+            let conn = db_src.get_conn().unwrap();
+            export_tachibk_bytes(&conn, &cache_src).unwrap()
+        };
+        let mut dst_conn = db_dst.get_conn().unwrap();
+        let report = import_tachibk_bytes(&mut dst_conn, &cache_dst, &exported).unwrap();
+        assert!(report.imported_marks >= 2);
+
+        let lists = crate::db::personal_lists::list_personal_lists(&dst_conn).unwrap();
+        let imported = lists.iter().find(|l| l.name == "神作归档").unwrap();
+        assert_eq!(imported.color_key, "rose");
+        assert_eq!(imported.icon_key, "star");
+        assert_eq!(imported.item_count, 2);
+        let items = crate::db::personal_lists::list_personal_list_items(
+            &dst_conn,
+            Some(imported.id),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(items
+            .iter()
+            .any(|i| i.chapter_id.is_none() && i.note == "整作者神作"));
+        assert!(items
+            .iter()
+            .any(|i| i.chapter_id == Some(1) && i.note == "必看单篇"));
     }
 }

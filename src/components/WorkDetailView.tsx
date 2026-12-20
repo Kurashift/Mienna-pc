@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Archive,
   ArrowLeft,
+  BookmarkPlus,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -71,6 +72,7 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
+import { PersonalListPickerModal } from "./PersonalListPickerModal";
 
 type ChapterViewMode = "grid" | "list";
 
@@ -169,11 +171,16 @@ export function WorkDetailView({
     | null
   >(null);
 
-  // 移动篇目弹窗与分类设置弹窗
+  // 移动篇目弹窗、分类设置弹窗与个人清单弹窗
   const [movingChapter, setMovingChapter] = useState<ChapterItem | null>(null);
   const [targetWorks, setTargetWorks] = useState<WorkSummary[]>([]);
   const [targetWorkId, setTargetWorkId] = useState<number>(0);
   const [categoryPickerOpen, setCategoryPickerOpen] = useState(false);
+  const [listPickerTarget, setListPickerTarget] = useState<
+    | { kind: "work"; workId: number; title: string }
+    | { kind: "chapter"; chapterId: number; title: string }
+    | null
+  >(null);
 
   useEffect(() => {
     setScopedMarkFilter(initialMarkFilter);
@@ -383,8 +390,7 @@ export function WorkDetailView({
         icon: Play,
         onSelect: () =>
           onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
-            pool: "in_work",
-            work_id: work.id,
+            anchor_work_id: work.id,
           }),
       },
       {
@@ -392,8 +398,7 @@ export function WorkDetailView({
         id: "open_start",
         label: "从第 1 页重读",
         icon: Play,
-        onSelect: () =>
-          onOpenReader(ch.id, 0, { pool: "in_work", work_id: work.id }),
+        onSelect: () => onOpenReader(ch.id, 0, { anchor_work_id: work.id }),
       },
       { type: "divider", id: "d1" },
       {
@@ -422,6 +427,18 @@ export function WorkDetailView({
             .then(() => void load())
             .catch(() => {});
         },
+      },
+      {
+        type: "item",
+        id: "personal_list",
+        label: "加入个人清单…",
+        icon: BookmarkPlus,
+        onSelect: () =>
+          setListPickerTarget({
+            kind: "chapter",
+            chapterId: ch.id,
+            title: ch.display_title,
+          }),
       },
       {
         type: "item",
@@ -707,8 +724,7 @@ export function WorkDetailView({
                   type="button"
                   onClick={() =>
                     onOpenReader(work.resume_chapter_id, undefined, {
-                      pool: "in_work",
-                      work_id: work.id,
+                      anchor_work_id: work.id,
                     })
                   }
                   className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-5 py-2 text-xs font-semibold text-on-primary transition-opacity hover:opacity-90"
@@ -732,6 +748,21 @@ export function WorkDetailView({
                     : "加入分类"}
                 </button>
 
+                <button
+                  type="button"
+                  onClick={() =>
+                    setListPickerTarget({
+                      kind: "work",
+                      workId: work.id,
+                      title: work.display_title,
+                    })
+                  }
+                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-2 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
+                >
+                  <BookmarkPlus className="h-3.5 w-3.5" />
+                  加入清单
+                </button>
+
                 {chapters.length > 1 && (
                   <button
                     type="button"
@@ -741,7 +772,7 @@ export function WorkDetailView({
                     className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-2 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
                   >
                     <Shuffle className="h-3.5 w-3.5" />
-                    随机抽篇
+                    本合集随机
                   </button>
                 )}
 
@@ -911,8 +942,7 @@ export function WorkDetailView({
                     key={ch.id}
                     onClick={() =>
                       onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
-                        pool: "in_work",
-                        work_id: work.id,
+                        anchor_work_id: work.id,
                       })
                     }
                     onContextMenu={(e) => {
@@ -1003,8 +1033,7 @@ export function WorkDetailView({
                     key={ch.id}
                     onClick={() =>
                       onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
-                        pool: "in_work",
-                        work_id: work.id,
+                        anchor_work_id: work.id,
                       })
                     }
                     onContextMenu={(e) => {
@@ -1252,6 +1281,18 @@ export function WorkDetailView({
             void load();
           }}
           onClose={() => setCategoryPickerOpen(false)}
+        />
+      )}
+
+      {/* 个人清单勾选弹窗 */}
+      {listPickerTarget && (
+        <PersonalListPickerModal
+          target={listPickerTarget}
+          onSaved={() => {
+            setListPickerTarget(null);
+            void load();
+          }}
+          onClose={() => setListPickerTarget(null)}
         />
       )}
 

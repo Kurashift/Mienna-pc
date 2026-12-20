@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  BookmarkPlus,
   CheckCircle2,
   Copy,
   Dices,
@@ -54,6 +55,7 @@ import {
   type ReadingMode,
 } from "../reader/smartSpread";
 import { CoverImage } from "./CoverImage";
+import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import {
   formatShortcutLabel,
   matchesShortcut,
@@ -175,6 +177,7 @@ export function ReaderView({
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [episodesOpen, setEpisodesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [listPickerOpen, setListPickerOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [contextMenu, setContextMenu] = useState<PageContextMenuState | null>(
     null,
@@ -187,11 +190,59 @@ export function ReaderView({
   const webtoonContainerRef = useRef<HTMLDivElement>(null);
   const activeEpisodeRef = useRef<HTMLButtonElement>(null);
 
-  // Mihon Vienna 严格阅读会话机
+  // Mihon Vienna 严格阅读会话机 + 精确活跃阅读时长追踪
   const readingSessionRef = useRef<ChapterReadingSession | null>(null);
   const latestReportedPageRef = useRef<number>(0);
   const activeChapterIdRef = useRef<number>(chapterId);
+  const activeSinceRef = useRef<number | null>(null);
+  const pendingDurationMsRef = useRef<number>(0);
   const { shortcuts } = useShortcuts();
+
+  const pauseDurationClock = useCallback(() => {
+    if (activeSinceRef.current !== null) {
+      const elapsed = Date.now() - activeSinceRef.current;
+      if (elapsed > 0 && elapsed < 30 * 60 * 1000) {
+        pendingDurationMsRef.current += elapsed;
+      }
+      activeSinceRef.current = null;
+    }
+  }, []);
+
+  const resumeDurationClock = useCallback(() => {
+    if (document.visibilityState === "visible" && activeSinceRef.current === null) {
+      activeSinceRef.current = Date.now();
+    }
+  }, []);
+
+  const drainSessionDurationMs = useCallback((): number | undefined => {
+    pauseDurationClock();
+    const total = Math.floor(pendingDurationMsRef.current);
+    if (total >= 1000) {
+      pendingDurationMsRef.current = 0;
+      resumeDurationClock();
+      return total;
+    }
+    resumeDurationClock();
+    return undefined;
+  }, [pauseDurationClock, resumeDurationClock]);
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") pauseDurationClock();
+      else resumeDurationClock();
+    };
+    const onBlur = () => pauseDurationClock();
+    const onFocus = () => resumeDurationClock();
+
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [pauseDurationClock, resumeDurationClock]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -204,15 +255,29 @@ export function ReaderView({
       window.clearTimeout(progressTimerRef.current);
       progressTimerRef.current = null;
     }
+    pauseDurationClock();
+    const durationMs =
+      pendingDurationMsRef.current >= 1000
+        ? Math.floor(pendingDurationMsRef.current)
+        : undefined;
+    pendingDurationMsRef.current = 0;
+
     const session = readingSessionRef.current;
-    if (!session) return;
-    const decision = session.onExit(latestReportedPageRef.current);
-    if (!decision) return;
     const cid = activeChapterIdRef.current;
-    void updateChapterProgress(cid, decision.pageIndex, {
-      completed: decision.completed,
-    }).catch(() => {});
-  }, []);
+    const decision = session?.onExit(latestReportedPageRef.current) ?? null;
+
+    if (decision) {
+      void updateChapterProgress(cid, decision.pageIndex, {
+        completed: decision.completed,
+        sessionDurationMs: durationMs,
+      }).catch(() => {});
+    } else if (durationMs !== undefined && cid > 0) {
+      // 哪怕没有翻页到新页，也把有效阅读时长记入桶
+      void updateChapterProgress(cid, latestReportedPageRef.current, {
+        sessionDurationMs: durationMs,
+      }).catch(() => {});
+    }
+  }, [pauseDurationClock]);
 
   useEffect(() => {
     let cancelled = false;
@@ -252,6 +317,9 @@ export function ReaderView({
           res.pages.length,
           res.chapter.is_read,
         );
+        pendingDurationMsRef.current = 0;
+        activeSinceRef.current =
+          document.visibilityState === "visible" ? Date.now() : null;
 
         void openChapter(res.chapter.id).catch(() => {});
       })
@@ -319,8 +387,10 @@ export function ReaderView({
     progressTimerRef.current = window.setTimeout(() => {
       const decision = session.onSettled(reportedPage);
       if (!decision) return;
+      const sessionDurationMs = drainSessionDurationMs();
       void updateChapterProgress(payload.chapter.id, decision.pageIndex, {
         completed: decision.completed,
+        sessionDurationMs,
       })
         .then((updated) => {
           setWorkChapters((prev) =>
@@ -334,7 +404,7 @@ export function ReaderView({
       if (progressTimerRef.current)
         window.clearTimeout(progressTimerRef.current);
     };
-  }, [payload, pages.length, reportedPage]);
+  }, [payload, pages.length, reportedPage, drainSessionDurationMs]);
 
   useEffect(() => {
     if (episodesOpen) {
@@ -623,6 +693,10 @@ export function ReaderView({
           setSettingsOpen(false);
           return;
         }
+        if (listPickerOpen) {
+          setListPickerOpen(false);
+          return;
+        }
         if (isFullscreen) {
           void handleToggleFullscreen();
           return;
@@ -631,26 +705,46 @@ export function ReaderView({
         return;
       }
 
-      if (!overviewOpen && mode !== "webtoon") {
+      if (listPickerOpen) return;
+
+      if (!overviewOpen && !episodesOpen && !settingsOpen && mode !== "webtoon") {
         const goNext = () => stepPage(1);
         const goPrev = () => stepPage(-1);
 
+        // 翻页方向与双页左右拼版顺序彻底解耦：左=上一页，右=下一页
         if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") {
           e.preventDefault();
-          if (direction === "rtl") goNext();
-          else goPrev();
+          goPrev();
           return;
         }
         if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") {
           e.preventDefault();
-          if (direction === "rtl") goPrev();
-          else goNext();
+          goNext();
           return;
         }
         if (e.key === " ") {
           e.preventDefault();
           if (e.shiftKey) goPrev();
           else goNext();
+          return;
+        }
+        // 双页/单页未缩放状态下，↑ 切上一篇，↓ 切下一篇
+        if (zoom <= 1.01 && e.key === "ArrowUp") {
+          e.preventDefault();
+          if (prevEpisode) {
+            handleSwitchEpisode(prevEpisode);
+          } else {
+            showToast("已是第一篇");
+          }
+          return;
+        }
+        if (zoom <= 1.01 && e.key === "ArrowDown") {
+          e.preventDefault();
+          if (nextEpisode) {
+            handleSwitchEpisode(nextEpisode);
+          } else {
+            showToast("已是最后一篇");
+          }
           return;
         }
       }
@@ -720,14 +814,16 @@ export function ReaderView({
     overviewOpen,
     episodesOpen,
     settingsOpen,
+    listPickerOpen,
     isFullscreen,
     mode,
-    direction,
+    zoom,
     prevEpisode,
     nextEpisode,
     canStepBackRandom,
     stepPage,
     resetZoom,
+    showToast,
     handleToggleFullscreen,
     toggleSpreadOffset,
     cycleMode,
@@ -962,11 +1058,11 @@ export function ReaderView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {/* 当前篇好本子 / 标记 */}
+          {/* 当前篇好本子 / 快捷标记 / 自定义清单 */}
           <button
             type="button"
             onClick={() => void handleToggleGoodDoujin()}
-            title={isGoodDoujin ? "移出好本子 (B)" : "标为好本子 (B)"}
+            title={`${isGoodDoujin ? "移出好本子" : "标为好本子"} (${formatShortcutLabel(shortcuts.toggleGoodDoujin)})`}
             className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
               isGoodDoujin
                 ? "text-good-doujin"
@@ -982,7 +1078,7 @@ export function ReaderView({
           <button
             type="button"
             onClick={() => void handleToggleFlag()}
-            title={isFlagged ? "取消标记 (K)" : "添加标记 (K)"}
+            title={`${isFlagged ? "取消标记" : "添加标记"} (${formatShortcutLabel(shortcuts.toggleFlag)})`}
             className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
               isFlagged
                 ? "text-flag"
@@ -995,6 +1091,20 @@ export function ReaderView({
             />
           </button>
 
+          {payload && (
+            <button
+              type="button"
+              onClick={() => {
+                setSettingsOpen(false);
+                setListPickerOpen(true);
+              }}
+              title="加入个人清单…"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+            >
+              <BookmarkPlus className="h-4 w-4" />
+            </button>
+          )}
+
           <div className="mx-1 h-4 w-px bg-outline-variant/40" />
 
           {/* 随机组：回退 / 普通随机 / 好本子随机 */}
@@ -1002,7 +1112,7 @@ export function ReaderView({
             <button
               type="button"
               onClick={handleTriggerRandomBack}
-              title="上一随机 (Shift+R)"
+              title={`上一随机 (${formatShortcutLabel(shortcuts.randomBack)})`}
               className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
             >
               <RotateCcw className="h-3.5 w-3.5" />
@@ -1014,7 +1124,7 @@ export function ReaderView({
               <button
                 type="button"
                 onClick={() => handleTriggerRandom("filtered")}
-                title="随机下一本 (R)"
+                title={`随机下一本 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
                 className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
               >
                 <Shuffle className="h-4 w-4" />
@@ -1022,7 +1132,7 @@ export function ReaderView({
               <button
                 type="button"
                 onClick={() => handleTriggerRandom("good_doujin")}
-                title="好本子随机 (G)"
+                title={`好本子随机 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
                 className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-good-doujin/90 hover:bg-surface-container-high hover:text-good-doujin"
               >
                 <Dices className="h-4 w-4" />
@@ -1039,7 +1149,7 @@ export function ReaderView({
                 setSettingsOpen(false);
                 setEpisodesOpen((v) => !v);
               }}
-              title="选集 (C)"
+              title={`选集 (${formatShortcutLabel(shortcuts.toggleEpisodes)})`}
               className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
                 episodesOpen
                   ? "bg-secondary-container text-on-secondary-container"
@@ -1144,9 +1254,10 @@ export function ReaderView({
                   onClick={() =>
                     updateDirection(direction === "rtl" ? "ltr" : "rtl")
                   }
+                  title="仅改变双页左右拼版顺序，不反转翻页方向"
                   className="cursor-pointer rounded-lg bg-surface-container py-1.5 font-medium text-on-surface hover:bg-surface-container-highest"
                 >
-                  {direction === "rtl" ? "日漫 RTL" : "从左到右"}
+                  {direction === "rtl" ? "右→左拼版" : "左→右拼版"}
                 </button>
               </div>
             </>
@@ -1508,10 +1619,11 @@ export function ReaderView({
             if (zoom > 1.01 || contextMenu || settingsOpen) return;
             const rect = e.currentTarget.getBoundingClientRect();
             const ratio = (e.clientX - rect.left) / rect.width;
+            // 点击翻页与阅读拼版顺序解耦：左侧上一页，右侧下一页
             if (ratio < 0.3) {
-              stepPage(direction === "rtl" ? 1 : -1);
+              stepPage(-1);
             } else if (ratio > 0.7) {
-              stepPage(direction === "rtl" ? -1 : 1);
+              stepPage(1);
             } else {
               setHudVisible((v) => !v);
             }
@@ -1747,6 +1859,22 @@ export function ReaderView({
             复制图片
           </button>
         </div>
+      )}
+
+      {/* 加入个人清单弹窗 */}
+      {listPickerOpen && payload && (
+        <PersonalListPickerModal
+          target={{
+            kind: "chapter",
+            chapterId: payload.chapter.id,
+            title: payload.chapter.display_title,
+          }}
+          onSaved={() => {
+            setListPickerOpen(false);
+            showToast("已更新个人清单");
+          }}
+          onClose={() => setListPickerOpen(false)}
+        />
       )}
 
       {/* 极简轻提示 */}

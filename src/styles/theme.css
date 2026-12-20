@@ -43,6 +43,24 @@
 
   --reader-bg-black: #000000;
   --reader-bg-gray: #1b1b1f;
+
+  /* 个人清单 8 色语义变量（对齐 Mihon PersonalListColor） */
+  --pl-amber: #ffb74d;
+  --pl-amber-soft: rgba(255, 183, 77, 0.16);
+  --pl-coral: #ff8a65;
+  --pl-coral-soft: rgba(255, 138, 101, 0.16);
+  --pl-teal: #4db6ac;
+  --pl-teal-soft: rgba(77, 182, 172, 0.16);
+  --pl-blue: #64b5f6;
+  --pl-blue-soft: rgba(100, 181, 246, 0.16);
+  --pl-purple: #ba68c8;
+  --pl-purple-soft: rgba(186, 104, 200, 0.16);
+  --pl-green: #81c784;
+  --pl-green-soft: rgba(129, 199, 132, 0.16);
+  --pl-rose: #f06292;
+  --pl-rose-soft: rgba(240, 98, 146, 0.16);
+  --pl-slate: #90a4ae;
+  --pl-slate-soft: rgba(144, 164, 174, 0.16);
 }
 
 [data-theme="mihon-light"] {
@@ -87,6 +105,24 @@
 
   --reader-bg-black: #000000;
   --reader-bg-gray: #1b1b1f;
+
+  /* 个人清单 8 色语义变量（浅色模式） */
+  --pl-amber: #d97706;
+  --pl-amber-soft: rgba(217, 119, 6, 0.14);
+  --pl-coral: #e64a19;
+  --pl-coral-soft: rgba(230, 74, 25, 0.14);
+  --pl-teal: #00796b;
+  --pl-teal-soft: rgba(0, 121, 107, 0.14);
+  --pl-blue: #1976d2;
+  --pl-blue-soft: rgba(25, 118, 210, 0.14);
+  --pl-purple: #7b1fa2;
+  --pl-purple-soft: rgba(123, 31, 162, 0.14);
+  --pl-green: #2e7d32;
+  --pl-green-soft: rgba(46, 125, 50, 0.14);
+  --pl-rose: #c2185b;
+  --pl-rose-soft: rgba(194, 24, 91, 0.14);
+  --pl-slate: #455a64;
+  --pl-slate-soft: rgba(69, 90, 100, 0.14);
 }
 
 @theme inline {
@@ -128,6 +164,23 @@
 
   --color-reader-black: var(--reader-bg-black);
   --color-reader-gray: var(--reader-bg-gray);
+
+  --color-pl-amber: var(--pl-amber);
+  --color-pl-amber-soft: var(--pl-amber-soft);
+  --color-pl-coral: var(--pl-coral);
+  --color-pl-coral-soft: var(--pl-coral-soft);
+  --color-pl-teal: var(--pl-teal);
+  --color-pl-teal-soft: var(--pl-teal-soft);
+  --color-pl-blue: var(--pl-blue);
+  --color-pl-blue-soft: var(--pl-blue-soft);
+  --color-pl-purple: var(--pl-purple);
+  --color-pl-purple-soft: var(--pl-purple-soft);
+  --color-pl-green: var(--pl-green);
+  --color-pl-green-soft: var(--pl-green-soft);
+  --color-pl-rose: var(--pl-rose);
+  --color-pl-rose-soft: var(--pl-rose-soft);
+  --color-pl-slate: var(--pl-slate);
+  --color-pl-slate-soft: var(--pl-slate-soft);
 }
 
 /* Mihon 封面底部压字渐变（纯语义变量，无组件内硬编码色值） */
