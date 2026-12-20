@@ -883,6 +883,67 @@ pub fn record_local_reading_duration(
     Ok(())
 }
 
+/// 以 O(N) 线性扫描加载所有本地有效篇目的去重累计阅读时长（毫秒）：
+/// 1) 同一篇目的所有 `mihon-*` 累计桶取 MAX，避免多端导出/导入叠加翻倍；
+/// 2) 非 `mihon-*` 的 PC 独立会话桶求和；
+/// 3) 再与 `reading_ledger(source_id=0)` 取 MAX，不走未建索引的相关子查询，避免 O(N×M) 慢查询卡死历史页。
+pub fn load_effective_local_durations(conn: &Connection) -> CoreResult<HashMap<i64, i64>> {
+    let mut rel_to_cid: HashMap<String, i64> = HashMap::new();
+    let mut active_cids: HashSet<i64> = HashSet::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, rel_path FROM chapters WHERE deleted_at IS NULL")?;
+        for row in stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .flatten()
+        {
+            active_cids.insert(row.0);
+            rel_to_cid.insert(normalize_rel_path(&row.1), row.0);
+        }
+    }
+
+    let mut dur_by_cid: HashMap<i64, i64> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT chapter_id,
+                    MAX(
+                        COALESCE(MAX(CASE WHEN LOWER(client_id) LIKE 'mihon-%' THEN duration_ms END), 0),
+                        COALESCE(SUM(CASE WHEN LOWER(client_id) NOT LIKE 'mihon-%' THEN duration_ms END), 0)
+                    )
+             FROM reading_duration_buckets
+             GROUP BY chapter_id",
+        )?;
+        for (cid, dur) in stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+            .flatten()
+        {
+            if dur > 0 && active_cids.contains(&cid) {
+                dur_by_cid.insert(cid, dur);
+            }
+        }
+    }
+
+    {
+        let mut stmt = conn.prepare(
+            "SELECT chapter_url, read_duration
+             FROM reading_ledger
+             WHERE source_id = 0 AND read_duration > 0",
+        )?;
+        for (url, dur) in stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .flatten()
+        {
+            if let Some(&cid) = rel_to_cid.get(&normalize_rel_path(&url)) {
+                let entry = dur_by_cid.entry(cid).or_insert(0);
+                if dur > *entry {
+                    *entry = dur;
+                }
+            }
+        }
+    }
+
+    Ok(dur_by_cid)
+}
+
 pub fn get_reading_overview(conn: &Connection) -> CoreResult<ReadingOverview> {
     // 1) 本机书库维度统计
     let (local_read_works, local_completed_works, local_read_chapters): (i64, i64, i64) =
@@ -906,24 +967,8 @@ pub fn get_reading_overview(conn: &Connection) -> CoreResult<ReadingOverview> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
-    let local_duration_ms: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(eff_dur), 0)
-         FROM (
-            SELECT c.id,
-                   MAX(
-                       COALESCE((SELECT MAX(b.duration_ms) FROM reading_duration_buckets b
-                                 WHERE b.chapter_id = c.id AND LOWER(b.client_id) LIKE 'mihon-%'), 0),
-                       COALESCE((SELECT SUM(b.duration_ms) FROM reading_duration_buckets b
-                                 WHERE b.chapter_id = c.id AND LOWER(b.client_id) NOT LIKE 'mihon-%'), 0),
-                       COALESCE((SELECT MAX(l.read_duration) FROM reading_ledger l
-                                 WHERE l.source_id = 0 AND l.chapter_url = REPLACE(c.rel_path, '\\', '/')), 0)
-                   ) AS eff_dur
-            FROM chapters c
-            WHERE c.deleted_at IS NULL
-         )",
-        [],
-        |r| r.get(0),
-    )?;
+    let local_durations = load_effective_local_durations(conn)?;
+    let local_duration_ms: i64 = local_durations.values().copied().sum();
 
     // 2) 累加永久账本中「仅存在手机/线上源（本机无本地章节）」的记录，避免重复计算
     let mut local_rel_set: HashSet<String> = HashSet::new();
@@ -994,28 +1039,8 @@ pub fn list_unified_history(
     let keyword = q.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_lowercase());
     let limit_clamped = limit.clamp(1, 500);
 
-    // 预加载每章跨设备总阅读时长（mihon-* 累计桶取 MAX，避免重复叠加）
-    let mut dur_by_chapter: HashMap<i64, i64> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT b.chapter_id,
-                    MAX(
-                        COALESCE(MAX(CASE WHEN LOWER(b.client_id) LIKE 'mihon-%' THEN b.duration_ms END), 0),
-                        COALESCE(SUM(CASE WHEN LOWER(b.client_id) NOT LIKE 'mihon-%' THEN b.duration_ms END), 0),
-                        COALESCE((SELECT MAX(l.read_duration) FROM reading_ledger l
-                                  WHERE l.source_id = 0 AND l.chapter_url = REPLACE(c.rel_path, '\\', '/')), 0)
-                    )
-             FROM reading_duration_buckets b
-             JOIN chapters c ON c.id = b.chapter_id
-             GROUP BY b.chapter_id",
-        )?;
-        for pair in stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
-            .flatten()
-        {
-            dur_by_chapter.insert(pair.0, pair.1);
-        }
-    }
+    // 预加载每章跨设备总阅读时长（O(N) 线性扫描 + mihon-* 累计桶 MAX 去重）
+    let dur_by_chapter = load_effective_local_durations(conn)?;
 
     // 1) 查询所有本地活跃且可见的历史记录（使用 MAX(last_opened_at, last_read_at) 彻底修复时间覆盖 Bug）
     let mut local_ids_stmt = conn.prepare(

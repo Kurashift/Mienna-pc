@@ -887,28 +887,8 @@ pub fn export_tachibk_bytes(
         });
     }
 
-    // 2) 各篇目累计阅读时长（mihon-* 累计桶取 MAX，非 mihon-* 桶求和，再与永久账本取 MAX，避免重复叠加）
-    let mut dur_map: HashMap<i64, i64> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT b.chapter_id,
-                    MAX(
-                        COALESCE(MAX(CASE WHEN LOWER(b.client_id) LIKE 'mihon-%' THEN b.duration_ms END), 0),
-                        COALESCE(SUM(CASE WHEN LOWER(b.client_id) NOT LIKE 'mihon-%' THEN b.duration_ms END), 0),
-                        COALESCE((SELECT MAX(l.read_duration) FROM reading_ledger l
-                                  WHERE l.source_id = 0 AND l.chapter_url = REPLACE(c.rel_path, '\\', '/')), 0)
-                    )
-             FROM reading_duration_buckets b
-             JOIN chapters c ON c.id = b.chapter_id
-             GROUP BY b.chapter_id",
-        )?;
-        for pair in stmt
-            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
-            .flatten()
-        {
-            dur_map.insert(pair.0, pair.1);
-        }
-    }
+    // 2) 各篇目累计阅读时长（复用 O(N) 线性扫描 + mihon-* 累计桶 MAX 去重）
+    let dur_map = crate::db::personal_lists::load_effective_local_durations(conn)?;
 
     // 3) 作品与篇目
     let mut w_stmt = conn.prepare(
