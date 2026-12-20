@@ -173,6 +173,10 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
             "/works/{id}/cover/upload",
             post(reader::upload_work_cover_handler).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
+        .route(
+            "/works/{id}/cover/from-chapter",
+            post(reader::set_work_cover_from_chapter_handler),
+        )
         .route("/works/{id}/cover", delete(reader::reset_work_cover_handler))
         .route(
             "/works/{id}/read-state",
@@ -374,6 +378,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/ops/duplicates", get(ops::find_duplicates_handler))
         .route("/ops/duplicates/merge", post(ops::merge_duplicates_handler))
         .route("/ops/journal", get(ops::list_journal_handler))
+        .route("/ops/reveal", post(ops::reveal_path_handler))
         // P3: 局域网安全访问管理（仅本机环回可开关和轮换 Token）
         .route(
             "/lan/settings",
@@ -962,5 +967,133 @@ mod tests {
         let cleared: serde_json::Value =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert!(cleared["ignored_version"].is_null());
+    }
+
+    #[tokio::test]
+    async fn set_work_cover_from_chapter_updates_hash_and_pointer() {
+        let dir = tempdir().unwrap();
+        let lib = dir.path().join("library");
+        let work_dir = lib.join("AuthorA");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        for (name, rgb) in [("ch01.cbz", [10, 20, 30]), ("ch02.cbz", [200, 100, 50])] {
+            let file = std::fs::File::create(work_dir.join(name)).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("01.png", opts).unwrap();
+            zip.write_all(&make_png(400, 600, rgb)).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let state = make_test_state(dir.path());
+        let app = build_router(Arc::clone(&state));
+
+        let create_body = serde_json::json!({
+            "path": lib.display().to_string(),
+            "name": "测试库",
+            "watch_enabled": false,
+            "scan_immediately": true
+        })
+        .to_string();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/roots")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        let works_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/works")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let works_json: serde_json::Value = serde_json::from_slice(
+            &works_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let work_id = works_json["items"][0]["id"].as_i64().unwrap();
+        assert!(works_json["items"][0]["first_chapter_id"].as_i64().unwrap() > 0);
+        assert!(works_json["items"][0]["resume_chapter_id"].as_i64().unwrap() > 0);
+
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/works/{work_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail_json: serde_json::Value = serde_json::from_slice(
+            &detail_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let ch2_id = detail_json["chapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["rel_path"].as_str().unwrap().ends_with("ch02.cbz"))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        let set_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_id}/cover/from-chapter"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"chapter_id":{ch2_id}}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_resp.status(), axum::http::StatusCode::OK);
+        let set_json: serde_json::Value =
+            serde_json::from_slice(&set_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let hash = set_json["cover_hash"].as_str().unwrap();
+        assert!(!hash.is_empty());
+
+        let conn = state.db.get_conn().unwrap();
+        let (db_hash, db_rel, db_page): (Option<String>, Option<String>, Option<i64>) = conn
+            .query_row(
+                "SELECT custom_cover_hash, cover_source_chapter_rel, cover_source_page_index FROM works WHERE id = ?1",
+                [work_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(db_hash.as_deref(), Some(hash));
+        assert!(db_rel.as_deref().unwrap().ends_with("ch02.cbz"));
+        assert_eq!(db_page, Some(0));
+
+        // 确认 /api/v1/covers/{work_id} 可正常返回 WebP
+        let cover_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/covers/{work_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cover_resp.status(), axum::http::StatusCode::OK);
+        let cover_bytes = cover_resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(cover_bytes.starts_with(b"RIFF"));
     }
 }

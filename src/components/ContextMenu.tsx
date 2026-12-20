@@ -79,10 +79,10 @@ export function ContextMenu({
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
       style={{ left: pos.left, top: pos.top }}
-      className="fixed z-50 flex min-w-52 max-w-72 flex-col overflow-hidden rounded-xl border border-outline-variant/70 bg-surface-container-high/98 p-1.5 text-xs shadow-2xl backdrop-blur-md"
+      className="fixed z-50 flex min-w-48 max-w-68 flex-col overflow-hidden rounded-xl border border-outline-variant/55 bg-surface-container-high/98 p-1 text-xs shadow-2xl ring-1 ring-outline-variant/20 backdrop-blur-md"
     >
       {header && (
-        <div className="truncate px-2.5 py-1.5 text-[11px] font-medium text-on-surface-variant">
+        <div className="mb-1 truncate border-b border-outline-variant/35 px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-on-surface-variant">
           {header}
         </div>
       )}
@@ -91,7 +91,7 @@ export function ContextMenu({
           return (
             <div
               key={entry.id}
-              className="my-1 h-px bg-outline-variant/50"
+              className="my-1 h-px bg-outline-variant/35"
             />
           );
         }
@@ -106,7 +106,7 @@ export function ContextMenu({
               onClose();
               entry.onSelect();
             }}
-            className={`flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+            className={`flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[12px] leading-4 transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
               entry.danger
                 ? "text-error hover:bg-error-container/60"
                 : "text-on-surface hover:bg-surface-container-highest"

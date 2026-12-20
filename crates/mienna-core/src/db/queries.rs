@@ -737,25 +737,8 @@ fn work_scope_cte_and_params(
                 END AS finished_at,
                 MAX(gd.marked_at) AS good_doujin_at,
                 {flagged_at_expr} AS flagged_at,
-                (SELECT c1.id FROM chapters c1
-                 WHERE c1.work_id = w.id AND c1.deleted_at IS NULL
-                 ORDER BY c1.rel_path ASC LIMIT 1) AS first_chapter_id,
-                COALESCE(
-                    (SELECT c2.id FROM chapters c2
-                     WHERE c2.work_id = w.id AND c2.deleted_at IS NULL AND c2.is_read = 0
-                       AND MAX(COALESCE(c2.last_opened_at, 0), COALESCE(c2.last_read_at, 0)) > 0
-                     ORDER BY MAX(COALESCE(c2.last_opened_at, 0), COALESCE(c2.last_read_at, 0)) DESC LIMIT 1),
-                    (SELECT c3.id FROM chapters c3
-                     WHERE c3.work_id = w.id AND c3.deleted_at IS NULL AND c3.is_read = 0
-                     ORDER BY c3.rel_path ASC LIMIT 1),
-                    (SELECT c4.id FROM chapters c4
-                     WHERE c4.work_id = w.id AND c4.deleted_at IS NULL
-                       AND MAX(COALESCE(c4.last_opened_at, 0), COALESCE(c4.last_read_at, 0)) > 0
-                     ORDER BY MAX(COALESCE(c4.last_opened_at, 0), COALESCE(c4.last_read_at, 0)) DESC LIMIT 1),
-                    (SELECT c5.id FROM chapters c5
-                     WHERE c5.work_id = w.id AND c5.deleted_at IS NULL
-                     ORDER BY c5.rel_path ASC LIMIT 1)
-                ) AS resume_chapter_id
+                0 AS first_chapter_id,
+                0 AS resume_chapter_id
             FROM works w
             JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
             LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
@@ -821,55 +804,81 @@ fn map_work_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorkSummary> {
 }
 
 pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksListResponse> {
-    // 1) 状态计数严格与当前标记/搜索/根目录范围同源
+    // 1) 单次拉取同源作用域下的全部作品聚合行，直接内存计算状态计数并筛选，避免 4 次重复执行 CTE 与 2500+ 相关子查询
     let (cte_counts, params_counts) = work_scope_cte_and_params(query, true);
-    let counts_sql = format!(
+    let list_sql = format!(
         "{cte_counts}
-         SELECT
-            COUNT(1) AS all_cnt,
-            COALESCE(SUM(CASE WHEN read_status != 'finished' THEN 1 ELSE 0 END), 0) AS remaining_cnt,
-            COALESCE(SUM(CASE WHEN read_status = 'in_progress' THEN 1 ELSE 0 END), 0) AS in_progress_cnt,
-            COALESCE(SUM(CASE WHEN read_status = 'finished' THEN 1 ELSE 0 END), 0) AS finished_cnt
-         FROM classified"
+         SELECT * FROM classified"
     );
-    let (all_cnt, remaining_cnt, in_progress_cnt, finished_cnt): (i64, i64, i64, i64) =
+    let mut stmt = conn.prepare(&list_sql)?;
+    let scoped_all = stmt
+        .query_map(params_from_iter(params_counts.iter()), map_work_row)?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut all_cnt = 0_i64;
+    let mut remaining_cnt = 0_i64;
+    let mut in_progress_cnt = 0_i64;
+    let mut finished_cnt = 0_i64;
+    for w in &scoped_all {
+        all_cnt += 1;
+        if w.read_status == "finished" {
+            finished_cnt += 1;
+        } else {
+            remaining_cnt += 1;
+            if w.read_status == "in_progress" {
+                in_progress_cnt += 1;
+            }
+        }
+    }
+
+    // 2) 好本子 / 标记 / 收藏计数与最近打开作品 ID：无标记筛选时直接复用 scoped_all 零额外查询；
+    //    有标记筛选时仅补一次轻量化不含篇目子查询的统计查询。
+    let has_mark_scope = query.favorite_only
+        || !matches!(query.mark_mode, MarkFilterMode::None)
+        || query.personal_list_id.is_some();
+
+    let (gd_cnt, flag_cnt, fav_cnt, latest_opened_work_id) = if !has_mark_scope {
+        let mut gd = 0_i64;
+        let mut flg = 0_i64;
+        let mut fav = 0_i64;
+        let mut latest_pair: Option<(i64, i64)> = None;
+        for w in &scoped_all {
+            if w.good_doujin_count > 0 {
+                gd += 1;
+            }
+            if w.flagged_count > 0 {
+                flg += 1;
+            }
+            if w.favorite {
+                fav += 1;
+            }
+            if let Some(ts) = w.last_opened_at {
+                if latest_pair.is_none_or(|(best_ts, best_id)| ts > best_ts || (ts == best_ts && w.id > best_id)) {
+                    latest_pair = Some((ts, w.id));
+                }
+            }
+        }
+        (gd, flg, fav, latest_pair.map(|(_, id)| id))
+    } else {
+        let (cte_marks, params_marks) = work_scope_cte_and_params(query, false);
+        let marks_sql = format!(
+            "{cte_marks}
+             SELECT
+                COALESCE(SUM(CASE WHEN good_doujin_count > 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN flagged_count > 0 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END), 0),
+                (SELECT id FROM classified
+                 WHERE last_opened_at IS NOT NULL
+                 ORDER BY last_opened_at DESC, id DESC
+                 LIMIT 1)
+             FROM classified"
+        );
         conn.query_row(
-            &counts_sql,
-            params_from_iter(params_counts.iter()),
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-
-    // 2) 好本子 / 标记 / 收藏计数在不含 mark_mode / favorite_only 的同源搜索范围统计
-    let (cte_marks, params_marks) = work_scope_cte_and_params(query, false);
-    let marks_sql = format!(
-        "{cte_marks}
-         SELECT
-            COALESCE(SUM(CASE WHEN good_doujin_count > 0 THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN flagged_count > 0 THEN 1 ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN favorite = 1 THEN 1 ELSE 0 END), 0)
-         FROM classified"
-    );
-    let (gd_cnt, flag_cnt, fav_cnt): (i64, i64, i64) = conn.query_row(
-        &marks_sql,
-        params_from_iter(params_marks.iter()),
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-    )?;
-
-    // 3) 最近打开的那部作品 ID（供 Mihon 封面右下角时钟角标）
-    let latest_opened_sql = format!(
-        "{cte_marks}
-         SELECT id FROM classified
-         WHERE last_opened_at IS NOT NULL
-         ORDER BY last_opened_at DESC, id DESC
-         LIMIT 1"
-    );
-    let latest_opened_work_id: Option<i64> = conn
-        .query_row(
-            &latest_opened_sql,
+            &marks_sql,
             params_from_iter(params_marks.iter()),
-            |row| row.get(0),
-        )
-        .optional()?;
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?
+    };
 
     let counts = FilterCounts {
         all: all_cnt,
@@ -881,13 +890,6 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
         favorite: fav_cnt,
     };
 
-    let status_clause = match query.status {
-        ReadStatusFilter::All => "",
-        ReadStatusFilter::Remaining => "WHERE read_status != 'finished'",
-        ReadStatusFilter::InProgress => "WHERE read_status = 'in_progress'",
-        ReadStatusFilter::Finished => "WHERE read_status = 'finished'",
-    };
-
     let total = match query.status {
         ReadStatusFilter::All => counts.all,
         ReadStatusFilter::Remaining => counts.remaining,
@@ -895,18 +897,23 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
         ReadStatusFilter::Finished => counts.finished,
     };
 
+    let mut all_items: Vec<WorkSummary> = match query.status {
+        ReadStatusFilter::All => scoped_all,
+        ReadStatusFilter::Remaining => scoped_all
+            .into_iter()
+            .filter(|w| w.read_status != "finished")
+            .collect(),
+        ReadStatusFilter::InProgress => scoped_all
+            .into_iter()
+            .filter(|w| w.read_status == "in_progress")
+            .collect(),
+        ReadStatusFilter::Finished => scoped_all
+            .into_iter()
+            .filter(|w| w.read_status == "finished")
+            .collect(),
+    };
+
     let dir = query.sort_dir.unwrap_or_else(|| query.sort.default_direction());
-
-    let list_sql = format!(
-        "{cte_counts}
-         SELECT * FROM classified
-         {status_clause}"
-    );
-
-    let mut stmt = conn.prepare(&list_sql)?;
-    let mut all_items = stmt
-        .query_map(params_from_iter(params_counts.iter()), map_work_row)?
-        .collect::<Result<Vec<_>, _>>()?;
 
     let cmp_title = |a: &WorkSummary, b: &WorkSummary| -> std::cmp::Ordering {
         let base = crate::sort::compare_title_natural(&a.display_title, &b.display_title)
@@ -969,6 +976,78 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
     let offset = query.offset.unwrap_or(0);
     let limit = query.limit.unwrap_or(1000).min(5000);
     let mut items: Vec<WorkSummary> = all_items.into_iter().skip(offset).take(limit).collect();
+
+    // 单次扫描 chapters 批量回填本页作品的 first_chapter_id 与 resume_chapter_id（替代每作品 5 次相关子查询）
+    if !items.is_empty() {
+        #[derive(Default)]
+        struct ChapterPick {
+            first_rel: Option<String>,
+            first_id: i64,
+            unread_ts_best: i64,
+            unread_ts_id: i64,
+            unread_rel: Option<String>,
+            unread_rel_id: i64,
+            any_ts_best: i64,
+            any_ts_id: i64,
+        }
+
+        let needed_ids: std::collections::HashSet<i64> = items.iter().map(|w| w.id).collect();
+        let mut picks: HashMap<i64, ChapterPick> = HashMap::with_capacity(needed_ids.len());
+        let mut cstmt = conn.prepare(
+            "SELECT work_id, id, rel_path, is_read,
+                    MAX(COALESCE(last_opened_at, 0), COALESCE(last_read_at, 0)) AS touch_ts
+             FROM chapters
+             WHERE deleted_at IS NULL",
+        )?;
+        let rows = cstmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (wid, cid, rel, is_read, ts) = row;
+            if !needed_ids.contains(&wid) {
+                continue;
+            }
+            let entry = picks.entry(wid).or_default();
+            if entry.first_rel.as_deref().is_none_or(|cur| rel.as_str() < cur) {
+                entry.first_id = cid;
+                entry.first_rel = Some(rel.clone());
+            }
+            if !is_read {
+                if ts > 0 && ts > entry.unread_ts_best {
+                    entry.unread_ts_best = ts;
+                    entry.unread_ts_id = cid;
+                }
+                if entry.unread_rel.as_deref().is_none_or(|cur| rel.as_str() < cur) {
+                    entry.unread_rel_id = cid;
+                    entry.unread_rel = Some(rel);
+                }
+            }
+            if ts > 0 && ts > entry.any_ts_best {
+                entry.any_ts_best = ts;
+                entry.any_ts_id = cid;
+            }
+        }
+        for w in &mut items {
+            if let Some(p) = picks.get(&w.id) {
+                w.first_chapter_id = p.first_id;
+                w.resume_chapter_id = if p.unread_ts_id != 0 {
+                    p.unread_ts_id
+                } else if p.unread_rel_id != 0 {
+                    p.unread_rel_id
+                } else if p.any_ts_id != 0 {
+                    p.any_ts_id
+                } else {
+                    p.first_id
+                };
+            }
+        }
+    }
 
     // 若携带搜索词且某作品主标题未直接命中，则批量反查其首个命中的篇目标题（对齐 Mihon 搜索命中角标）
     if let Some(q_raw) = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

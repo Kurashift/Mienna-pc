@@ -1,31 +1,39 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ImageOff } from "lucide-react";
 
 interface CoverImageProps {
   src: string;
   alt: string;
   className?: string;
+  eager?: boolean;
 }
 
-export function CoverImage({ src, alt, className = "" }: CoverImageProps) {
-  const [loaded, setLoaded] = useState(false);
+export function CoverImage({
+  src,
+  alt,
+  className = "",
+  eager = false,
+}: CoverImageProps) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   return (
     <div
-      className={`relative overflow-hidden bg-surface-container-highest ${className}`}
+      className={`relative overflow-hidden bg-surface-container-highest select-none ${className}`}
     >
       {!failed ? (
         <img
           src={src}
           alt={alt}
-          loading="lazy"
-          decoding="async"
-          onLoad={() => setLoaded(true)}
+          draggable={false}
+          loading={eager ? "eager" : "lazy"}
+          decoding={eager ? "sync" : "async"}
+          onDragStart={(e) => e.preventDefault()}
           onError={() => setFailed(true)}
-          className={`h-full w-full object-cover transition-opacity duration-200 ${
-            loaded ? "opacity-100" : "opacity-0"
-          }`}
+          className="h-full w-full object-cover select-none"
         />
       ) : (
         <div className="flex h-full w-full items-center justify-center text-on-surface-variant/40">

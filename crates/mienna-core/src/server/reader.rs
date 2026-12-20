@@ -465,6 +465,78 @@ pub async fn upload_work_cover_handler(
     Ok(Json(result))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SetWorkCoverFromChapterRequest {
+    pub chapter_id: i64,
+}
+
+/// 一键将指定篇目的当前有效封面设为所属作品的主封面（支持右键一键设置与拖放篇目到主封面替换，自动跨端同步）。
+pub async fn set_work_cover_from_chapter_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    Json(req): Json<SetWorkCoverFromChapterRequest>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let chapter_id = req.chapter_id;
+    let result = tokio::task::spawn_blocking(move || {
+        let (loc, ch_info) = {
+            let conn = st.db.get_conn()?;
+            let loc = queries::get_chapter_disk_location(&conn, chapter_id)?;
+            if loc.work_id != work_id {
+                return Err(CoreError::InvalidInput(format!(
+                    "篇目 id={chapter_id} 不属于作品 id={work_id}"
+                )));
+            }
+            let ch_info = queries::get_chapter_cover_info(&conn, chapter_id)?;
+            (loc, ch_info)
+        };
+
+        // 沿用篇目 5 级封面解析优先级（自定义哈希 / 页指针 / 历史自定义 / 默认首图）
+        let webp = load_chapter_cover_webp(&st, chapter_id)?;
+        let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
+
+        // 若篇目本身源自归档内某页（默认第 0 页或页指针），同时写入零字节页指针便于手机端零流量直出；
+        // 若篇目使用了独立上传的自定义外图，则仅写入 custom_cover_hash 走内容寻址同步。
+        let has_uploaded_override = ch_info.cover_source_page_index.is_none()
+            && (ch_info.custom_cover_hash.is_some() || ch_info.custom_cover_path.is_some());
+        let (source_rel, source_page): (Option<String>, Option<i64>) = if has_uploaded_override {
+            (None, None)
+        } else {
+            (
+                Some(loc.rel_path.clone()),
+                Some(ch_info.cover_source_page_index.unwrap_or(0)),
+            )
+        };
+
+        let now = now_unix_ms();
+        let conn = st.db.get_conn()?;
+        let affected = conn.execute(
+            "UPDATE works
+             SET custom_cover_hash = ?1,
+                 custom_cover_path = NULL,
+                 cover_source_chapter_rel = ?2,
+                 cover_source_page_index = ?3,
+                 custom_cover_updated_at = ?4,
+                 updated_at = ?4
+             WHERE id = ?5 AND deleted_at IS NULL",
+            rusqlite::params![&hash, source_rel, source_page, now, work_id],
+        )?;
+        if affected == 0 {
+            return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+        }
+        st.sync.mark_dirty();
+        Ok::<_, CoreError>(serde_json::json!({
+            "target": "work",
+            "work_id": work_id,
+            "chapter_id": chapter_id,
+            "cover_hash": hash,
+            "updated_at": now
+        }))
+    })
+    .await??;
+    Ok(Json(result))
+}
+
 /// 还原作品封面为默认（清空自定义哈希、路径与页指针，回退至目录 cover.* 或首篇封面）。
 pub async fn reset_work_cover_handler(
     State(state): State<Arc<AppState>>,

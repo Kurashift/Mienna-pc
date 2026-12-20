@@ -210,7 +210,7 @@ export function HistoryView({
       {
         type: "item",
         id: "personal_list",
-        label: "加入个人清单…",
+        label: "加入清单…",
         icon: ListPlus,
         onSelect: () =>
           setListPickerChapter({ chapterId: ch.id, title: ch.display_title }),
@@ -309,7 +309,7 @@ export function HistoryView({
                 <h2 className="px-1 text-xs font-medium text-on-surface-variant">
                   {group.label}
                 </h2>
-                <div className="flex flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-low">
+                <div className="flex shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-low">
                   {group.entries.map((entry) => {
                     const ch = entry.chapter;
                     const prog = ch
@@ -337,7 +337,7 @@ export function HistoryView({
                             entry,
                           });
                         }}
-                        className={`group flex items-center gap-4 px-4 py-3 transition-colors ${
+                        className={`group flex shrink-0 items-center gap-4 px-4 py-3 transition-colors ${
                           ch
                             ? "cursor-pointer hover:bg-surface-container-high"
                             : "cursor-default hover:bg-surface-container/70"

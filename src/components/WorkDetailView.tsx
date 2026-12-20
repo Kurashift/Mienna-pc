@@ -33,7 +33,9 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   SlidersHorizontal,
+  Star,
   Tag,
   Trash2,
   Upload,
@@ -66,6 +68,7 @@ import {
   resetWorkCover,
   revealInExplorer,
   setChapterGoodDoujin,
+  setWorkCoverFromChapter,
   setWorkReadState,
   trashChapter,
   trashWork,
@@ -214,8 +217,10 @@ export function WorkDetailView({
 
   // 标签添加与自动补全
   const [tagNs, setTagNs] = useState<TagNamespace>("custom");
+  const [tagNsOpen, setTagNsOpen] = useState(false);
   const [tagInput, setTagInput] = useState("");
   const [tagSuggestions, setTagSuggestions] = useState<TagItem[]>([]);
+  const tagNsMenuRef = useRef<HTMLDivElement>(null);
 
   // 各种弹窗与右键菜单
   const [moreMenuPos, setMoreMenuPos] = useState<{
@@ -247,6 +252,7 @@ export function WorkDetailView({
   const [movingTitle, setMovingTitle] = useState("");
   const [targetWorks, setTargetWorks] = useState<WorkSummary[]>([]);
   const [targetWorkId, setTargetWorkId] = useState<number>(0);
+  const [moveSearch, setMoveSearch] = useState("");
   const [categoryPickerOpen, setCategoryPickerOpen] = useState(false);
   const [listPickerTarget, setListPickerTarget] = useState<
     | { kind: "work"; workId: number; title: string }
@@ -287,6 +293,23 @@ export function WorkDetailView({
       window.removeEventListener("keydown", onKey);
     };
   }, [prefsOpen]);
+
+  useEffect(() => {
+    if (!tagNsOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (tagNsMenuRef.current?.contains(e.target as Node)) return;
+      setTagNsOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setTagNsOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [tagNsOpen]);
 
   const updateChapterView = (next: ChapterViewMode) => {
     setChapterView(next);
@@ -473,15 +496,31 @@ export function WorkDetailView({
     [workId, onNotify],
   );
 
-  // 共享能力：篇目卡片三态零冲突指针状态机（短按阅读 / 左右滑快捷操作 / 长按 280ms 拖拽换位）
+  const handleSetWorkCoverFromChapter = useCallback(
+    (chapterId: number) => {
+      void setWorkCoverFromChapter(workId, chapterId)
+        .then(() => {
+          onNotify("已将此篇封面设为作品主封面");
+          void load();
+        })
+        .catch((err) =>
+          onNotify(err instanceof Error ? err.message : "设置主封面失败"),
+        );
+    },
+    [workId, load, onNotify],
+  );
+
+  // 共享能力：篇目卡片三态零冲突指针状态机（短按阅读 / 左右横滑快捷标记 / 拖拽换位或拖至主封面替换）
   const gestures = useChapterGestures({
     containerRef: chapterScrollRef,
     orderedIds: displayedChapterIds,
     disabled: marquee.selectionMode,
     reorderEnabled: displayedChapters.length > 1,
+    coverDropEnabled: true,
     onSwipeRight: handleSwipeToggleRead,
     onSwipeLeft: handleSwipeToggleGoodDoujin,
     onCommitOrder: handleCommitChapterOrder,
+    onDropOnWorkCover: handleSetWorkCoverFromChapter,
   });
 
   // 拖拽重排时的实时预览列表
@@ -644,6 +683,7 @@ export function WorkDetailView({
   const openMoveDialog = async (chapterIds: number[], title: string) => {
     setMovingChapterIds(chapterIds);
     setMovingTitle(title);
+    setMoveSearch("");
     try {
       const res = await fetchWorks({ limit: 500 });
       const candidates = res.items.filter((w) => w.id !== workId);
@@ -876,7 +916,10 @@ export function WorkDetailView({
       id: "reveal",
       label: "在资源管理器中显示",
       icon: FolderOpen,
-      onSelect: () => void revealInExplorer(fullWorkPath),
+      onSelect: () =>
+        void revealInExplorer(fullWorkPath).catch((err) =>
+          onNotify(err instanceof Error ? err.message : "无法打开文件夹"),
+        ),
     },
     { type: "divider", id: "d1" },
     {
@@ -958,6 +1001,13 @@ export function WorkDetailView({
       { type: "divider", id: "d2" },
       {
         type: "item",
+        id: "set_work_cover",
+        label: "设为作品主封面",
+        icon: Star,
+        onSelect: () => handleSetWorkCoverFromChapter(ch.id),
+      },
+      {
+        type: "item",
         id: "upload_ch_cover",
         label: "更换篇目封面…",
         icon: ImageIcon,
@@ -1032,7 +1082,10 @@ export function WorkDetailView({
         id: "reveal",
         label: "在资源管理器中显示",
         icon: FolderOpen,
-        onSelect: () => void revealInExplorer(chFullPath),
+        onSelect: () =>
+          void revealInExplorer(chFullPath).catch((err) =>
+            onNotify(err instanceof Error ? err.message : "无法打开文件夹"),
+          ),
       },
       { type: "divider", id: "d3" },
       {
@@ -1053,8 +1106,21 @@ export function WorkDetailView({
     ? chapterMap.get(gestures.reorderState.draggedId) ?? null
     : null;
 
+  const isChapterDragging = Boolean(gestures.reorderState);
+  const isChapterHoveringWorkCover = Boolean(
+    gestures.reorderState?.hoveringWorkCover,
+  );
   const isWorkCoverHover =
-    coverHoverTarget?.kind === "work" && coverHoverTarget.id === work.id;
+    (coverHoverTarget?.kind === "work" && coverHoverTarget.id === work.id) ||
+    isChapterHoveringWorkCover;
+  const readProgressPercent =
+    work.chapter_count > 0
+      ? Math.round((work.read_chapter_count / work.chapter_count) * 100)
+      : 0;
+  const showRelPathSubtitle =
+    work.rel_path &&
+    work.rel_path !== work.display_title &&
+    work.rel_path !== work.original_title;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -1115,67 +1181,10 @@ export function WorkDetailView({
             </button>
 
             {prefsOpen && (
-              <div className="absolute top-10 right-0 z-40 flex w-80 flex-col gap-4 rounded-2xl border border-outline-variant/60 bg-surface-container-high p-4 text-xs shadow-2xl">
-                {/* 显示方式 */}
-                <div>
-                  <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-on-surface-variant">
-                    <span>标题显示</span>
-                    <div className="flex items-center rounded-full bg-surface-container p-0.5">
-                      <button
-                        type="button"
-                        onClick={() => updateChapterView("grid")}
-                        className={`flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] transition-colors cursor-pointer ${
-                          chapterView === "grid"
-                            ? "bg-secondary-container text-on-secondary-container"
-                            : "text-on-surface-variant hover:text-on-surface"
-                        }`}
-                      >
-                        <LayoutGrid className="h-3 w-3" />
-                        网格
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => updateChapterView("list")}
-                        className={`flex h-6 items-center gap-1 rounded-full px-2.5 text-[11px] transition-colors cursor-pointer ${
-                          chapterView === "list"
-                            ? "bg-secondary-container text-on-secondary-container"
-                            : "text-on-surface-variant hover:text-on-surface"
-                        }`}
-                      >
-                        <List className="h-3 w-3" />
-                        列表
-                      </button>
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {DISPLAY_MODE_OPTIONS.map((opt) => {
-                      const active = work.chapter_display_mode === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() =>
-                            void handlePatchChapterPrefs({
-                              chapter_display_mode: opt.id,
-                            })
-                          }
-                          className={`flex cursor-pointer items-center justify-between rounded-xl px-3 py-2 font-medium transition-colors ${
-                            active
-                              ? "bg-secondary-container text-on-secondary-container"
-                              : "bg-surface-container text-on-surface hover:bg-surface-container-highest"
-                          }`}
-                        >
-                          <span>{opt.label}</span>
-                          {active && <Check className="h-3.5 w-3.5" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
+              <div className="absolute top-10 right-0 z-40 flex w-[288px] flex-col divide-y divide-outline-variant/30 rounded-2xl border border-outline-variant/50 bg-surface-container-high/98 text-xs shadow-2xl ring-1 ring-outline-variant/20 backdrop-blur-md">
                 {/* 排序方式 */}
-                <div>
-                  <div className="mb-2 flex items-center justify-between text-[11px] font-medium text-on-surface-variant">
+                <div className="flex flex-col gap-1.5 p-3">
+                  <div className="flex items-center justify-between px-1 text-[11px] font-medium text-on-surface-variant">
                     <span>排序方式</span>
                     {hasCustomOrder && (
                       <button
@@ -1187,7 +1196,7 @@ export function WorkDetailView({
                       </button>
                     )}
                   </div>
-                  <div className="flex flex-col gap-1">
+                  <div className="flex flex-col gap-0.5">
                     {SORT_MODE_OPTIONS.map((opt) => {
                       const active = work.chapter_sort_mode === opt.id;
                       return (
@@ -1195,19 +1204,17 @@ export function WorkDetailView({
                           key={opt.id}
                           type="button"
                           onClick={() => handleSelectSortOption(opt.id)}
-                          className={`flex cursor-pointer items-center justify-between rounded-xl px-3 py-2 font-medium transition-colors ${
+                          className={`flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 font-medium transition-colors ${
                             active
                               ? "bg-secondary-container text-on-secondary-container"
-                              : "bg-surface-container text-on-surface hover:bg-surface-container-highest"
+                              : "text-on-surface hover:bg-surface-container-highest/80"
                           }`}
                         >
                           <span>{opt.label}</span>
                           {active && (
-                            <span className="flex items-center gap-1 text-[11px]">
+                            <span className="flex items-center gap-1 text-[11px] opacity-90">
                               {opt.id === "custom" ? (
-                                <>
-                                  <Check className="h-3.5 w-3.5" />
-                                </>
+                                <Check className="h-3.5 w-3.5" />
                               ) : work.chapter_sort_dir === "desc" ? (
                                 <>
                                   降序
@@ -1227,101 +1234,136 @@ export function WorkDetailView({
                   </div>
                 </div>
 
-                {/* 筛选：状态 × 范围 */}
-                <div className="flex flex-col gap-2">
-                  <div className="text-[11px] font-medium text-on-surface-variant">
-                    阅读状态
-                  </div>
-                  <div className="grid grid-cols-3 gap-1.5">
-                    {(
-                      [
-                        { id: "all", label: "全部" },
-                        { id: "unread", label: "仅未读" },
-                        { id: "read", label: "仅已读" },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setReadFilter(opt.id)}
-                        className={`cursor-pointer rounded-xl py-1.5 font-medium transition-colors ${
-                          readFilter === opt.id
-                            ? "bg-secondary-container text-on-secondary-container"
-                            : "bg-surface-container text-on-surface-variant hover:text-on-surface"
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="mt-1 text-[11px] font-medium text-on-surface-variant">
-                    标记与清单范围
-                  </div>
-                  <div className="flex flex-wrap gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setScopeFilter({ kind: "all" })}
-                      className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                        scopeFilter.kind === "all"
-                          ? "bg-secondary-container text-on-secondary-container"
-                          : "bg-surface-container text-on-surface-variant hover:text-on-surface"
-                      }`}
-                    >
-                      全部
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setScopeFilter({ kind: "good_doujin" })}
-                      className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                        scopeFilter.kind === "good_doujin"
-                          ? "bg-secondary-container text-on-secondary-container"
-                          : "bg-surface-container text-on-surface-variant hover:text-on-surface"
-                      }`}
-                    >
-                      <Heart
-                        className="h-3 w-3 text-good-doujin"
-                        fill="currentColor"
-                      />
-                      好本子
-                    </button>
-                    {allPersonalLists.map((pl) => {
-                      const active =
-                        scopeFilter.kind === "personal_list" &&
-                        scopeFilter.listId === pl.id;
-                      const color = getPersonalListColor(pl.color_key);
-                      const Icon = getPersonalListIcon(pl.icon_key);
+                {/* 标题显示 */}
+                <div className="flex flex-col gap-2 p-3">
+                  <span className="px-1 text-[11px] font-medium text-on-surface-variant">
+                    标题显示
+                  </span>
+                  <div className="grid grid-cols-2 gap-1 rounded-xl bg-surface-container/75 p-1">
+                    {DISPLAY_MODE_OPTIONS.map((opt) => {
+                      const active = work.chapter_display_mode === opt.id;
                       return (
                         <button
-                          key={pl.id}
+                          key={opt.id}
                           type="button"
                           onClick={() =>
-                            setScopeFilter(
-                              active
-                                ? { kind: "all" }
-                                : { kind: "personal_list", listId: pl.id },
-                            )
+                            void handlePatchChapterPrefs({
+                              chapter_display_mode: opt.id,
+                            })
                           }
-                          className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          className={`flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
                             active
                               ? "bg-secondary-container text-on-secondary-container"
-                              : "bg-surface-container text-on-surface-variant hover:text-on-surface"
+                              : "text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
                           }`}
                         >
-                          <Icon className={`h-3 w-3 ${color.textClass}`} />
-                          <span>{pl.name}</span>
+                          <span>{opt.label}</span>
+                          {active && <Check className="h-3 w-3 shrink-0" />}
                         </button>
                       );
                     })}
                   </div>
                 </div>
 
-                {/* 底部快捷按钮 */}
-                <div className="flex items-center justify-between border-t border-outline-variant/40 pt-3">
+                {/* 筛选：状态 + 清单 */}
+                <div className="flex flex-col gap-2.5 p-3">
+                  <div className="flex flex-col gap-1.5">
+                    <span className="px-1 text-[11px] font-medium text-on-surface-variant">
+                      阅读状态
+                    </span>
+                    <div className="grid grid-cols-3 gap-0.5 rounded-full bg-surface-container/75 p-0.5">
+                      {(
+                        [
+                          { id: "all", label: "全部" },
+                          { id: "unread", label: "未读" },
+                          { id: "read", label: "已读" },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setReadFilter(opt.id)}
+                          className={`cursor-pointer rounded-full py-1 text-[11px] font-medium transition-colors ${
+                            readFilter === opt.id
+                              ? "bg-secondary-container text-on-secondary-container"
+                              : "text-on-surface-variant hover:text-on-surface"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-col gap-1.5">
+                    <span className="px-1 text-[11px] font-medium text-on-surface-variant">
+                      清单范围
+                    </span>
+                    <div className="flex flex-wrap gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setScopeFilter({ kind: "all" })}
+                        className={`cursor-pointer rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          scopeFilter.kind === "all"
+                            ? "bg-secondary-container text-on-secondary-container"
+                            : "bg-surface-container/80 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                        }`}
+                      >
+                        全部
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setScopeFilter({ kind: "good_doujin" })}
+                        className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          scopeFilter.kind === "good_doujin"
+                            ? "bg-secondary-container text-on-secondary-container"
+                            : "bg-surface-container/80 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                        }`}
+                      >
+                        <Heart
+                          className="h-3 w-3 text-good-doujin"
+                          fill="currentColor"
+                        />
+                        好本子
+                      </button>
+                      {allPersonalLists.map((pl) => {
+                        const active =
+                          scopeFilter.kind === "personal_list" &&
+                          scopeFilter.listId === pl.id;
+                        const color = getPersonalListColor(pl.color_key);
+                        const Icon = getPersonalListIcon(pl.icon_key);
+                        return (
+                          <button
+                            key={pl.id}
+                            type="button"
+                            onClick={() =>
+                              setScopeFilter(
+                                active
+                                  ? { kind: "all" }
+                                  : { kind: "personal_list", listId: pl.id },
+                              )
+                            }
+                            className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                              active
+                                ? "bg-secondary-container text-on-secondary-container"
+                                : "bg-surface-container/80 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                            }`}
+                          >
+                            <Icon className={`h-3 w-3 ${color.textClass}`} />
+                            <span>{pl.name}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 底部操作 */}
+                <div className="flex items-center justify-between px-3 py-2.5">
                   <button
                     type="button"
                     onClick={() => void handleResetAllPrefs()}
-                    className="cursor-pointer rounded-full px-2.5 py-1 text-[11px] text-on-surface-variant hover:bg-surface-container hover:text-on-surface"
+                    className="cursor-pointer rounded-full px-2.5 py-1 text-[11px] text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
                   >
                     恢复默认
                   </button>
@@ -1332,9 +1374,9 @@ export function WorkDetailView({
                         apply_chapter_prefs_to_all: true,
                       })
                     }
-                    className="cursor-pointer rounded-full bg-surface-container px-3 py-1 text-[11px] font-medium text-primary hover:bg-surface-container-highest"
+                    className="cursor-pointer rounded-full bg-surface-container px-3 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-surface-container-highest"
                   >
-                    设为全部作品默认
+                    设为全局默认
                   </button>
                 </div>
               </div>
@@ -1426,7 +1468,7 @@ export function WorkDetailView({
             type="button"
             onClick={(e) => {
               const rect = e.currentTarget.getBoundingClientRect();
-              setMoreMenuPos({ x: rect.right - 200, y: rect.bottom + 6 });
+              setMoreMenuPos({ x: rect.right - 196, y: rect.bottom + 6 });
             }}
             title="更多作品操作"
             className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
@@ -1436,26 +1478,27 @@ export function WorkDetailView({
         </div>
       </header>
 
-      {/* 主体区：宽屏 ≥1180px 左信息栏 + 右独立滚动篇目画廊；窄屏自然纵向堆叠 */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto min-[1180px]:flex-row min-[1180px]:overflow-hidden">
+      {/* 主体区：宽屏 ≥1024px 左信息栏 + 右独立滚动篇目画廊；窄屏自然纵向堆叠 */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
         {/* 左侧信息栏 */}
-        <aside className="relative shrink-0 min-[1180px]:w-[308px] min-[1180px]:overflow-y-auto min-[1180px]:border-r min-[1180px]:border-outline-variant/45">
+        <aside className="relative shrink-0 lg:w-[272px] lg:overflow-y-auto lg:border-r lg:border-outline-variant/40 xl:w-[288px]">
           {/* 模糊封面氛围底图 */}
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute inset-x-0 top-0 h-60 overflow-hidden"
+            className="pointer-events-none absolute inset-x-0 top-0 h-56 overflow-hidden"
           >
             <img
               src={workCoverUrl(work.id, work.cover_version)}
               alt=""
-              className="h-full w-full scale-110 object-cover opacity-22 blur-2xl"
+              draggable={false}
+              className="h-full w-full scale-110 object-cover opacity-20 blur-2xl"
             />
-            <div className="absolute inset-0 bg-gradient-to-b from-background/40 via-background/78 to-background" />
+            <div className="absolute inset-0 bg-gradient-to-b from-background/45 via-background/82 to-background" />
           </div>
 
           <div className="relative z-10 flex flex-col gap-4 p-5">
-            <div className="flex flex-col gap-4 sm:flex-row min-[1180px]:flex-col">
-              {/* 主封面（支持悬停更换/还原 + 拖放图片直接替换） */}
+            <div className="flex flex-col gap-4 sm:max-lg:flex-row lg:flex-col">
+              {/* 主封面（支持悬停更换/还原 + 拖入本地图片或直接拖拽右侧篇目卡片到此平替主封面） */}
               <div
                 data-cover-drop-work={work.id}
                 onDragOver={(e) => {
@@ -1466,22 +1509,34 @@ export function WorkDetailView({
                 onDrop={(e) =>
                   handleHtmlCoverDrop(e, { kind: "work", id: work.id })
                 }
-                className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded shadow-md transition-all min-[1180px]:mx-auto min-[1180px]:w-48 ${
+                className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl shadow-lg ring-1 ring-outline-variant/30 transition-all lg:mx-auto lg:w-full lg:max-w-[204px] ${
                   isWorkCoverHover
-                    ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                    : ""
+                    ? "scale-[1.02] ring-2 ring-primary ring-offset-2 ring-offset-background"
+                    : isChapterDragging
+                      ? "ring-2 ring-primary/55 ring-offset-2 ring-offset-background"
+                      : ""
                 }`}
               >
                 <CoverImage
                   src={workCoverUrl(work.id, work.cover_version)}
                   alt={work.display_title}
+                  eager
                   className="h-full w-full"
                 />
 
                 {isWorkCoverHover ? (
-                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-surface-container-lowest/80 text-xs font-medium text-primary backdrop-blur-xs">
+                  <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-surface-container-lowest/82 px-3 text-center text-xs font-semibold text-primary backdrop-blur-xs">
                     <ImageIcon className="h-5 w-5" />
-                    <span>松手替换主封面</span>
+                    <span>
+                      {isChapterHoveringWorkCover
+                        ? "松手设为作品主封面"
+                        : "松手替换主封面"}
+                    </span>
+                  </div>
+                ) : isChapterDragging ? (
+                  <div className="pointer-events-none absolute inset-x-2 bottom-2 flex items-center justify-center gap-1 rounded-lg bg-cover-badge-bg/92 px-2 py-1.5 text-[11px] font-medium text-primary backdrop-blur-xs">
+                    <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+                    <span>拖到此处设为主封面</span>
                   </div>
                 ) : (
                   <div className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1 bg-cover-badge-bg/90 px-1.5 py-1.5 opacity-0 backdrop-blur-xs transition-opacity group-hover:opacity-100">
@@ -1513,7 +1568,7 @@ export function WorkDetailView({
               </div>
 
               <div className="flex min-w-0 flex-1 flex-col gap-3">
-                <div className="flex flex-col gap-1">
+                <div className="flex flex-col gap-1.5">
                   {editingTitle ? (
                     <div className="flex items-center gap-1.5">
                       <input
@@ -1545,8 +1600,8 @@ export function WorkDetailView({
                       </button>
                     </div>
                   ) : (
-                    <div className="flex items-start gap-1.5">
-                      <h1 className="text-base leading-snug font-semibold text-on-surface select-text">
+                    <div className="flex items-start justify-between gap-1.5">
+                      <h1 className="min-w-0 break-words text-base leading-snug font-semibold text-on-surface select-text">
                         {work.display_title}
                       </h1>
                       <button
@@ -1556,7 +1611,7 @@ export function WorkDetailView({
                           setEditingTitle(true);
                         }}
                         title="编辑中文译名"
-                        className="mt-0.5 shrink-0 cursor-pointer rounded-full p-1 text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                        className="mt-0.5 shrink-0 cursor-pointer rounded-full p-1 text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
                       >
                         <Edit3 className="h-3.5 w-3.5" />
                       </button>
@@ -1565,37 +1620,52 @@ export function WorkDetailView({
 
                   {work.translated_title &&
                     work.translated_title !== work.original_title && (
-                      <p className="text-xs text-on-surface-variant select-text">
+                      <p className="break-words text-xs text-on-surface-variant select-text">
                         {work.original_title}
                       </p>
                     )}
 
-                  <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-on-surface-variant">
-                    <span className="font-mono">
-                      {work.read_chapter_count}/{work.chapter_count} 篇已读
+                  <div className="flex items-center justify-between gap-2 text-xs text-on-surface-variant">
+                    <span className="font-mono whitespace-nowrap">
+                      {work.read_chapter_count} / {work.chapter_count} 篇已读
                     </span>
-                    {work.good_doujin_count > 0 && (
-                      <span className="flex items-center gap-0.5 text-good-doujin">
-                        <Heart className="h-3 w-3" fill="currentColor" />
-                        {work.good_doujin_count}
-                      </span>
-                    )}
-                    {work.flagged_count > 0 && (
-                      <span className="flex items-center gap-0.5 text-flag">
-                        <Flag className="h-3 w-3" fill="currentColor" />
-                        {work.flagged_count}
-                      </span>
-                    )}
+                    <div className="flex items-center gap-2">
+                      {work.good_doujin_count > 0 && (
+                        <span className="flex items-center gap-0.5 font-mono text-good-doujin">
+                          <Heart className="h-3 w-3" fill="currentColor" />
+                          {work.good_doujin_count}
+                        </span>
+                      )}
+                      {work.flagged_count > 0 && (
+                        <span className="flex items-center gap-0.5 font-mono text-flag">
+                          <Flag className="h-3 w-3" fill="currentColor" />
+                          {work.flagged_count}
+                        </span>
+                      )}
+                    </div>
                   </div>
-                  <div
-                    title={work.rel_path}
-                    className="truncate font-mono text-[11px] text-on-surface-variant/65 select-text"
-                  >
-                    {work.rel_path}
+
+                  {/* 极简作品阅读进度条 */}
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-surface-container-highest">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        isFinished ? "bg-tertiary" : "bg-primary"
+                      }`}
+                      style={{ width: `${readProgressPercent}%` }}
+                    />
                   </div>
+
+                  {showRelPathSubtitle && (
+                    <div
+                      title={work.rel_path}
+                      className="truncate font-mono text-[11px] text-on-surface-variant/65 select-text"
+                    >
+                      {work.rel_path}
+                    </div>
+                  )}
                 </div>
 
-                {/* 主按钮与次操作组 */}
+                {/* 主按钮与次操作组（严格防换行挤压） */}
                 <div className="flex flex-col gap-2">
                   <button
                     type="button"
@@ -1604,26 +1674,33 @@ export function WorkDetailView({
                         anchor_work_id: work.id,
                       })
                     }
-                    className="flex cursor-pointer items-center justify-center gap-1.5 rounded-full bg-primary px-5 py-2 text-xs font-semibold text-on-primary transition-opacity hover:opacity-90"
+                    className="flex h-9.5 w-full cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-primary px-4 text-xs font-semibold text-on-primary transition-opacity hover:opacity-90"
                   >
-                    <Play className="h-3.5 w-3.5" fill="currentColor" />
-                    {work.last_opened_at ? "继续阅读" : "开始阅读"}
+                    <Play className="h-3.5 w-3.5 shrink-0" fill="currentColor" />
+                    <span>{work.last_opened_at ? "继续阅读" : "开始阅读"}</span>
                   </button>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div
+                    className={`grid gap-1.5 ${
+                      chapters.length > 1 ? "grid-cols-3" : "grid-cols-2"
+                    }`}
+                  >
                     <button
                       type="button"
                       onClick={() => setCategoryPickerOpen(true)}
-                      className={`flex cursor-pointer items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
+                      title="设置书架分类"
+                      className={`flex h-8 min-w-0 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-xl px-2 text-xs font-medium transition-colors ${
                         collection_ids.length > 0
                           ? "bg-secondary-container text-on-secondary-container"
                           : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
                       }`}
                     >
-                      <Tag className="h-3.5 w-3.5" />
-                      {collection_ids.length > 0
-                        ? `分类 (${collection_ids.length})`
-                        : "分类"}
+                      <Tag className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">
+                        {collection_ids.length > 0
+                          ? `分类 ${collection_ids.length}`
+                          : "分类"}
+                      </span>
                     </button>
 
                     {(() => {
@@ -1648,20 +1725,23 @@ export function WorkDetailView({
                               title: work.display_title,
                             })
                           }
-                          className={`flex cursor-pointer items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
+                          title={
+                            firstPl
+                              ? `已加入「${firstPl.name}」`
+                              : "加入或管理清单"
+                          }
+                          className={`flex h-8 min-w-0 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-xl px-2 text-xs font-medium transition-colors ${
                             plCount > 0
                               ? "bg-secondary-container text-on-secondary-container"
                               : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
                           }`}
                         >
                           <FirstIcon
-                            className={`h-3.5 w-3.5 ${firstColor ? firstColor.textClass : ""}`}
+                            className={`h-3.5 w-3.5 shrink-0 ${firstColor ? firstColor.textClass : ""}`}
                           />
-                          {firstPl
-                            ? firstPl.name
-                            : plCount > 1
-                              ? `清单 (${plCount})`
-                              : "清单"}
+                          <span className="truncate">
+                            {plCount > 0 ? `清单 ${plCount}` : "清单"}
+                          </span>
                         </button>
                       );
                     })()}
@@ -1672,10 +1752,11 @@ export function WorkDetailView({
                         onClick={() =>
                           onRandomPick({ pool: "in_work", work_id: work.id })
                         }
-                        className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-3 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
+                        title="在本合集内随机抽取一篇开看"
+                        className="flex h-8 min-w-0 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-xl bg-surface-container-high px-2 text-xs font-medium text-on-surface transition-colors hover:bg-surface-container-highest"
                       >
-                        <DiceIcon className="h-3.5 w-3.5" />
-                        合集随机
+                        <DiceIcon className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate">随机</span>
                       </button>
                     )}
                   </div>
@@ -1710,11 +1791,11 @@ export function WorkDetailView({
             </div>
 
             {/* 折叠标签与分类区块 */}
-            <div className="border-t border-outline-variant/40 pt-3">
+            <div className="border-t border-outline-variant/35 pt-3">
               <button
                 type="button"
                 onClick={() => setMetaExpanded((v) => !v)}
-                className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2 py-1.5 text-xs text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
               >
                 <span className="flex items-center gap-1.5 font-medium">
                   <Tag className="h-3.5 w-3.5" />
@@ -1728,48 +1809,77 @@ export function WorkDetailView({
               </button>
 
               {metaExpanded && (
-                <div className="mt-2.5 flex flex-col gap-3 rounded-xl border border-outline-variant/45 bg-surface-container-low p-3">
-                  <div className="flex flex-wrap gap-1.5">
-                    {tags.map((tag) => (
-                      <span
-                        key={tag.id}
-                        className="inline-flex items-center gap-1 rounded-full bg-surface-container-high px-2.5 py-0.5 text-[11px]"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => onFilterByTag(tag)}
-                          className="flex cursor-pointer items-center gap-1 text-on-surface hover:text-primary"
+                <div className="mt-2 flex flex-col gap-2.5 rounded-xl border border-outline-variant/40 bg-surface-container-low p-3">
+                  {tags.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {tags.map((tag) => (
+                        <span
+                          key={tag.id}
+                          className="inline-flex items-center gap-1 rounded-full bg-surface-container-high px-2.5 py-0.5 text-[11px]"
                         >
-                          <span className="text-[10px] text-on-surface-variant">
-                            {NAMESPACE_LABELS[tag.namespace]}
-                          </span>
-                          <span>{tag.name}</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleRemoveTag(tag.id)}
-                          className="cursor-pointer text-on-surface-variant/60 hover:text-error"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
+                          <button
+                            type="button"
+                            onClick={() => onFilterByTag(tag)}
+                            className="flex cursor-pointer items-center gap-1 text-on-surface hover:text-primary"
+                          >
+                            <span className="text-[10px] text-on-surface-variant">
+                              {NAMESPACE_LABELS[tag.namespace]}
+                            </span>
+                            <span>{tag.name}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoveTag(tag.id)}
+                            className="cursor-pointer text-on-surface-variant/60 hover:text-error"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
 
-                  <div className="relative flex items-center gap-1">
-                    <select
-                      value={tagNs}
-                      onChange={(e) => setTagNs(e.target.value as TagNamespace)}
-                      className="h-7 rounded-full bg-surface-container-high px-2 text-[11px] text-on-surface focus:outline-none"
-                    >
-                      {(Object.keys(NAMESPACE_LABELS) as TagNamespace[]).map(
-                        (ns) => (
-                          <option key={ns} value={ns}>
-                            {NAMESPACE_LABELS[ns]}
-                          </option>
-                        ),
+                  <div className="relative flex items-center gap-1.5">
+                    {/* 自定义 M3 命名空间下拉（替代原生 Windows <select>） */}
+                    <div ref={tagNsMenuRef} className="relative shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setTagNsOpen((v) => !v)}
+                        className="flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full bg-surface-container-high px-2.5 text-[11px] font-medium text-on-surface transition-colors hover:bg-surface-container-highest"
+                      >
+                        <span>{NAMESPACE_LABELS[tagNs]}</span>
+                        <ChevronDown className="h-3 w-3 opacity-70" />
+                      </button>
+
+                      {tagNsOpen && (
+                        <div className="absolute top-8 left-0 z-30 min-w-24 overflow-hidden rounded-xl border border-outline-variant/50 bg-surface-container-high p-1 shadow-xl">
+                          {(Object.keys(NAMESPACE_LABELS) as TagNamespace[]).map(
+                            (ns) => {
+                              const active = tagNs === ns;
+                              return (
+                                <button
+                                  key={ns}
+                                  type="button"
+                                  onClick={() => {
+                                    setTagNs(ns);
+                                    setTagNsOpen(false);
+                                  }}
+                                  className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] transition-colors ${
+                                    active
+                                      ? "bg-secondary-container font-medium text-on-secondary-container"
+                                      : "text-on-surface hover:bg-surface-container-highest"
+                                  }`}
+                                >
+                                  <span>{NAMESPACE_LABELS[ns]}</span>
+                                  {active && <Check className="h-3 w-3" />}
+                                </button>
+                              );
+                            },
+                          )}
+                        </div>
                       )}
-                    </select>
+                    </div>
+
                     <input
                       type="text"
                       value={tagInput}
@@ -1781,12 +1891,13 @@ export function WorkDetailView({
                         }
                       }}
                       placeholder="添加标签"
-                      className="h-7 min-w-0 flex-1 rounded-full bg-surface-container-high px-2.5 text-[11px] text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+                      className="h-7 min-w-0 flex-1 rounded-full bg-surface-container-high px-2.5 text-[11px] text-on-surface placeholder:text-on-surface-variant/60 focus:bg-surface-container-highest focus:outline-none"
                     />
                     <button
                       type="button"
                       onClick={() => void handleAddTag()}
-                      className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                      title="添加标签"
+                      className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface transition-colors hover:bg-surface-container-highest"
                     >
                       <Plus className="h-3.5 w-3.5" />
                     </button>
@@ -1825,7 +1936,7 @@ export function WorkDetailView({
                       <button
                         type="button"
                         onClick={() => setCategoryPickerOpen(true)}
-                        className="cursor-pointer rounded-full bg-surface-container-high px-2.5 py-0.5 text-[11px] text-on-surface-variant hover:text-on-surface"
+                        className="cursor-pointer rounded-full bg-surface-container-high px-2.5 py-0.5 text-[11px] text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
                       >
                         编辑分类
                       </button>
@@ -1837,17 +1948,17 @@ export function WorkDetailView({
           </div>
         </aside>
 
-        {/* 右侧篇目主画廊区（宽屏独立滚动 + 空白区框选 + Ctrl+滚轮密度 + 零冲突滑动/长按拖拽） */}
+        {/* 右侧篇目主画廊区（宽屏独立滚动 + 空白区框选 + Ctrl+滚轮密度 + 零冲突滑动/拖拽） */}
         <section
           ref={chapterScrollRef}
           onPointerDown={marquee.onContainerPointerDown}
-          className="relative flex min-h-0 flex-1 flex-col gap-3.5 p-5 min-[1180px]:overflow-y-auto"
+          className="relative flex min-h-0 flex-1 flex-col gap-3.5 p-5 lg:overflow-y-auto"
         >
           {/* 筛选激活提示条 */}
           {hasActiveFilter && (
             <div
               data-no-marquee="true"
-              className="flex items-center justify-between rounded-xl bg-surface-container px-4 py-2 text-xs"
+              className="flex shrink-0 items-center justify-between rounded-xl bg-surface-container px-4 py-2 text-xs"
             >
               <span className="text-on-surface-variant">
                 当前筛选显示 {displayedChapters.length} / {chapters.length} 篇
@@ -1866,11 +1977,11 @@ export function WorkDetailView({
           )}
 
           {renderedChapters.length === 0 ? (
-            <div className="flex h-56 items-center justify-center text-xs text-on-surface-variant">
+            <div className="flex h-56 shrink-0 items-center justify-center text-xs text-on-surface-variant">
               当前筛选下暂无篇目
             </div>
           ) : chapterView === "grid" ? (
-            <div className="grid gap-3" style={gridStyle}>
+            <div className="grid shrink-0 gap-3" style={gridStyle}>
               {renderedChapters.map((ch, idx) => {
                 const prog = computeChapterProgressUi(
                   ch.read_page,
@@ -1901,11 +2012,13 @@ export function WorkDetailView({
                 return (
                   <article
                     key={ch.id}
+                    draggable={false}
                     data-selectable-card="true"
                     data-selectable-id={ch.id}
                     data-chapter-card-id={ch.id}
                     data-cover-drop-chapter={ch.id}
                     onPointerDown={gestures.createCardPointerDown(ch.id)}
+                    onDragStart={(e) => e.preventDefault()}
                     onDragOver={(e) => {
                       if (e.dataTransfer?.types?.includes("Files")) {
                         e.preventDefault();
@@ -1931,7 +2044,7 @@ export function WorkDetailView({
                         chapter: ch,
                       });
                     }}
-                    className={`group relative flex cursor-pointer flex-col rounded transition-all select-none ${
+                    className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
                       isDragged
                         ? "scale-[0.97] opacity-35 ring-2 ring-primary/60"
                         : isSelected
@@ -1995,6 +2108,7 @@ export function WorkDetailView({
                         <CoverImage
                           src={chapterCoverUrl(ch.id, ch.cover_version)}
                           alt={ch.display_title}
+                          eager={idx < 30}
                           className={`h-full w-full transition-transform duration-300 group-hover:scale-[1.03] ${
                             ch.is_read ? "opacity-55" : ""
                           }`}
@@ -2086,7 +2200,7 @@ export function WorkDetailView({
               })}
             </div>
           ) : (
-            <div className="flex flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-xl border border-outline-variant/50 bg-surface-container-low">
+            <div className="flex shrink-0 flex-col divide-y divide-outline-variant/35 overflow-hidden rounded-xl border border-outline-variant/45 bg-surface-container-low">
               {renderedChapters.map((ch, idx) => {
                 const prog = computeChapterProgressUi(
                   ch.read_page,
@@ -2104,11 +2218,13 @@ export function WorkDetailView({
                 return (
                   <div
                     key={ch.id}
+                    draggable={false}
                     data-selectable-card="true"
                     data-selectable-id={ch.id}
                     data-chapter-card-id={ch.id}
                     data-cover-drop-chapter={ch.id}
                     onPointerDown={gestures.createCardPointerDown(ch.id)}
+                    onDragStart={(e) => e.preventDefault()}
                     onDragOver={(e) => {
                       if (e.dataTransfer?.types?.includes("Files")) {
                         e.preventDefault();
@@ -2134,7 +2250,7 @@ export function WorkDetailView({
                         chapter: ch,
                       });
                     }}
-                    className={`relative overflow-hidden select-none ${
+                    className={`relative shrink-0 overflow-hidden select-none ${
                       isDragged ? "opacity-40" : ""
                     }`}
                   >
@@ -2200,6 +2316,7 @@ export function WorkDetailView({
                       <CoverImage
                         src={chapterCoverUrl(ch.id, ch.cover_version)}
                         alt={ch.display_title}
+                        eager={idx < 24}
                         className={`h-14 w-10 shrink-0 rounded ${
                           ch.is_read ? "opacity-55" : ""
                         }`}
@@ -2311,25 +2428,35 @@ export function WorkDetailView({
       {/* 框选矩形遮罩 */}
       <MarqueeOverlay rect={marquee.marqueeRect} />
 
-      {/* 长按拖拽浮起预览卡 */}
+      {/* 拖拽浮起预览卡 */}
       {gestures.reorderState && draggedChapter && (
         <div
           aria-hidden="true"
-          className="pointer-events-none fixed z-50 w-32 scale-105 overflow-hidden rounded-lg bg-surface-container-high p-1.5 shadow-2xl ring-2 ring-primary"
+          className={`pointer-events-none fixed z-50 w-32 overflow-hidden rounded-xl bg-surface-container-high p-1.5 shadow-2xl ring-2 transition-transform ${
+            gestures.reorderState.hoveringWorkCover
+              ? "scale-105 ring-primary"
+              : "scale-100 ring-primary/80"
+          }`}
           style={{
             left: `${gestures.reorderState.pointerX - 64}px`,
             top: `${gestures.reorderState.pointerY - 88}px`,
           }}
         >
-          <div className="aspect-[2/3] w-full overflow-hidden rounded">
+          <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg">
             <CoverImage
               src={chapterCoverUrl(
                 draggedChapter.id,
                 draggedChapter.cover_version,
               )}
               alt={draggedChapter.display_title}
+              eager
               className="h-full w-full"
             />
+            {gestures.reorderState.hoveringWorkCover && (
+              <div className="absolute inset-x-0 bottom-0 bg-primary px-1.5 py-1 text-center text-[10px] font-semibold text-on-primary">
+                设为主封面
+              </div>
+            )}
           </div>
           <div className="mt-1 truncate px-0.5 text-[10px] font-medium text-on-surface">
             {draggedChapter.display_title}
@@ -2701,7 +2828,7 @@ export function WorkDetailView({
         />
       )}
 
-      {/* 移动篇目弹窗 */}
+      {/* 移动篇目弹窗（自定义 M3 可搜索列表，替代原生 <select>） */}
       {movingChapterIds && movingChapterIds.length > 0 && (
         <div
           onClick={() => setMovingChapterIds(null)}
@@ -2717,22 +2844,52 @@ export function WorkDetailView({
             <p className="truncate text-xs text-on-surface-variant">
               目标对象：{movingTitle}
             </p>
-            <select
-              value={targetWorkId}
-              onChange={(e) => setTargetWorkId(Number(e.target.value))}
-              className="h-9 rounded-xl bg-surface-container px-3 text-xs text-on-surface focus:outline-none"
-            >
-              {targetWorks.map((w) => (
-                <option key={w.id} value={w.id}>
-                  {w.display_title} ({w.chapter_count}篇)
-                </option>
-              ))}
-            </select>
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
+              <input
+                type="text"
+                value={moveSearch}
+                onChange={(e) => setMoveSearch(e.target.value)}
+                placeholder="搜索目标作品名…"
+                className="h-8.5 w-full rounded-full bg-surface-container pr-3 pl-8 text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:bg-surface-container-highest focus:outline-none"
+              />
+            </div>
+            <div className="flex max-h-56 flex-col gap-0.5 overflow-y-auto rounded-xl border border-outline-variant/40 bg-surface-container p-1">
+              {targetWorks
+                .filter((w) => {
+                  const q = moveSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    w.display_title.toLowerCase().includes(q) ||
+                    w.original_title.toLowerCase().includes(q)
+                  );
+                })
+                .map((w) => {
+                  const selected = targetWorkId === w.id;
+                  return (
+                    <button
+                      key={w.id}
+                      type="button"
+                      onClick={() => setTargetWorkId(w.id)}
+                      className={`flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                        selected
+                          ? "bg-secondary-container font-medium text-on-secondary-container"
+                          : "text-on-surface hover:bg-surface-container-highest"
+                      }`}
+                    >
+                      <span className="truncate">{w.display_title}</span>
+                      <span className="shrink-0 font-mono text-[11px] opacity-75">
+                        {w.chapter_count} 篇
+                      </span>
+                    </button>
+                  );
+                })}
+            </div>
             <div className="mt-1 flex justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setMovingChapterIds(null)}
-                className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant"
+                className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
               >
                 取消
               </button>

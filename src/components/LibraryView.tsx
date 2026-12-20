@@ -344,11 +344,13 @@ export function LibraryView({
   const [categories, setCategories] = useState<CollectionItem[]>([]);
   const [personalLists, setPersonalLists] = useState<PersonalListSummary[]>([]);
   const [works, setWorks] = useState<WorkSummary[]>([]);
+  const [loadedSort, setLoadedSort] = useState<WorkSort>(sort);
   const [counts, setCounts] = useState<FilterCounts>(EMPTY_COUNTS);
   const [latestOpenedWorkId, setLatestOpenedWorkId] = useState<number | null>(
     null,
   );
   const [loading, setLoading] = useState(false);
+  const fetchSeqRef = useRef(0);
 
   // 作者右键菜单、分类 Tab 右键菜单、弹窗
   const [contextMenu, setContextMenu] = useState<{
@@ -452,10 +454,10 @@ export function LibraryView({
   );
 
   const groupedByDate = useMemo(() => {
-    if (!isDateSort(sort)) return null;
+    if (!isDateSort(loadedSort)) return null;
     const groups: Array<{ label: string; items: WorkSummary[] }> = [];
     for (const w of works) {
-      const ts = workDateValueForSort(w, sort);
+      const ts = workDateValueForSort(w, loadedSort);
       const label = dateBucketLabel(ts);
       const last = groups[groups.length - 1];
       if (last && last.label === label) {
@@ -465,7 +467,7 @@ export function LibraryView({
       }
     }
     return groups;
-  }, [works, sort]);
+  }, [works, loadedSort]);
 
   const loadCategories = useCallback(async () => {
     try {
@@ -569,8 +571,10 @@ export function LibraryView({
   ]);
 
   const loadData = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
     if (roots.length === 0) {
       setWorks([]);
+      setLoadedSort(sort);
       setCounts(EMPTY_COUNTS);
       setLatestOpenedWorkId(null);
       return;
@@ -590,11 +594,15 @@ export function LibraryView({
         sort_dir: sortDir,
         limit: 2000,
       });
+      if (seq !== fetchSeqRef.current) return;
       setWorks(res.items);
+      setLoadedSort(sort);
       setCounts(res.counts);
       setLatestOpenedWorkId(res.latest_opened_work_id);
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [
     roots.length,
@@ -1378,8 +1386,8 @@ export function LibraryView({
         ) : (
           (() => {
             const renderWorkList = (items: WorkSummary[]) => (
-              <div className="mx-auto flex max-w-5xl flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-xl border border-outline-variant/50 bg-surface-container-low">
-                {items.map((work) => {
+              <div className="mx-auto flex max-w-5xl shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-xl border border-outline-variant/50 bg-surface-container-low">
+                {items.map((work, idx) => {
                   const isLatestOpened = work.id === latestOpenedWorkId;
                   const isSelected = marquee.selectedIds.has(work.id);
                   return (
@@ -1395,7 +1403,7 @@ export function LibraryView({
                         e.preventDefault();
                         setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
-                      className={`group flex h-16 cursor-pointer items-center gap-3.5 px-3.5 transition-colors select-none ${
+                      className={`group flex h-16 shrink-0 cursor-pointer items-center gap-3.5 px-3.5 transition-colors select-none ${
                         isSelected
                           ? "bg-secondary-container/65"
                           : "hover:bg-surface-container-high"
@@ -1417,6 +1425,7 @@ export function LibraryView({
                       <CoverImage
                         src={workCoverUrl(work.id, work.cover_version)}
                         alt={work.display_title}
+                        eager={idx < 24}
                         className="h-12 w-8 shrink-0 rounded"
                       />
                       <div className="min-w-0 flex-1">
@@ -1468,8 +1477,8 @@ export function LibraryView({
             );
 
             const renderWorkGrid = (items: WorkSummary[]) => (
-              <div className="grid gap-3" style={gridStyle}>
-                {items.map((work) => {
+              <div className="grid shrink-0 gap-3" style={gridStyle}>
+                {items.map((work, idx) => {
                   const isLatestOpened = work.id === latestOpenedWorkId;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
@@ -1486,7 +1495,7 @@ export function LibraryView({
                         e.preventDefault();
                         setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
-                      className={`group relative flex cursor-pointer flex-col rounded transition-all select-none ${
+                      className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
                         isSelected
                           ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
                           : ""
@@ -1496,6 +1505,7 @@ export function LibraryView({
                         <CoverImage
                           src={workCoverUrl(work.id, work.cover_version)}
                           alt={work.display_title}
+                          eager={idx < 36}
                           className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
                         />
 

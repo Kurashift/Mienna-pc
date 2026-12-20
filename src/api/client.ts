@@ -1253,6 +1253,22 @@ export function resetWorkCover(
   });
 }
 
+export function setWorkCoverFromChapter(
+  workId: number,
+  chapterId: number,
+): Promise<{
+  target: string;
+  work_id: number;
+  chapter_id: number;
+  cover_hash: string;
+  updated_at: number;
+}> {
+  return apiRequest(`/api/v1/works/${workId}/cover/from-chapter`, {
+    method: "POST",
+    body: JSON.stringify({ chapter_id: chapterId }),
+  });
+}
+
 export function uploadChapterCover(
   chapterId: number,
   file: File | Blob | ArrayBuffer,
@@ -1466,8 +1482,10 @@ export async function exportChapterPageWithDialog(
 }
 
 export async function revealInExplorer(path: string): Promise<void> {
-  if (!isTauri()) return;
-  await invoke("reveal_in_explorer", { path });
+  await apiRequest<{ revealed: boolean; path: string }>("/api/v1/ops/reveal", {
+    method: "POST",
+    body: JSON.stringify({ path }),
+  });
 }
 
 export async function openExternalUrl(url: string): Promise<void> {

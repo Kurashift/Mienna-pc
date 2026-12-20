@@ -20,6 +20,7 @@ export interface ReorderDragState {
   pointerY: number;
   cardWidth: number;
   cardHeight: number;
+  hoveringWorkCover: boolean;
 }
 
 interface UseChapterGesturesOptions {
@@ -27,32 +28,36 @@ interface UseChapterGesturesOptions {
   orderedIds: number[];
   disabled?: boolean;
   reorderEnabled?: boolean;
+  coverDropEnabled?: boolean;
   onSwipeRight: (chapterId: number) => void;
   onSwipeLeft: (chapterId: number) => void;
   onCommitOrder: (newOrderedIds: number[]) => void;
+  onDropOnWorkCover?: (chapterId: number) => void;
 }
 
-const HOLD_MS = 280;
-const MOVE_CANCEL_PX = 8;
-const SWIPE_LOCK_PX = 10;
-const SWIPE_TRIGGER_PX = 56;
+const HOLD_MS = 200;
+const DEADZONE_PX = 6;
+const SWIPE_TRIGGER_PX = 48;
 const SWIPE_MAX_PX = 96;
 
 /**
- * 篇目卡片三态零冲突指针状态机（短按阅读 / 即时左右滑快捷操作 / 长按 280ms 拖拽排序）：
- * - 短按 (< 280ms 且位移 < 8px)：放行点击打开阅读器；
- * - 即时水平拖动 (< 280ms，|dx| >= 10px 且 |dx| > |dy| * 1.4)：取消长按，进入左右滑快捷标记
- *   （右滑 >= 56px 切换已读/未读，左滑 <= -56px 切换好本子）；
- * - 原地按住 >= 280ms (位移 < 8px)：浮起进入拖拽换位，松手仅当顺序实际变化才提交 custom_order。
+ * 篇目卡片三态零冲突指针状态机（短按阅读 / 左右横滑快捷标记 / 拖拽换位或拖至主封面替换）：
+ * - 短按 (< 200ms 且位移 < 6px)：放行点击打开阅读器；
+ * - 水平拖动 (位移 >= 6px 且 |dx| > |dy| * 1.35)：进入左右滑快捷标记
+ *   （右滑 >= 48px 切换已读/未读，左滑 <= -48px 切换好本子；若继续左拖至左侧作品主封面区域则自动升格为「设为作品主封面」）；
+ * - 原地按住 >= 200ms，或鼠标垂直/斜向拖动 (>= 6px)：浮起进入拖拽模式，
+ *   拖至其他篇目槽位松手保存手动排序，拖至左侧主封面松手直接将该篇封面设为作品主封面。
  */
 export function useChapterGestures({
   containerRef,
   orderedIds,
   disabled = false,
   reorderEnabled = true,
+  coverDropEnabled = true,
   onSwipeRight,
   onSwipeLeft,
   onCommitOrder,
+  onDropOnWorkCover,
 }: UseChapterGesturesOptions) {
   const [swipeState, setSwipeState] = useState<SwipePreviewState | null>(null);
   const [reorderState, setReorderState] = useState<ReorderDragState | null>(null);
@@ -65,8 +70,14 @@ export function useChapterGestures({
     onSwipeRight,
     onSwipeLeft,
     onCommitOrder,
+    onDropOnWorkCover,
   });
-  callbacksRef.current = { onSwipeRight, onSwipeLeft, onCommitOrder };
+  callbacksRef.current = {
+    onSwipeRight,
+    onSwipeLeft,
+    onCommitOrder,
+    onDropOnWorkCover,
+  };
 
   const shouldSuppressClick = useCallback(() => {
     return performance.now() < suppressClickUntilRef.current;
@@ -82,6 +93,8 @@ export function useChapterGestures({
         return;
       }
 
+      const canDrag = reorderEnabled || coverDropEnabled;
+      const pointerType = e.pointerType;
       const cardEl = e.currentTarget;
       const cardRect = cardEl.getBoundingClientRect();
       const startX = e.clientX;
@@ -92,7 +105,24 @@ export function useChapterGestures({
       let currentDx = 0;
       const initialOrder = [...orderedIdsRef.current];
       let liveOrder = [...initialOrder];
+      let hoveringWorkCover = false;
       let scrollRafId: number | null = null;
+
+      const isOverWorkCover = (clientX: number, clientY: number): boolean => {
+        if (!coverDropEnabled) return false;
+        const coverEl = document.querySelector<HTMLElement>("[data-cover-drop-work]");
+        if (!coverEl) return false;
+        const r = coverEl.getBoundingClientRect();
+        if (r.width === 0 || r.height === 0) return false;
+        // 略微放宽 8px 命中缓冲区，让拖到封面边缘也轻松吸附
+        const pad = 8;
+        return (
+          clientX >= r.left - pad &&
+          clientX <= r.right + pad &&
+          clientY >= r.top - pad &&
+          clientY <= r.bottom + pad
+        );
+      };
 
       const findTargetIndex = (clientX: number, clientY: number): number => {
         const container = containerRef.current;
@@ -106,7 +136,6 @@ export function useChapterGestures({
           if (!Number.isFinite(cid)) return;
           const r = node.getBoundingClientRect();
           if (r.width === 0 || r.height === 0) return;
-          // 优先命中光标直接落入的卡片框
           if (
             clientX >= r.left &&
             clientX <= r.right &&
@@ -132,21 +161,25 @@ export function useChapterGestures({
       };
 
       const updateReorderPreview = () => {
-        const targetIdx = findTargetIndex(latestX, latestY);
-        const currentIdx = liveOrder.indexOf(chapterId);
-        if (targetIdx >= 0 && currentIdx >= 0 && targetIdx !== currentIdx) {
-          const next = [...liveOrder];
-          next.splice(currentIdx, 1);
-          next.splice(targetIdx, 0, chapterId);
-          liveOrder = next;
+        hoveringWorkCover = isOverWorkCover(latestX, latestY);
+        if (!hoveringWorkCover && reorderEnabled) {
+          const targetIdx = findTargetIndex(latestX, latestY);
+          const currentIdx = liveOrder.indexOf(chapterId);
+          if (targetIdx >= 0 && currentIdx >= 0 && targetIdx !== currentIdx) {
+            const next = [...liveOrder];
+            next.splice(currentIdx, 1);
+            next.splice(targetIdx, 0, chapterId);
+            liveOrder = next;
+          }
         }
         setReorderState({
           draggedId: chapterId,
-          previewIds: liveOrder,
+          previewIds: hoveringWorkCover ? initialOrder : liveOrder,
           pointerX: latestX,
           pointerY: latestY,
           cardWidth: cardRect.width,
           cardHeight: cardRect.height,
+          hoveringWorkCover,
         });
       };
 
@@ -156,7 +189,7 @@ export function useChapterGestures({
           return;
         }
         const container = containerRef.current;
-        if (container) {
+        if (container && !hoveringWorkCover) {
           const rect = container.getBoundingClientRect();
           const edge = 64;
           let deltaY = 0;
@@ -173,22 +206,22 @@ export function useChapterGestures({
         scrollRafId = window.requestAnimationFrame(stepAutoScroll);
       };
 
-      const holdTimer = window.setTimeout(() => {
-        if (phase !== "pending" || !reorderEnabled) return;
+      const enterReordering = () => {
+        if (!canDrag) return;
+        window.clearTimeout(holdTimer);
         phase = "reordering";
+        setSwipeState(null);
         document.body.style.userSelect = "none";
         document.body.style.cursor = "grabbing";
-        setReorderState({
-          draggedId: chapterId,
-          previewIds: liveOrder,
-          pointerX: latestX,
-          pointerY: latestY,
-          cardWidth: cardRect.width,
-          cardHeight: cardRect.height,
-        });
+        updateReorderPreview();
         if (scrollRafId === null) {
           scrollRafId = window.requestAnimationFrame(stepAutoScroll);
         }
+      };
+
+      const holdTimer = window.setTimeout(() => {
+        if (phase !== "pending" || !canDrag) return;
+        enterReordering();
       }, HOLD_MS);
 
       const onMove = (ev: PointerEvent) => {
@@ -198,12 +231,18 @@ export function useChapterGestures({
         const dy = ev.clientY - startY;
 
         if (phase === "pending") {
-          if (Math.abs(dx) >= SWIPE_LOCK_PX && Math.abs(dx) > Math.abs(dy) * 1.4) {
-            window.clearTimeout(holdTimer);
+          if (Math.hypot(dx, dy) < DEADZONE_PX) {
+            return;
+          }
+          window.clearTimeout(holdTimer);
+          if (Math.abs(dx) > Math.abs(dy) * 1.35) {
             phase = "swiping";
             document.body.style.userSelect = "none";
-          } else if (Math.hypot(dx, dy) >= MOVE_CANCEL_PX) {
-            window.clearTimeout(holdTimer);
+          } else if (pointerType === "mouse" && canDrag) {
+            // PC 桌面鼠标用户不会拖动卡片滚屏，竖向/斜向拖动直接丝滑进入拖拽重排/换封面模式
+            enterReordering();
+            return;
+          } else {
             phase = "cancelled";
             cleanupListeners();
             return;
@@ -211,8 +250,13 @@ export function useChapterGestures({
         }
 
         if (phase === "swiping") {
+          // 若用户直接将篇目卡片一路向左拖到作品主封面区域，无缝升格为「设为作品主封面」
+          if (canDrag && isOverWorkCover(latestX, latestY)) {
+            enterReordering();
+            return;
+          }
           const damped =
-            Math.sign(dx) * Math.min(SWIPE_MAX_PX, Math.abs(dx) * 0.82);
+            Math.sign(dx) * Math.min(SWIPE_MAX_PX, Math.abs(dx) * 0.85);
           currentDx = damped;
           const armed =
             damped >= SWIPE_TRIGGER_PX
@@ -236,11 +280,18 @@ export function useChapterGestures({
         document.body.style.cursor = "";
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+      };
+
+      const onCancel = () => {
+        cleanupListeners();
+        setSwipeState(null);
+        setReorderState(null);
       };
 
       const onUp = () => {
         const endedPhase = phase;
+        const droppedOnCover = hoveringWorkCover || (endedPhase === "reordering" && isOverWorkCover(latestX, latestY));
         cleanupListeners();
 
         if (endedPhase === "swiping") {
@@ -254,20 +305,26 @@ export function useChapterGestures({
         } else if (endedPhase === "reordering") {
           suppressClickUntilRef.current = performance.now() + 260;
           setReorderState(null);
-          const changed =
-            liveOrder.length === initialOrder.length &&
-            liveOrder.some((id, idx) => id !== initialOrder[idx]);
-          if (changed) {
-            callbacksRef.current.onCommitOrder(liveOrder);
+          if (droppedOnCover && callbacksRef.current.onDropOnWorkCover) {
+            callbacksRef.current.onDropOnWorkCover(chapterId);
+            return;
+          }
+          if (reorderEnabled) {
+            const changed =
+              liveOrder.length === initialOrder.length &&
+              liveOrder.some((id, idx) => id !== initialOrder[idx]);
+            if (changed) {
+              callbacksRef.current.onCommitOrder(liveOrder);
+            }
           }
         }
       };
 
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
+      window.addEventListener("pointercancel", onCancel);
     },
-    [disabled, reorderEnabled, containerRef],
+    [disabled, reorderEnabled, coverDropEnabled, containerRef],
   );
 
   // 组件卸载保护
