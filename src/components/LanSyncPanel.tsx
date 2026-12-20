@@ -579,7 +579,7 @@ export function LanSyncPanel() {
             type="text"
             value={cloudUrl}
             onChange={(e) => setCloudUrl(e.target.value)}
-            placeholder="中继服务器地址（如 https://relay.example.com）"
+            placeholder="中继地址（https://IP:端口#pin=... 或 https://域名）"
             className="h-9 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
           />
           <div className="flex items-center rounded-xl bg-surface-container-high pr-2">

@@ -1,3 +1,5 @@
+pub mod tls;
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -21,6 +23,8 @@ use tower_http::cors::{Any, CorsLayer};
 pub struct RelayServerConfig {
     pub bind_addr: String,
     pub data_dir: PathBuf,
+    pub tls_enabled: bool,
+    pub public_host: Option<String>,
     pub max_room_bytes: u64,
     pub max_total_bytes: u64,
     pub max_rooms: usize,
@@ -32,6 +36,8 @@ impl Default for RelayServerConfig {
         Self {
             bind_addr: "0.0.0.0:8787".to_string(),
             data_dir: PathBuf::from("./data"),
+            tls_enabled: true,
+            public_host: None,
             max_room_bytes: 200 * 1024 * 1024,
             max_total_bytes: 2048 * 1024 * 1024,
             max_rooms: 500,
@@ -53,6 +59,16 @@ impl RelayServerConfig {
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 cfg.data_dir = PathBuf::from(trimmed);
+            }
+        }
+        if let Ok(v) = std::env::var("MIENNA_RELAY_TLS") {
+            let lower = v.trim().to_ascii_lowercase();
+            cfg.tls_enabled = !matches!(lower.as_str(), "0" | "false" | "off" | "no");
+        }
+        if let Ok(v) = std::env::var("MIENNA_RELAY_PUBLIC_HOST") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                cfg.public_host = Some(trimmed.to_string());
             }
         }
         if let Some(mb) = parse_env_u64("MIENNA_RELAY_MAX_ROOM_MB") {
@@ -148,11 +164,12 @@ pub fn build_router(config: RelayServerConfig) -> Router {
         .with_state(state)
 }
 
-async fn health_handler() -> Json<serde_json::Value> {
+async fn health_handler(State(state): State<Arc<RelayServerState>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
         "service": "mienna-relay",
         "version": env!("CARGO_PKG_VERSION"),
+        "tls": state.config.tls_enabled,
     }))
 }
 

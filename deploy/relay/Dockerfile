@@ -23,6 +23,7 @@ COPY --from=builder /src/target/release/mienna-relay /usr/local/bin/mienna-relay
 
 ENV MIENNA_RELAY_BIND=0.0.0.0:8787 \
     MIENNA_RELAY_DATA_DIR=/data \
+    MIENNA_RELAY_TLS=on \
     MIENNA_RELAY_MAX_ROOM_MB=200 \
     MIENNA_RELAY_MAX_TOTAL_MB=2048 \
     MIENNA_RELAY_MAX_ROOMS=500

@@ -2,13 +2,21 @@ use std::{
     collections::HashSet,
     io::{Read, Write},
     path::PathBuf,
+    sync::Arc,
 };
 
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use reqwest::Method;
 use rusqlite::{params, Connection, OptionalExtension};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    CertificateError, DigitallySignedStruct, Error as RustlsError, SignatureScheme,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::{
     archive::cache::ThumbnailCache,
@@ -633,18 +641,153 @@ struct CloudDeviceListResp {
     devices: Vec<CloudDeviceItem>,
 }
 
+#[derive(Debug)]
+struct PinnedCertVerifier {
+    expected_sha256: [u8; 32],
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for PinnedCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, RustlsError> {
+        let digest = Sha256::digest(end_entity.as_ref());
+        let matched: bool = digest.as_slice().ct_eq(&self.expected_sha256).into();
+        if matched {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(RustlsError::InvalidCertificate(
+                CertificateError::BadSignature,
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
+    let cleaned: String = raw
+        .trim()
+        .strip_prefix("sha256:")
+        .unwrap_or(raw.trim())
+        .chars()
+        .filter(|c| *c != ':' && *c != '-' && !c.is_whitespace())
+        .collect();
+    if cleaned.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&cleaned[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// 解析云同步地址及可选 `#pin=<64位SHA-256十六进制>` 裸 IP 自签证书指纹。
+pub fn parse_cloud_url_and_pin(raw: &str) -> CoreResult<(String, Option<[u8; 32]>)> {
+    let trimmed = raw.trim();
+    let (url_part, frag_part) = match trimmed.split_once('#') {
+        Some((u, f)) => (u.trim(), Some(f.trim())),
+        None => (trimmed, None),
+    };
+    let base = url_part.trim_end_matches('/').to_string();
+    if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
+        return Err(CoreError::InvalidInput(
+            "请填写有效的云同步服务器地址（以 https:// 或 http:// 开头）".to_string(),
+        ));
+    }
+
+    let Some(frag) = frag_part.filter(|f| !f.is_empty()) else {
+        return Ok((base, None));
+    };
+
+    let pin_str = frag
+        .split('&')
+        .find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            k.eq_ignore_ascii_case("pin").then_some(v)
+        })
+        .unwrap_or(frag);
+
+    let pin = decode_hex_32(pin_str).ok_or_else(|| {
+        CoreError::InvalidInput("证书指纹格式无效（应为 64 位 SHA-256 十六进制）".to_string())
+    })?;
+
+    if !base.starts_with("https://") {
+        return Err(CoreError::InvalidInput(
+            "使用 #pin 证书指纹固定时，服务器地址必须为 https://".to_string(),
+        ));
+    }
+
+    Ok((base, Some(pin)))
+}
+
+fn build_cloud_http_client(pin: Option<[u8; 32]>) -> CoreResult<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+    if let Some(expected_sha256) = pin {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(PinnedCertVerifier {
+            expected_sha256,
+            provider: Arc::clone(&provider),
+        });
+        let tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| CoreError::InvalidInput(format!("初始化 TLS 配置失败: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        builder = builder.use_preconfigured_tls(tls_cfg);
+    }
+    builder
+        .build()
+        .map_err(|e| CoreError::InvalidInput(format!("初始化 HTTP 客户端失败: {e}")))
+}
+
 /// 通过免注册轻量云中继（`mienna-relay`）执行跨公网/错峰对称同步。
 pub async fn run_cloud_relay_sync(
     db: crate::db::Database,
     thumb_cache: ThumbnailCache,
     mut cfg: RelayConfig,
 ) -> CoreResult<RelaySyncReport> {
-    let base = cfg.cloud_url.trim().trim_end_matches('/').to_string();
-    if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
-        return Err(CoreError::InvalidInput(
-            "请填写有效的云同步服务器地址（以 https:// 或 http:// 开头）".to_string(),
-        ));
-    }
+    let (base, cert_pin) = parse_cloud_url_and_pin(&cfg.cloud_url)?;
     if cfg.cloud_passphrase.trim().len() < 4 {
         return Err(CoreError::InvalidInput(
             "同步口令至少需要 4 个字符".to_string(),
@@ -654,10 +797,7 @@ pub async fn run_cloud_relay_sync(
     let (room_id, auth_token) = derive_cloud_room_and_token(&cfg.cloud_passphrase);
     let auth_header = format!("Bearer {auth_token}");
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| CoreError::InvalidInput(format!("初始化 HTTP 客户端失败: {e}")))?;
+    let client = build_cloud_http_client(cert_pin)?;
 
     // 1) 列举同一口令房间下其他设备的状态包
     let list_url = format!("{base}/v1/rooms/{room_id}/devices");
@@ -961,5 +1101,15 @@ mod tests {
         assert_eq!(tok1.len(), 64);
         assert!(room1.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
         assert!(tok1.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+
+        let hex64 = "a1b2c3d4".repeat(8);
+        let (u1, p1) = parse_cloud_url_and_pin(&format!("https://69.12.91.97:5015/#pin={hex64}")).unwrap();
+        assert_eq!(u1, "https://69.12.91.97:5015");
+        assert!(p1.is_some());
+        let (u2, p2) = parse_cloud_url_and_pin("https://relay.example.com/").unwrap();
+        assert_eq!(u2, "https://relay.example.com");
+        assert!(p2.is_none());
+        assert!(parse_cloud_url_and_pin(&format!("http://69.12.91.97:5015#pin={hex64}")).is_err());
+        assert!(parse_cloud_url_and_pin("https://69.12.91.97:5015#pin=short").is_err());
     }
 }
