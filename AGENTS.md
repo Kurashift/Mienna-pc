@@ -27,6 +27,24 @@ Mienna —— 基于 Tauri v2（Rust + Axum + SQLite）+ React/TypeScript 的 Wi
 ## 工作区与工具卫生
 
 - 任何临时产物（日志、一次性脚本、中间数据、提交信息文件）一律放在仓库根目录下 `_` 开头的文件夹（如 `_tmp/`，已被 `.gitignore` 忽略），任务结束时清理干净，不留在根目录。
-- Windows PowerShell 下写中文提交信息优先用 UTF-8 文件配合 `git commit -F`，避免命令行中文编码损坏。
-- 密钥、Token、本机环境配置绝不入库。
-- 交付验证：Rust 侧跑 `cargo test` / `cargo clippy`，前端侧跑 `pnpm typecheck` / `pnpm build`（脚本就绪后按实际 package.json 执行）。
+- Windows PowerShell 下写中文提交信息优先用 UTF-8 文件配合 `git commit -F`，避免命令行中文编码损坏；提交完立即删除临时提交信息文件。
+- 密钥、Token、本机环境配置与数据库备份绝不入库。
+
+## 多端同步与大库性能铁律
+
+- **绝不伪造未读时间戳**：导入 `.tachibk` 或同步远端状态时，严禁把 `last_modified_at` 等文件元数据时间混入 `last_read_at` / `last_opened_at`，避免未读篇目被误判为「已读到第 1 页」。
+- **跨设备累计时长去重**：所有 `mihon-*` 桶都是全量累计快照，统计、历史页与导出时同一篇目的 `mihon-*` 桶一律取 `MAX`（非 `mihon-*` 的 PC 独立会话桶求和，再与 `reading_ledger(source_id=0)` 取 `MAX`），严禁把多端导出/导入的 `mihon-*` 桶直接相加导致 2×/6× 膨胀。
+- **显式未读权威投影**：`reading_ledger` 中 `state_version > 0 && completed = 0` 代表显式撤回已读，导入与同步合流时必须按 `state_version` 决胜并反向投影到 `chapters`（清空 `is_read` / `read_page` / `marked_read_at`），禁止旧的 `is_read = 1` 将其复活。
+- **按真实大库规模守住查询性能**：按约 `500+` 作品、`6,000` 篇目、`7,000+` 永久账本记录的真实库规模评估，禁止在未建索引的表（如 `reading_ledger(source_id, chapter_url)`）上写 `O(N×M)` 相关子查询；涉及历史页、阅读总览、筛选计数或同步的 SQL 改动，必须用真实库只读副本实测响应耗时（目标百毫秒级），确认无超时白屏后再交付。
+
+## 验证、本机部署与自动提交规范
+
+- **交付前必跑验证**：
+  - Rust 侧改代码必须跑 `cargo test -p mienna-core`（必要时补 `cargo clippy`），针对修过的 Bug 补齐回归单测。
+  - 前端侧改代码必须跑 `pnpm typecheck` 与 `pnpm build`。
+- **本机 Release 安装验收**：用户要求部署/修复桌面端实际体验时，执行 `pnpm tauri build --no-bundle` 构建 `target/release/mienna.exe`，停掉旧进程后备份并覆盖 `C:\Users\Cecilia\AppData\Local\Mienna\mienna.exe`，独立拉起新进程并实测受影响的本地 HTTP API（如 `/api/v1/history/unified`）返回状态码、耗时与关键字段，不得「只编译不安装」或仅凭单测宣称已修好。
+- **自动提交与推送（默认开启）**：
+  - 完成一个编译与测试全部通过、自洽且验收完毕的改动单元后，**自动执行本地 `git commit` 并 `git push` 到远端**，无需反问「要不要提交/推送」；半成品、未验证的中间态、临时插桩严禁提交或推送。
+  - **多窗口并行防撞红线**：提交前必须先看 `git status`，**严禁使用 `git add -A` 或 `git add .`**；必须按本轮实际改动的文件路径精确 `git add <file...>`，绝不把其他并行会话未完结的改动扫进自己的提交。若发现同一文件存在交叉冲突或对方未完结改动导致构建失败，暂停推送并向用户说明。
+  - **推送前先同步远端**：`git push` 前先执行 `git fetch origin`；若远端有新提交，优先在干净提交上 `git pull --rebase`（存在未暂存并行改动时勿强行 rebase，先汇报），禁止任何 `git push --force` 改写远端历史。
+  - 提交信息遵循约定前缀：`feat(...)` / `fix(...)` / `perf(...)` / `refactor(...)` / `docs(...)`。
