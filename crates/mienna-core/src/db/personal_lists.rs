@@ -847,7 +847,8 @@ pub fn record_local_reading_duration(
         params![chapter_id, client_id, clamped, now],
     )?;
 
-    // 若 reading_ledger 中已有该本地篇目的永久记录，同步推进时长与时间
+    // 若 reading_ledger 中已有该本地篇目的永久记录，按本次会话增量 clamped 累加（幂等同步至手机），
+    // 绝不对 reading_duration_buckets 中多个 mihon-* 累计桶做 SUM 造成 2x/6x 膨胀。
     if let Some(rel) = conn
         .query_row(
             "SELECT rel_path FROM chapters WHERE id = ?1",
@@ -856,21 +857,26 @@ pub fn record_local_reading_duration(
         )
         .optional()?
     {
-        let total_dur: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(duration_ms), 0) FROM reading_duration_buckets WHERE chapter_id = ?1",
+        let bucket_floor: i64 = conn.query_row(
+            "SELECT MAX(
+                COALESCE(MAX(CASE WHEN LOWER(client_id) LIKE 'mihon-%' THEN duration_ms END), 0),
+                COALESCE(SUM(CASE WHEN LOWER(client_id) NOT LIKE 'mihon-%' THEN duration_ms END), 0)
+             )
+             FROM reading_duration_buckets
+             WHERE chapter_id = ?1",
             [chapter_id],
             |r| r.get(0),
         )?;
         let norm_rel = normalize_rel_path(&rel);
         conn.execute(
             "UPDATE reading_ledger
-             SET read_duration = MAX(read_duration, ?1),
-                 read_at = MAX(read_at, ?2),
+             SET read_duration = MAX(read_duration + ?1, ?2),
+                 read_at = MAX(read_at, ?3),
                  has_read_activity = 1,
                  hidden = 0,
-                 updated_at = MAX(updated_at, ?2)
-             WHERE source_id = 0 AND chapter_url = ?3",
-            params![total_dur, now, norm_rel],
+                 updated_at = MAX(updated_at, ?3)
+             WHERE source_id = 0 AND chapter_url = ?4",
+            params![clamped, bucket_floor, now, norm_rel],
         )?;
     }
 
@@ -901,9 +907,20 @@ pub fn get_reading_overview(conn: &Connection) -> CoreResult<ReadingOverview> {
         )?;
 
     let local_duration_ms: i64 = conn.query_row(
-        "SELECT COALESCE(SUM(b.duration_ms), 0)
-         FROM reading_duration_buckets b
-         JOIN chapters c ON c.id = b.chapter_id AND c.deleted_at IS NULL",
+        "SELECT COALESCE(SUM(eff_dur), 0)
+         FROM (
+            SELECT c.id,
+                   MAX(
+                       COALESCE((SELECT MAX(b.duration_ms) FROM reading_duration_buckets b
+                                 WHERE b.chapter_id = c.id AND LOWER(b.client_id) LIKE 'mihon-%'), 0),
+                       COALESCE((SELECT SUM(b.duration_ms) FROM reading_duration_buckets b
+                                 WHERE b.chapter_id = c.id AND LOWER(b.client_id) NOT LIKE 'mihon-%'), 0),
+                       COALESCE((SELECT MAX(l.read_duration) FROM reading_ledger l
+                                 WHERE l.source_id = 0 AND l.chapter_url = REPLACE(c.rel_path, '\\', '/')), 0)
+                   ) AS eff_dur
+            FROM chapters c
+            WHERE c.deleted_at IS NULL
+         )",
         [],
         |r| r.get(0),
     )?;
@@ -977,13 +994,20 @@ pub fn list_unified_history(
     let keyword = q.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_lowercase());
     let limit_clamped = limit.clamp(1, 500);
 
-    // 预加载每章跨设备总阅读时长
+    // 预加载每章跨设备总阅读时长（mihon-* 累计桶取 MAX，避免重复叠加）
     let mut dur_by_chapter: HashMap<i64, i64> = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT chapter_id, COALESCE(SUM(duration_ms), 0)
-             FROM reading_duration_buckets
-             GROUP BY chapter_id",
+            "SELECT b.chapter_id,
+                    MAX(
+                        COALESCE(MAX(CASE WHEN LOWER(b.client_id) LIKE 'mihon-%' THEN b.duration_ms END), 0),
+                        COALESCE(SUM(CASE WHEN LOWER(b.client_id) NOT LIKE 'mihon-%' THEN b.duration_ms END), 0),
+                        COALESCE((SELECT MAX(l.read_duration) FROM reading_ledger l
+                                  WHERE l.source_id = 0 AND l.chapter_url = REPLACE(c.rel_path, '\\', '/')), 0)
+                    )
+             FROM reading_duration_buckets b
+             JOIN chapters c ON c.id = b.chapter_id
+             GROUP BY b.chapter_id",
         )?;
         for pair in stmt
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?

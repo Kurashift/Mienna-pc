@@ -497,9 +497,9 @@ pub fn import_tachibk_bytes(
                 .unwrap_or((0, 0));
 
             let incoming_page = mihon_to_mienna_page(ch.read, ch.last_page_read, ch.total_pages);
-            let incoming_lra = hist_read_at
-                .max(ch.marked_read_at)
-                .max(normalize_ts_ms(ch.last_modified_at));
+            // 严禁把 ch.last_modified_at（元数据扫描/同步时间）当成 last_read_at，
+            // 否则会把所有未读篇目打上阅读时间并导致手机同步时 last_page_read 被误写成 1。
+            let incoming_lra = hist_read_at.max(ch.marked_read_at);
 
             let merged_read = local_read || ch.read;
             let merged_page = if merged_read && !local_read {
@@ -770,7 +770,16 @@ pub fn import_tachibk_bytes(
                     read_at = MAX(read_at, excluded.read_at),
                     read_duration = MAX(read_duration, excluded.read_duration),
                     has_read_activity = MAX(has_read_activity, excluded.has_read_activity),
-                    completed = MAX(completed, excluded.completed),
+                    completed = CASE
+                        WHEN excluded.state_version > state_version THEN excluded.completed
+                        WHEN excluded.state_version = state_version THEN MAX(completed, excluded.completed)
+                        ELSE completed
+                    END,
+                    state_version = MAX(state_version, excluded.state_version),
+                    state_actor = CASE
+                        WHEN excluded.state_version > state_version THEN excluded.state_actor
+                        ELSE state_actor
+                    END,
                     updated_at = excluded.updated_at",
                 params![
                     rec.record_key,
@@ -792,12 +801,30 @@ pub fn import_tachibk_bytes(
             )?;
             report.imported_ledger_records += 1;
 
-            // 若该永久记录指向本地篇目，同步补齐时长桶与历史时间
+            // 若该永久记录指向本地篇目，同步补齐时长桶、历史时间及显式未读投影
             if rec.source_id == 0 {
                 let norm_rel = normalize_rel_path(&rec.chapter_url);
                 if let Some((chapter_id, _)) =
                     find_local_chapter_id(&tx, None, None, Some(&norm_rel))?
                 {
+                    let (eff_comp, eff_sv): (i64, i64) = tx
+                        .query_row(
+                            "SELECT completed, state_version FROM reading_ledger WHERE record_key = ?1",
+                            [&rec.record_key],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap_or((i64::from(rec.completed), rec.state_version));
+                    if eff_sv > 0 && eff_comp == 0 {
+                        tx.execute(
+                            "UPDATE chapters
+                             SET is_read = 0,
+                                 read_page = 0,
+                                 marked_read_at = NULL,
+                                 updated_at = MAX(updated_at, ?1)
+                             WHERE id = ?2",
+                            params![now, chapter_id],
+                        )?;
+                    }
                     if rec.read_at > 0 && !rec.hidden {
                         tx.execute(
                             "UPDATE chapters
@@ -809,9 +836,10 @@ pub fn import_tachibk_bytes(
                         )?;
                     }
                     if rec.read_duration > 0 {
+                        // 与主章节历史统一写入同一 'mihon-tachibk' 桶并取 MAX，绝不再拆出 'mihon-ledger' 引发 2x/6x 膨胀
                         tx.execute(
                             "INSERT INTO reading_duration_buckets (chapter_id, client_id, duration_ms, updated_at)
-                             VALUES (?1, 'mihon-ledger', ?2, ?3)
+                             VALUES (?1, 'mihon-tachibk', ?2, ?3)
                              ON CONFLICT(chapter_id, client_id) DO UPDATE SET
                                 duration_ms = MAX(duration_ms, excluded.duration_ms),
                                 updated_at = excluded.updated_at",
@@ -859,11 +887,20 @@ pub fn export_tachibk_bytes(
         });
     }
 
-    // 2) 各篇目累计阅读时长（跨设备求和）
+    // 2) 各篇目累计阅读时长（mihon-* 累计桶取 MAX，非 mihon-* 桶求和，再与永久账本取 MAX，避免重复叠加）
     let mut dur_map: HashMap<i64, i64> = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT chapter_id, SUM(duration_ms) FROM reading_duration_buckets GROUP BY chapter_id",
+            "SELECT b.chapter_id,
+                    MAX(
+                        COALESCE(MAX(CASE WHEN LOWER(b.client_id) LIKE 'mihon-%' THEN b.duration_ms END), 0),
+                        COALESCE(SUM(CASE WHEN LOWER(b.client_id) NOT LIKE 'mihon-%' THEN b.duration_ms END), 0),
+                        COALESCE((SELECT MAX(l.read_duration) FROM reading_ledger l
+                                  WHERE l.source_id = 0 AND l.chapter_url = REPLACE(c.rel_path, '\\', '/')), 0)
+                    )
+             FROM reading_duration_buckets b
+             JOIN chapters c ON c.id = b.chapter_id
+             GROUP BY b.chapter_id",
         )?;
         for pair in stmt
             .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
@@ -1356,5 +1393,137 @@ mod tests {
         assert!(items
             .iter()
             .any(|i| i.chapter_id == Some(1) && i.note == "必看单篇"));
+    }
+
+    #[test]
+    fn tachibk_import_no_fake_lra_no_duration_double_and_respects_explicit_unread() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("m.db")).unwrap();
+        let cache = ThumbnailCache::new(dir.path().join("c")).unwrap();
+        let t0 = 1_790_000_000_000i64;
+        {
+            let conn = db.get_conn().unwrap();
+            conn.execute(
+                "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at) VALUES ('D:/r', 'r', 0, ?1, ?1)",
+                [t0],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, created_at, updated_at)
+                 VALUES (?1, ?2, 'ArtistA', 0, 'ArtistA', ?3, ?3)",
+                params![new_sync_uid(), rid, t0],
+            )
+            .unwrap();
+            let wid = conn.last_insert_rowid();
+            // Book 1: completely unread locally
+            conn.execute(
+                "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, created_at, updated_at)
+                 VALUES (?1, ?2, 'ArtistA/Unread.cbz', 'zip', 'Unread.cbz', 20, ?3, ?3)",
+                params![new_sync_uid(), wid, t0],
+            )
+            .unwrap();
+            // Book 2: previously stale-marked read locally, will receive explicit unread (state_version=10, completed=false)
+            conn.execute(
+                "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, marked_read_at, created_at, updated_at)
+                 VALUES (?1, ?2, 'ArtistA/FalseRead.cbz', 'zip', 'FalseRead.cbz', 820, 819, 1, ?3, ?3, ?3)",
+                params![new_sync_uid(), wid, t0],
+            )
+            .unwrap();
+        }
+
+        let bk = TachibkBackup {
+            backup_manga: vec![TachibkManga {
+                source: 0,
+                url: "ArtistA".to_string(),
+                title: "ArtistA".to_string(),
+                chapters: vec![
+                    TachibkChapter {
+                        url: "ArtistA/Unread.cbz".to_string(),
+                        name: "Unread".to_string(),
+                        read: false,
+                        last_page_read: 0,
+                        total_pages: 20,
+                        last_modified_at: 1_797_700_000, // metadata scan mtime must NOT become last_read_at!
+                        ..Default::default()
+                    },
+                    TachibkChapter {
+                        url: "ArtistA/FalseRead.cbz".to_string(),
+                        name: "FalseRead".to_string(),
+                        read: false,
+                        last_page_read: 0,
+                        total_pages: 820,
+                        ..Default::default()
+                    },
+                ],
+                history: vec![TachibkHistory {
+                    url: "ArtistA/FalseRead.cbz".to_string(),
+                    last_read: 1_797_355_403_000,
+                    read_duration: 154_587,
+                }],
+                ..Default::default()
+            }],
+            reading_ledger: Some(TachibkReadingLedger {
+                schema_version: 1,
+                records: vec![TachibkReadingRecord {
+                    record_key: "record:false_read".to_string(),
+                    work_key: "work:0:7:ArtistA".to_string(),
+                    source_id: 0,
+                    manga_url: "ArtistA".to_string(),
+                    manga_title: "ArtistA".to_string(),
+                    chapter_url: "ArtistA/FalseRead.cbz".to_string(),
+                    chapter_name: "FalseRead".to_string(),
+                    read_at: 1_797_355_403_000,
+                    read_duration: 154_587,
+                    has_read_activity: true,
+                    completed: false,
+                    state_version: 10,
+                    state_actor: "migration-fix".to_string(),
+                    hidden: false,
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+        let mut raw = Vec::new();
+        bk.encode(&mut raw).unwrap();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&raw).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let mut conn = db.get_conn().unwrap();
+        import_tachibk_bytes(&mut conn, &cache, &gz).unwrap();
+
+        // 1. Unread chapter must keep last_read_at = NULL (never stamped with last_modified_at)
+        let unread_lra: Option<i64> = conn
+            .query_row(
+                "SELECT last_read_at FROM chapters WHERE rel_path = 'ArtistA/Unread.cbz'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unread_lra, None);
+
+        // 2. Explicit unread must clear chapters.is_read & read_page
+        let (fr_read, fr_page, fr_mr): (i64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT is_read, read_page, marked_read_at FROM chapters WHERE rel_path = 'ArtistA/FalseRead.cbz'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((fr_read, fr_page, fr_mr), (0, 0, None));
+
+        // 3. Duration must NOT be doubled into two buckets ('mihon-tachibk' + 'mihon-ledger')
+        let bucket_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reading_duration_buckets",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bucket_cnt, 1);
+        let overview = crate::db::personal_lists::get_reading_overview(&conn).unwrap();
+        assert_eq!(overview.total_read_duration_ms, 154_587);
     }
 }

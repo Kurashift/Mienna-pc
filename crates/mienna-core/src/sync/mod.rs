@@ -1771,9 +1771,9 @@ pub fn merge_sync_changes(
         if rec.record_key.trim().is_empty() {
             continue;
         }
-        let existing: Option<(i64, i64, i64, i64, i64, i64, i64)> = tx
+        let existing: Option<(i64, i64, i64, i64, i64, String, i64, i64)> = tx
             .query_row(
-                "SELECT read_at, read_duration, has_read_activity, completed, state_version, hidden, visibility_updated_at
+                "SELECT read_at, read_duration, has_read_activity, completed, state_version, state_actor, hidden, visibility_updated_at
                  FROM reading_ledger WHERE record_key = ?1",
                 [&rec.record_key],
                 |r| {
@@ -1785,13 +1785,14 @@ pub fn merge_sync_changes(
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 },
             )
             .optional()?;
 
         let (m_read_at, m_dur, m_act, m_comp, m_sv, m_actor, m_hidden, m_vis_ts) =
-            if let Some((l_ra, l_dur, l_act, l_comp, l_sv, l_hid, l_vis)) = existing {
+            if let Some((l_ra, l_dur, l_act, l_comp, l_sv, l_actor, l_hid, l_vis)) = existing {
                 let ra = l_ra.max(rec.read_at);
                 let dur = l_dur.max(rec.read_duration);
                 let act = if l_act != 0 || rec.has_read_activity { 1 } else { 0 };
@@ -1800,7 +1801,7 @@ pub fn merge_sync_changes(
                 } else if rec.state_version == l_sv && rec.completed {
                     (1, l_sv, rec.state_actor.clone())
                 } else {
-                    (l_comp, l_sv, rec.state_actor.clone())
+                    (l_comp, l_sv, l_actor)
                 };
                 let (mut hid, vis_ts) = if rec.visibility_updated_at > l_vis {
                     (i64::from(rec.hidden), rec.visibility_updated_at)
@@ -1867,23 +1868,42 @@ pub fn merge_sync_changes(
         if rec.source_id == 0 {
             let norm_rel = normalize_rel_path(&rec.chapter_url);
             if let Some((cid, _)) = find_local_chapter_id(&tx, None, None, Some(&norm_rel))? {
+                if m_sv > 0 && m_comp == 0 {
+                    // 显式未读指令（state_version > 0 && completed = 0）：同步清零 chapters.is_read
+                    tx.execute(
+                        "UPDATE chapters
+                         SET is_read = 0,
+                             read_page = 0,
+                             marked_read_at = NULL,
+                             updated_at = MAX(updated_at, ?1)
+                         WHERE id = ?2",
+                        params![now, cid],
+                    )?;
+                } else if m_comp == 1 {
+                    tx.execute(
+                        "UPDATE chapters
+                         SET is_read = 1,
+                             updated_at = MAX(updated_at, ?1)
+                         WHERE id = ?2 AND is_read = 0",
+                        params![now, cid],
+                    )?;
+                }
                 if m_read_at > 0 {
                     tx.execute(
                         "UPDATE chapters
                          SET last_read_at = MAX(COALESCE(last_read_at, 0), ?1),
                              last_opened_at = MAX(COALESCE(last_opened_at, 0), ?1),
-                             is_read = CASE WHEN ?2 = 1 THEN 1 ELSE is_read END,
                              history_hidden_at = CASE
-                                 WHEN ?3 = 1 AND ?4 > history_visibility_updated_at AND ?4 >= MAX(COALESCE(last_opened_at, 0), COALESCE(last_read_at, 0), ?1)
-                                 THEN ?4
-                                 WHEN ?3 = 0 AND ?1 > COALESCE(history_hidden_at, 0)
+                                 WHEN ?2 = 1 AND ?3 > history_visibility_updated_at AND ?3 >= MAX(COALESCE(last_opened_at, 0), COALESCE(last_read_at, 0), ?1)
+                                 THEN ?3
+                                 WHEN ?2 = 0 AND ?1 > COALESCE(history_hidden_at, 0)
                                  THEN NULL
                                  ELSE history_hidden_at
                              END,
-                             history_visibility_updated_at = MAX(history_visibility_updated_at, ?4),
-                             updated_at = MAX(updated_at, ?5)
-                         WHERE id = ?6",
-                        params![m_read_at, m_comp, m_hidden, m_vis_ts, now, cid],
+                             history_visibility_updated_at = MAX(history_visibility_updated_at, ?3),
+                             updated_at = MAX(updated_at, ?4)
+                         WHERE id = ?5",
+                        params![m_read_at, m_hidden, m_vis_ts, now, cid],
                     )?;
                 }
                 if m_dur > 0 && !req.client_id.trim().is_empty() {
