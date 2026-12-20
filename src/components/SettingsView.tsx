@@ -379,7 +379,7 @@ export function SettingsView({
 
       {/* 右侧专注内容区 */}
       <main className="min-h-0 flex-1 overflow-y-auto px-8 py-6">
-        <div className="mx-auto max-w-2xl">
+        <div className="mx-auto w-full max-w-2xl">
           {/* 1. 本库 */}
           {category === "library" && (
             <div className="flex flex-col gap-5">

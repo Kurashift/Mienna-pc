@@ -1386,10 +1386,17 @@ export function LibraryView({
         ) : (
           (() => {
             const renderWorkList = (items: WorkSummary[]) => (
-              <div className="mx-auto flex max-w-5xl shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-xl border border-outline-variant/50 bg-surface-container-low">
+              <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/35 overflow-hidden rounded-xl border border-outline-variant/45 bg-surface-container-low">
                 {items.map((work, idx) => {
                   const isLatestOpened = work.id === latestOpenedWorkId;
+                  const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
+                  const pct =
+                    work.chapter_count > 0
+                      ? Math.round(
+                          (work.read_chapter_count / work.chapter_count) * 100,
+                        )
+                      : 0;
                   return (
                     <div
                       key={work.id}
@@ -1403,7 +1410,7 @@ export function LibraryView({
                         e.preventDefault();
                         setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
-                      className={`group flex h-16 shrink-0 cursor-pointer items-center gap-3.5 px-3.5 transition-colors select-none ${
+                      className={`group flex min-h-[68px] shrink-0 cursor-pointer items-center gap-3.5 px-4 py-2 transition-colors select-none ${
                         isSelected
                           ? "bg-secondary-container/65"
                           : "hover:bg-surface-container-high"
@@ -1426,13 +1433,13 @@ export function LibraryView({
                         src={workCoverUrl(work.id, work.cover_version)}
                         alt={work.display_title}
                         eager={idx < 24}
-                        className="h-12 w-8 shrink-0 rounded"
+                        className="h-14 w-10 shrink-0 rounded-md"
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-2">
                           <span
                             className={`truncate text-sm font-medium ${
-                              work.read_status === "finished"
+                              isFinished
                                 ? "text-on-surface-variant"
                                 : "text-on-surface"
                             }`}
@@ -1440,36 +1447,83 @@ export function LibraryView({
                             {work.display_title}
                           </span>
                           {work.good_doujin_count > 0 && (
-                            <Heart
-                              className="h-3.5 w-3.5 shrink-0 text-good-doujin"
-                              fill="currentColor"
-                            />
+                            <span className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] text-good-doujin">
+                              <Heart className="h-3 w-3" fill="currentColor" />
+                              {work.good_doujin_count}
+                            </span>
                           )}
                           {work.flagged_count > 0 && (
-                            <Flag
-                              className="h-3.5 w-3.5 shrink-0 text-flag"
-                              fill="currentColor"
-                            />
+                            <span className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[11px] text-flag">
+                              <Flag className="h-3 w-3" fill="currentColor" />
+                              {work.flagged_count}
+                            </span>
                           )}
                           {isLatestOpened && (
-                            <Clock className="h-3.5 w-3.5 shrink-0 text-primary" />
+                            <span
+                              title="最近打开"
+                              className="inline-flex shrink-0 items-center text-primary"
+                            >
+                              <Clock className="h-3.5 w-3.5" />
+                            </span>
                           )}
                         </div>
+                        {work.translated_title &&
+                          work.translated_title !== work.original_title && (
+                            <div className="mt-0.5 truncate text-[11px] text-on-surface-variant/75">
+                              {work.original_title}
+                            </div>
+                          )}
                         {work.matched_chapter_title && (
                           <div className="mt-0.5 truncate text-[11px] text-primary">
                             命中篇目：{work.matched_chapter_title}
                           </div>
                         )}
                       </div>
-                      <span
-                        className={`shrink-0 rounded px-2 py-0.5 font-mono text-xs ${
-                          work.read_status === "finished"
-                            ? "bg-tertiary/15 text-tertiary"
-                            : "bg-surface-container-highest text-on-surface-variant"
-                        }`}
-                      >
-                        {work.read_chapter_count}/{work.chapter_count}
-                      </span>
+
+                      {/* 桌面宽屏进度条 + 篇目数 + 悬停直开按钮 */}
+                      <div className="flex shrink-0 items-center gap-3">
+                        <div className="hidden w-24 items-center sm:flex">
+                          <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-container-highest">
+                            <div
+                              className={`h-full rounded-full ${
+                                isFinished ? "bg-tertiary" : "bg-primary"
+                              }`}
+                              style={{ width: `${pct}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        <span
+                          className={`min-w-[54px] rounded-md px-2 py-0.5 text-center font-mono text-xs ${
+                            isFinished
+                              ? "bg-tertiary/15 text-tertiary"
+                              : "bg-surface-container-highest text-on-surface-variant"
+                          }`}
+                        >
+                          {work.read_chapter_count}/{work.chapter_count}
+                        </span>
+
+                        {!marquee.selectionMode && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenReader(
+                                work.resume_chapter_id,
+                                undefined,
+                                currentFilteredRandomScope(work.id),
+                              );
+                            }}
+                            title="继续阅读"
+                            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-surface-container-highest text-on-surface-variant opacity-0 transition-all group-hover:opacity-100 hover:bg-primary hover:text-on-primary"
+                          >
+                            <Play
+                              className="h-3.5 w-3.5 translate-x-[0.5px]"
+                              fill="currentColor"
+                            />
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}

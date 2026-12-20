@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { FileArchive, FolderPlus, Upload, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, ChevronDown, FileArchive, FolderPlus, Upload, X } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import {
   importLocalPaths,
@@ -24,11 +24,23 @@ export function ImportModal({
   const [paths, setPaths] = useState<string[]>(initialPaths);
   const [manualInput, setManualInput] = useState("");
   const [rootId, setRootId] = useState<number>(roots[0]?.id ?? 0);
+  const [rootMenuOpen, setRootMenuOpen] = useState(false);
+  const rootMenuRef = useRef<HTMLDivElement>(null);
   const [targetSubdir, setTargetSubdir] = useState("");
   const [strategy, setStrategy] = useState<FolderImportStrategy>("keep_dir");
   const [deleteSource, setDeleteSource] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!rootMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (rootMenuRef.current?.contains(e.target as Node)) return;
+      setRootMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [rootMenuOpen]);
 
   const appendPaths = (incoming: string[]) => {
     setPaths((prev) => {
@@ -174,20 +186,46 @@ export function ImportModal({
 
         {/* 目标书库与策略 */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <label className="flex flex-col gap-1 text-xs">
+          <div className="flex flex-col gap-1 text-xs">
             <span className="text-on-surface-variant">目标根目录</span>
-            <select
-              value={rootId}
-              onChange={(e) => setRootId(Number(e.target.value))}
-              className="h-9 rounded-xl bg-surface-container px-3 text-on-surface focus:outline-none"
-            >
-              {roots.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.name}
-                </option>
-              ))}
-            </select>
-          </label>
+            <div ref={rootMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setRootMenuOpen((v) => !v)}
+                className="flex h-9 w-full cursor-pointer items-center justify-between gap-2 rounded-xl bg-surface-container px-3 text-left text-on-surface transition-colors hover:bg-surface-container-highest"
+              >
+                <span className="truncate">
+                  {roots.find((r) => r.id === rootId)?.name ?? "选择根目录"}
+                </span>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" />
+              </button>
+              {rootMenuOpen && (
+                <div className="absolute top-10 right-0 left-0 z-30 flex max-h-48 flex-col overflow-y-auto rounded-xl border border-outline-variant/50 bg-surface-container-high p-1 shadow-xl">
+                  {roots.map((r) => {
+                    const active = r.id === rootId;
+                    return (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => {
+                          setRootId(r.id);
+                          setRootMenuOpen(false);
+                        }}
+                        className={`flex shrink-0 cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                          active
+                            ? "bg-secondary-container font-medium text-on-secondary-container"
+                            : "text-on-surface hover:bg-surface-container-highest"
+                        }`}
+                      >
+                        <span className="truncate">{r.name}</span>
+                        {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
 
           <label className="flex flex-col gap-1 text-xs">
             <span className="text-on-surface-variant">目标子目录（可选，如作者名）</span>

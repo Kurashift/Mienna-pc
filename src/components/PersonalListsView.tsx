@@ -598,7 +598,7 @@ export function PersonalListsView({
           e.preventDefault();
           setEntryMenu({ x: e.clientX, y: e.clientY, entry });
         }}
-        className={`group relative flex cursor-pointer flex-col rounded transition-all select-none ${
+        className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
           isSelected
             ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
             : ""
@@ -719,7 +719,7 @@ export function PersonalListsView({
           e.preventDefault();
           setEntryMenu({ x: e.clientX, y: e.clientY, entry });
         }}
-        className={`group flex cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
+        className={`group flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? "bg-secondary-container/65"
             : "hover:bg-surface-container-high"
@@ -794,7 +794,7 @@ export function PersonalListsView({
           e.preventDefault();
           setChapterMenu({ x: e.clientX, y: e.clientY, chapter: ch });
         }}
-        className={`group relative flex cursor-pointer flex-col rounded transition-all select-none ${
+        className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
           isSelected
             ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
             : ""
@@ -1252,7 +1252,7 @@ export function PersonalListsView({
                       {group.items.map(renderEntryCard)}
                     </div>
                   ) : (
-                    <div className="flex shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
+                    <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
                       {group.items.map(renderEntryRow)}
                     </div>
                   )}
@@ -1264,7 +1264,7 @@ export function PersonalListsView({
               {visibleListItems.map(renderEntryCard)}
             </div>
           ) : (
-            <div className="mx-auto flex max-w-5xl shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
+            <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
               {visibleListItems.map(renderEntryRow)}
             </div>
           )
@@ -1297,7 +1297,7 @@ export function PersonalListsView({
                     {group.items.map(renderChapterCard)}
                   </div>
                 ) : (
-                  <div className="flex shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
+                  <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
                     {group.items.map(renderChapterRow)}
                   </div>
                 )}
@@ -1309,7 +1309,7 @@ export function PersonalListsView({
             {sortedChapterItems.map(renderChapterCard)}
           </div>
         ) : (
-          <div className="mx-auto flex max-w-5xl shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
+          <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
             {sortedChapterItems.map(renderChapterRow)}
           </div>
         )}

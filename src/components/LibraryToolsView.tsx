@@ -270,7 +270,7 @@ export function LibraryToolsView({
       )}
 
       <div className={embedded ? "min-h-0 flex-1" : "min-h-0 flex-1 overflow-y-auto p-6"}>
-        <div className={embedded ? "flex flex-col gap-5" : "mx-auto flex max-w-4xl flex-col gap-5"}>
+        <div className={embedded ? "flex w-full flex-col gap-5" : "mx-auto flex w-full max-w-4xl flex-col gap-5"}>
           {tab === "translations" && (
             <>
               <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">

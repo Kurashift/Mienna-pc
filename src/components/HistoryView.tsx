@@ -303,7 +303,7 @@ export function HistoryView({
             <span className="text-xs">暂无阅读记录</span>
           </div>
         ) : (
-          <div className="mx-auto flex max-w-4xl flex-col gap-5">
+          <div className="mx-auto flex w-full max-w-4xl flex-col gap-5">
             {grouped.map((group) => (
               <section key={group.label} className="flex flex-col gap-2">
                 <h2 className="px-1 text-xs font-medium text-on-surface-variant">
