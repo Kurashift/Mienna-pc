@@ -1,26 +1,37 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
-  ChevronDown,
+  ArchiveRestore,
+  ArrowLeft,
   ChevronRight,
+  Cloud,
+  Code2,
+  Download,
   Eye,
   EyeOff,
+  FolderOpen,
   FolderPlus,
+  HardDrive,
   Keyboard,
-  Power,
+  Languages,
   RefreshCw,
   RotateCcw,
+  Sliders,
   Trash2,
+  Upload,
   Wrench,
 } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import {
   createRoot,
   deleteRoot,
+  exportTachibkDownload,
+  importTachibkFile,
   pickFolderDialog,
   triggerScan,
   updateRoot,
   type LibraryRootItem,
+  type TachibkImportReport,
 } from "../api/client";
 import {
   SHORTCUT_DEFS,
@@ -48,6 +59,20 @@ interface SettingsViewProps {
   refreshSignal: number;
 }
 
+type SettingsCategory = "library" | "general" | "data" | "advanced";
+type DataSubPage = "index" | "sync" | "translations" | "backup" | "maintenance";
+
+const SETTINGS_CATEGORIES: Array<{
+  id: SettingsCategory;
+  label: string;
+  icon: typeof FolderOpen;
+}> = [
+  { id: "library", label: "书库", icon: FolderOpen },
+  { id: "general", label: "常规", icon: Sliders },
+  { id: "data", label: "数据与存储", icon: HardDrive },
+  { id: "advanced", label: "高级", icon: Code2 },
+];
+
 export function SettingsView({
   roots,
   health,
@@ -56,19 +81,31 @@ export function SettingsView({
   onOpenImport,
   onNotify,
 }: SettingsViewProps) {
+  const [category, setCategory] = useState<SettingsCategory>("library");
+  const [dataSubPage, setDataSubPage] = useState<DataSubPage>("index");
+
+  // 书库目录状态
   const [manualPath, setManualPath] = useState("");
   const [busy, setBusy] = useState(false);
   const [scanningId, setScanningId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [toolsExpanded, setToolsExpanded] = useState(false);
 
+  // 常规：快捷键与关闭行为
   const { shortcuts, updateShortcut, resetShortcuts } = useShortcuts();
   const [recordingAction, setRecordingAction] = useState<ShortcutAction | null>(
     null,
   );
   const [closeBehavior, setCloseBehavior] = useCloseBehavior();
 
-  // 快捷键录制模式：捕获阶段拦截，避免触发全局全屏/随机等热键
+  // 数据与存储：.tachibk 备份与恢复
+  const tachibkInputRef = useRef<HTMLInputElement | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [backupReport, setBackupReport] = useState<TachibkImportReport | null>(
+    null,
+  );
+
+  // 快捷键录制模式：捕获阶段拦截
   useEffect(() => {
     if (!recordingAction) return;
     const onCaptureKey = (e: KeyboardEvent) => {
@@ -82,11 +119,18 @@ export function SettingsView({
       if (!binding) return;
       updateShortcut(recordingAction, binding);
       setRecordingAction(null);
-      onNotify(`已更新快捷键为 ${formatShortcutLabel(binding)}`);
+      onNotify(`已更新为 ${formatShortcutLabel(binding)}`);
     };
     window.addEventListener("keydown", onCaptureKey, true);
     return () => window.removeEventListener("keydown", onCaptureKey, true);
   }, [recordingAction, updateShortcut, onNotify]);
+
+  const handleSelectCategory = (next: SettingsCategory) => {
+    setCategory(next);
+    if (next === "data") {
+      setDataSubPage("index");
+    }
+  };
 
   const handleAddByDialog = async () => {
     setErrorMsg(null);
@@ -134,7 +178,7 @@ export function SettingsView({
     try {
       await triggerScan(rootId);
       onRootsChanged();
-      onNotify("目录扫描完成");
+      onNotify("扫描完成");
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -157,292 +201,505 @@ export function SettingsView({
     try {
       await deleteRoot(root.id);
       onRootsChanged();
-      onNotify(`已关闭目录索引「${root.name}」（未改动本地文件）`);
+      onNotify(`已移除目录索引「${root.name}」`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
-  return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-outline-variant/60 bg-surface-container-lowest/70 px-6">
-        <h1 className="text-base font-semibold text-on-surface">设置</h1>
-      </header>
+  const handleImportTachibk = async (file: File) => {
+    setBackupBusy(true);
+    setBackupError(null);
+    setBackupReport(null);
+    try {
+      const rep = await importTachibkFile(file);
+      setBackupReport(rep);
+      onRootsChanged();
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  };
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-6">
-        <div className="mx-auto flex max-w-3xl flex-col gap-6">
-          {/* 本地书库根目录 */}
-          <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
-            <div className="mb-4 flex items-center justify-between gap-3">
-              <h2 className="text-sm font-medium text-on-surface">
-                本地书库根目录（{roots.length}）
+  const handleExportTachibk = async () => {
+    setBackupBusy(true);
+    setBackupError(null);
+    try {
+      await exportTachibkDownload();
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* 左侧 Mihon 同款分类目录 */}
+      <aside className="flex w-56 shrink-0 flex-col border-r border-outline-variant/50 bg-surface-container-lowest/60 px-3 py-5">
+        <h1 className="mb-4 px-3 text-base font-semibold text-on-surface">
+          设置
+        </h1>
+        <nav className="flex flex-col gap-1" aria-label="设置分类">
+          {SETTINGS_CATEGORIES.map(({ id, label, icon: Icon }) => {
+            const active = category === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => handleSelectCategory(id)}
+                className={`flex cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm transition-colors ${
+                  active
+                    ? "bg-secondary-container font-medium text-on-secondary-container"
+                    : "text-on-surface-variant hover:bg-surface-container-high/70 hover:text-on-surface"
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      </aside>
+
+      {/* 右侧专注内容区 */}
+      <main className="min-h-0 flex-1 overflow-y-auto px-8 py-6">
+        <div className="mx-auto max-w-2xl">
+          {/* 1. 书库 */}
+          {category === "library" && (
+            <div className="flex flex-col gap-5">
+              <div className="flex items-center justify-between gap-3">
+                <h2 className="text-base font-semibold text-on-surface">
+                  书库
+                </h2>
+                {isTauri() && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleAddByDialog()}
+                    className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90 disabled:opacity-60"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" />
+                    添加目录
+                  </button>
+                )}
+              </div>
+
+              <section className="rounded-2xl bg-surface-container-low p-5">
+                <form
+                  onSubmit={(e) => void handleAddManual(e)}
+                  className="mb-4 flex gap-2"
+                >
+                  <input
+                    type="text"
+                    value={manualPath}
+                    onChange={(e) => setManualPath(e.target.value)}
+                    placeholder="本地目录绝对路径，例如 D:\Mihon\local"
+                    className="h-9 flex-1 rounded-xl bg-surface-container-high px-3.5 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busy || !manualPath.trim()}
+                    className="cursor-pointer rounded-xl bg-surface-container-high px-4 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
+                  >
+                    {busy ? "扫描中…" : "添加"}
+                  </button>
+                </form>
+
+                {errorMsg && (
+                  <div className="mb-3 rounded-xl bg-error-container/60 px-3.5 py-2 text-xs text-on-error-container">
+                    {errorMsg}
+                  </div>
+                )}
+
+                {roots.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-on-surface-variant">
+                    尚未添加书库目录
+                  </div>
+                ) : (
+                  <div className="flex flex-col divide-y divide-outline-variant/40">
+                    {roots.map((root) => {
+                      const parentRoot =
+                        root.nested_under_root_id !== null
+                          ? roots.find(
+                              (r) => r.id === root.nested_under_root_id,
+                            )
+                          : undefined;
+                      return (
+                        <div
+                          key={root.id}
+                          className="flex flex-col gap-2 py-3 first:pt-1 last:pb-1"
+                        >
+                          <div className="flex items-center justify-between gap-4">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2">
+                                <span className="truncate text-sm font-medium text-on-surface">
+                                  {root.name}
+                                </span>
+                                <span className="text-[11px] text-on-surface-variant">
+                                  {root.work_count} 作者 · {root.chapter_count}{" "}
+                                  篇
+                                </span>
+                              </div>
+                              <div className="mt-0.5 truncate font-mono text-[11px] text-on-surface-variant/80 select-text">
+                                {root.path}
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleWatch(root)}
+                                title={
+                                  root.watch_enabled
+                                    ? "自动监听已开启"
+                                    : "自动监听已关闭"
+                                }
+                                className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                                  root.watch_enabled
+                                    ? "bg-secondary-container text-on-secondary-container"
+                                    : "bg-surface-container-high text-on-surface-variant"
+                                }`}
+                              >
+                                {root.watch_enabled ? (
+                                  <Eye className="h-3.5 w-3.5" />
+                                ) : (
+                                  <EyeOff className="h-3.5 w-3.5" />
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={scanningId === root.id}
+                                onClick={() => void handleScanRoot(root.id)}
+                                title="立即扫描"
+                                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                              >
+                                <RefreshCw
+                                  className={`h-3.5 w-3.5 ${
+                                    scanningId === root.id ? "animate-spin" : ""
+                                  }`}
+                                />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteRoot(root)}
+                                title="移除索引（不删本地文件）"
+                                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-error-container hover:text-on-error-container"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {parentRoot && (
+                            <div className="flex items-center justify-between gap-3 rounded-xl bg-error-container/40 px-3 py-2 text-xs text-on-error-container">
+                              <span className="flex items-center gap-1.5">
+                                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                已包含在「{parentRoot.name}」内
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteRoot(root)}
+                                className="shrink-0 cursor-pointer rounded-full bg-error-container px-3 py-1 text-[11px] font-medium text-on-error-container hover:opacity-90"
+                              >
+                                移除重复索引
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {/* 2. 常规（关闭行为与快捷键） */}
+          {category === "general" && (
+            <div className="flex flex-col gap-5">
+              <h2 className="text-base font-semibold text-on-surface">常规</h2>
+
+              <section className="rounded-2xl bg-surface-container-low p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-sm font-medium text-on-surface">
+                    关闭窗口
+                  </span>
+                  <div className="flex items-center rounded-full bg-surface-container-high p-0.5">
+                    {(
+                      [
+                        { id: "ask", label: "每次询问" },
+                        { id: "tray", label: "最小化到托盘" },
+                        { id: "exit", label: "直接退出" },
+                      ] as Array<{ id: CloseBehavior; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setCloseBehavior(opt.id)}
+                        className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                          closeBehavior === opt.id
+                            ? "bg-secondary-container text-on-secondary-container"
+                            : "text-on-surface-variant hover:text-on-surface"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </section>
+
+              <section className="rounded-2xl bg-surface-container-low p-5">
+                <div className="mb-3 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Keyboard className="h-4 w-4 text-primary" />
+                    <span className="text-sm font-medium text-on-surface">
+                      快捷键
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRecordingAction(null);
+                      resetShortcuts();
+                      onNotify("已恢复默认快捷键");
+                    }}
+                    className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-3 py-1 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    恢复默认
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
+                  {SHORTCUT_DEFS.map((def) => {
+                    const isRecording = recordingAction === def.action;
+                    const current = shortcuts[def.action];
+                    return (
+                      <div
+                        key={def.action}
+                        className="flex items-center justify-between gap-2 border-b border-outline-variant/30 py-2"
+                      >
+                        <span className="text-xs text-on-surface">
+                          {def.label}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setRecordingAction(isRecording ? null : def.action)
+                          }
+                          className={`min-w-16 cursor-pointer rounded-lg px-2.5 py-1 text-center font-mono text-[11px] font-medium transition-colors ${
+                            isRecording
+                              ? "bg-primary text-on-primary"
+                              : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                          }`}
+                        >
+                          {isRecording ? "按键…" : formatShortcutLabel(current)}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* 3. 数据与存储（与手机端 Mihon 完全镜像） */}
+          {category === "data" && dataSubPage === "index" && (
+            <div className="flex flex-col gap-5">
+              <h2 className="text-base font-semibold text-on-surface">
+                数据与存储
               </h2>
 
-              {isTauri() && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleAddByDialog()}
-                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90 disabled:opacity-60"
-                >
-                  <FolderPlus className="h-3.5 w-3.5" />
-                  选择目录
-                </button>
-              )}
-            </div>
-
-            <form
-              onSubmit={(e) => void handleAddManual(e)}
-              className="mb-4 flex gap-2"
-            >
-              <input
-                type="text"
-                value={manualPath}
-                onChange={(e) => setManualPath(e.target.value)}
-                placeholder="输入或粘贴本地漫画目录绝对路径，例如 D:\Mihon\local"
-                className="h-9 flex-1 rounded-full bg-surface-container-high px-4 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:outline-none"
-              />
-              <button
-                type="submit"
-                disabled={busy || !manualPath.trim()}
-                className="cursor-pointer rounded-full bg-surface-container-high px-4 text-xs font-medium text-on-surface transition-colors hover:bg-surface-container-highest disabled:opacity-50"
-              >
-                {busy ? "扫描中…" : "添加"}
-              </button>
-            </form>
-
-            {errorMsg && (
-              <div className="mb-3 rounded-xl bg-error-container/60 px-4 py-2.5 text-xs text-on-error-container">
-                {errorMsg}
-              </div>
-            )}
-
-            {roots.length === 0 ? (
-              <div className="py-6 text-center text-xs text-on-surface-variant">
-                尚未配置根目录
-              </div>
-            ) : (
-              <div className="flex flex-col divide-y divide-outline-variant/40">
-                {roots.map((root) => {
-                  const parentRoot =
-                    root.nested_under_root_id !== null
-                      ? roots.find((r) => r.id === root.nested_under_root_id)
-                      : undefined;
-                  return (
-                    <div
-                      key={root.id}
-                      className="flex flex-col gap-2 py-3 first:pt-1 last:pb-1"
-                    >
-                      <div className="flex items-center justify-between gap-4">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2">
-                            <span className="truncate text-sm font-medium text-on-surface">
-                              {root.name}
-                            </span>
-                            <span className="text-[11px] text-on-surface-variant">
-                              {root.work_count} 作者 · {root.chapter_count} 篇
-                            </span>
-                          </div>
-                          <div className="mt-0.5 truncate font-mono text-[11px] text-on-surface-variant/80 select-text">
-                            {root.path}
-                          </div>
-                        </div>
-
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => void handleToggleWatch(root)}
-                            title={
-                              root.watch_enabled
-                                ? "已开启自动监听"
-                                : "已关闭自动监听"
-                            }
-                            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                              root.watch_enabled
-                                ? "bg-secondary-container text-on-secondary-container"
-                                : "bg-surface-container-high text-on-surface-variant"
-                            }`}
-                          >
-                            {root.watch_enabled ? (
-                              <Eye className="h-3.5 w-3.5" />
-                            ) : (
-                              <EyeOff className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={scanningId === root.id}
-                            onClick={() => void handleScanRoot(root.id)}
-                            title="立即扫描该目录"
-                            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-                          >
-                            <RefreshCw
-                              className={`h-3.5 w-3.5 ${
-                                scanningId === root.id ? "animate-spin" : ""
-                              }`}
-                            />
-                          </button>
-
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteRoot(root)}
-                            title="关闭此目录索引（不删除磁盘文件）"
-                            className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-error-container hover:text-on-error-container"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {parentRoot && (
-                        <div className="flex items-center justify-between gap-3 rounded-xl bg-error-container/40 px-3 py-2 text-xs text-on-error-container">
-                          <span className="flex items-center gap-1.5">
-                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                            该目录已是主库「{parentRoot.name}」的子目录，会造成重复显示
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteRoot(root)}
-                            className="shrink-0 cursor-pointer rounded-full bg-error-container px-3 py-1 text-[11px] font-medium text-on-error-container hover:opacity-90"
-                          >
-                            关闭重复索引（不动文件）
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-
-          {/* 关闭窗口行为（最小化到系统托盘 / 直接退出 / 每次询问） */}
-          <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
-            <div className="mb-3 flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <Power className="h-4 w-4 text-primary" />
-                <h2 className="text-sm font-medium text-on-surface">
-                  关闭窗口行为
-                </h2>
-              </div>
-              <div className="flex items-center rounded-full bg-surface-container p-0.5">
+              <section className="overflow-hidden rounded-2xl bg-surface-container-low divide-y divide-outline-variant/40">
                 {(
                   [
-                    { id: "ask", label: "每次询问" },
-                    { id: "tray", label: "最小化到托盘" },
-                    { id: "exit", label: "直接退出" },
-                  ] as Array<{ id: CloseBehavior; label: string }>
-                ).map((opt) => (
+                    {
+                      label: "导入本地作品",
+                      icon: Upload,
+                      onClick: onOpenImport,
+                    },
+                    {
+                      label: "译名互通",
+                      icon: Languages,
+                      onClick: () => setDataSubPage("translations"),
+                    },
+                    {
+                      label: "多端同步",
+                      icon: Cloud,
+                      onClick: () => setDataSubPage("sync"),
+                    },
+                    {
+                      label: "备份与恢复",
+                      icon: ArchiveRestore,
+                      onClick: () => setDataSubPage("backup"),
+                    },
+                    {
+                      label: "查重与维护",
+                      icon: Wrench,
+                      onClick: () => setDataSubPage("maintenance"),
+                    },
+                  ] as const
+                ).map(({ label, icon: Icon, onClick }) => (
                   <button
-                    key={opt.id}
+                    key={label}
                     type="button"
-                    onClick={() => setCloseBehavior(opt.id)}
-                    className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                      closeBehavior === opt.id
-                        ? "bg-secondary-container text-on-secondary-container"
-                        : "text-on-surface-variant hover:text-on-surface"
-                    }`}
+                    onClick={onClick}
+                    className="flex w-full cursor-pointer items-center justify-between px-5 py-4 text-left transition-colors hover:bg-surface-container-high/60"
                   >
-                    {opt.label}
+                    <span className="flex items-center gap-3.5 text-sm text-on-surface">
+                      <Icon className="h-4 w-4 text-on-surface-variant" />
+                      {label}
+                    </span>
+                    <ChevronRight className="h-4 w-4 text-on-surface-variant" />
                   </button>
                 ))}
-              </div>
+              </section>
             </div>
-            <p className="text-xs text-on-surface-variant">
-              最小化到托盘后，点击任务栏右下角 Mienna 图标可秒速恢复窗口，右键托盘图标可彻底退出。
-            </p>
-          </section>
+          )}
 
-          {/* 快捷键速查与自定义 */}
-          <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
-            <div className="mb-3 flex items-center justify-between gap-3">
+          {category === "data" && dataSubPage === "sync" && (
+            <LanSyncPanel onBack={() => setDataSubPage("index")} />
+          )}
+
+          {category === "data" && dataSubPage === "translations" && (
+            <div className="flex flex-col gap-4">
               <div className="flex items-center gap-2">
-                <Keyboard className="h-4 w-4 text-primary" />
-                <h2 className="text-sm font-medium text-on-surface">
-                  快捷键（点击按键可修改）
+                <button
+                  type="button"
+                  onClick={() => setDataSubPage("index")}
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </button>
+                <h2 className="text-base font-semibold text-on-surface">
+                  译名互通
                 </h2>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setRecordingAction(null);
-                  resetShortcuts();
-                  onNotify("已恢复默认快捷键");
-                }}
-                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-3 py-1 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-              >
-                <RotateCcw className="h-3 w-3" />
-                恢复默认
-              </button>
+              <LibraryToolsView
+                onOpenImport={onOpenImport}
+                onDataChanged={onRootsChanged}
+                onNotify={onNotify}
+                initialTab="translations"
+                allowedTabs={["translations"]}
+                embedded
+              />
             </div>
+          )}
 
-            <div className="grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
-              {SHORTCUT_DEFS.map((def) => {
-                const isRecording = recordingAction === def.action;
-                const current = shortcuts[def.action];
-                return (
-                  <div
-                    key={def.action}
-                    className="flex items-center justify-between gap-2 border-b border-outline-variant/30 py-2"
-                  >
-                    <span className="text-xs text-on-surface">{def.label}</span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setRecordingAction(isRecording ? null : def.action)
-                      }
-                      className={`min-w-16 cursor-pointer rounded-lg px-2.5 py-1 text-center font-mono text-[11px] font-medium transition-colors ${
-                        isRecording
-                          ? "bg-primary text-on-primary"
-                          : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
-                      }`}
-                    >
-                      {isRecording ? "请按键…" : formatShortcutLabel(current)}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-
-            <div className="mt-3 rounded-xl bg-surface-container px-3.5 py-2.5 text-[11px] leading-relaxed text-on-surface-variant">
-              基础操作：方向键 / A / D / 空格 / 滚轮翻页 · Ctrl+滚轮 或 +/-
-              缩放 · 0 还原缩放 · 双击画面全屏 · Esc 返回
-            </div>
-          </section>
-
-          <LanSyncPanel />
-
-          <section className="overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-low">
-            <button
-              type="button"
-              onClick={() => setToolsExpanded((v) => !v)}
-              className="flex w-full cursor-pointer items-center justify-between px-5 py-4 text-left hover:bg-surface-container-high/50"
-            >
-              <span className="flex items-center gap-2 text-sm font-medium text-on-surface">
-                <Wrench className="h-4 w-4 text-primary" />
-                书库维护工具（导入 · 译名互通 · 去重 · 操作日志）
-              </span>
-              {toolsExpanded ? (
-                <ChevronDown className="h-4 w-4 text-on-surface-variant" />
-              ) : (
-                <ChevronRight className="h-4 w-4 text-on-surface-variant" />
-              )}
-            </button>
-            {toolsExpanded && (
-              <div className="border-t border-outline-variant/50">
-                <LibraryToolsView
-                  onOpenImport={onOpenImport}
-                  onDataChanged={onRootsChanged}
-                  onNotify={onNotify}
-                />
+          {category === "data" && dataSubPage === "backup" && (
+            <div className="flex flex-col gap-5">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDataSubPage("index")}
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </button>
+                <h2 className="text-base font-semibold text-on-surface">
+                  备份与恢复
+                </h2>
               </div>
-            )}
-          </section>
 
-          <BackendStatusPanel health={health} onRefresh={onRefreshHealth} />
+              <section className="flex flex-col gap-4 rounded-2xl bg-surface-container-low p-5">
+                <input
+                  ref={tachibkInputRef}
+                  type="file"
+                  accept=".tachibk,.proto.gz,.gz"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void handleImportTachibk(f);
+                    e.target.value = "";
+                  }}
+                />
+                <div className="flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    disabled={backupBusy}
+                    onClick={() => void handleExportTachibk()}
+                    className="flex cursor-pointer items-center gap-2 rounded-full bg-primary px-5 py-2 text-xs font-medium text-on-primary hover:opacity-90 disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    创建备份（.tachibk）
+                  </button>
+                  <button
+                    type="button"
+                    disabled={backupBusy}
+                    onClick={() => tachibkInputRef.current?.click()}
+                    className="flex cursor-pointer items-center gap-2 rounded-full bg-surface-container-high px-5 py-2 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    恢复备份（.tachibk）
+                  </button>
+                </div>
+
+                {backupError && (
+                  <div className="rounded-xl bg-error-container/60 px-3.5 py-2 text-xs text-on-error-container">
+                    {backupError}
+                  </div>
+                )}
+
+                {backupReport && (
+                  <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-xl bg-surface-container p-3.5 text-xs text-on-surface">
+                    <span>
+                      作品 {backupReport.matched_works}/
+                      {backupReport.local_works_in_backup}
+                    </span>
+                    <span>进度 {backupReport.updated_chapters}</span>
+                    <span>译名 {backupReport.updated_translations}</span>
+                    <span>标记 {backupReport.imported_marks}</span>
+                    <span>分类 {backupReport.imported_categories}</span>
+                    {backupReport.unmatched.length > 0 && (
+                      <span className="text-error">
+                        未匹配 {backupReport.unmatched.length}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </section>
+            </div>
+          )}
+
+          {category === "data" && dataSubPage === "maintenance" && (
+            <div className="flex flex-col gap-4">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDataSubPage("index")}
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </button>
+                <h2 className="text-base font-semibold text-on-surface">
+                  查重与维护
+                </h2>
+              </div>
+              <LibraryToolsView
+                onOpenImport={onOpenImport}
+                onDataChanged={onRootsChanged}
+                onNotify={onNotify}
+                initialTab="duplicates"
+                allowedTabs={["duplicates", "collections", "journal"]}
+                embedded
+              />
+            </div>
+          )}
+
+          {/* 4. 高级 */}
+          {category === "advanced" && (
+            <div className="flex flex-col gap-5">
+              <h2 className="text-base font-semibold text-on-surface">高级</h2>
+              <BackendStatusPanel health={health} onRefresh={onRefreshHealth} />
+            </div>
+          )}
         </div>
-      </div>
+      </main>
     </div>
   );
 }

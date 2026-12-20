@@ -1422,7 +1422,7 @@ export async function exportTachibkDownload(): Promise<void> {
   const ts = new Date().toISOString().slice(0, 10);
   const a = document.createElement("a");
   a.href = objUrl;
-  a.download = `mienna-pc-${ts}.tachibk`;
+  a.download = `mienna-${ts}.tachibk`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -1468,6 +1468,24 @@ export function buildCloudSyncShareUri(url: string, passphrase: string): string 
 
 let silentRelaySyncInFlight = false;
 let lastSilentRelaySyncAt = 0;
+const relaySyncListeners = new Set<() => void>();
+
+function notifyRelaySyncListeners() {
+  for (const fn of relaySyncListeners) {
+    fn();
+  }
+}
+
+export function isRelaySyncRunning(): boolean {
+  return silentRelaySyncInFlight;
+}
+
+export function subscribeRelaySyncState(listener: () => void): () => void {
+  relaySyncListeners.add(listener);
+  return () => {
+    relaySyncListeners.delete(listener);
+  };
+}
 
 /**
  * 关键时机（启动 / 退出阅读器）静默触发一次云同步或离线中转同步；
@@ -1479,6 +1497,7 @@ export async function triggerSilentRelaySync(minIntervalMs = 10_000): Promise<bo
     return false;
   }
   silentRelaySyncInFlight = true;
+  notifyRelaySyncListeners();
   try {
     const cfg = await fetchRelayConfig();
     if (cfg.mode === "off") return false;
@@ -1494,6 +1513,7 @@ export async function triggerSilentRelaySync(minIntervalMs = 10_000): Promise<bo
     return false;
   } finally {
     silentRelaySyncInFlight = false;
+    notifyRelaySyncListeners();
   }
 }
 

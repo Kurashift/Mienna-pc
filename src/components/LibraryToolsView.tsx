@@ -28,13 +28,16 @@ import {
   type TranslationImportReport,
 } from "../api/client";
 
+export type ToolTab = "translations" | "duplicates" | "collections" | "journal";
+
 interface LibraryToolsViewProps {
   onOpenImport: () => void;
   onDataChanged: () => void;
   onNotify: (msg: string) => void;
+  initialTab?: ToolTab;
+  allowedTabs?: ToolTab[];
+  embedded?: boolean;
 }
-
-type ToolTab = "translations" | "duplicates" | "collections" | "journal";
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return "0 B";
@@ -46,8 +49,23 @@ export function LibraryToolsView({
   onOpenImport,
   onDataChanged,
   onNotify,
+  initialTab,
+  allowedTabs,
+  embedded = false,
 }: LibraryToolsViewProps) {
-  const [tab, setTab] = useState<ToolTab>("translations");
+  const visibleTabs = allowedTabs ?? [
+    "translations",
+    "duplicates",
+    "collections",
+    "journal",
+  ];
+  const [tab, setTab] = useState<ToolTab>(initialTab ?? visibleTabs[0]);
+
+  useEffect(() => {
+    if (initialTab && visibleTabs.includes(initialTab)) {
+      setTab(initialTab);
+    }
+  }, [initialTab]);
 
   // 译名互通状态
   const [onlyUntranslated, setOnlyUntranslated] = useState(true);
@@ -192,49 +210,67 @@ export function LibraryToolsView({
     void loadCollections();
   };
 
+  const tabItems = (
+    [
+      { id: "translations", label: "译名互通", icon: Languages },
+      { id: "duplicates", label: "重复项合并", icon: CopyCheck },
+      { id: "collections", label: "虚拟合集", icon: FolderPlus },
+      { id: "journal", label: "事务日志", icon: History },
+    ] as const
+  ).filter((item) => visibleTabs.includes(item.id));
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-outline-variant/60 bg-surface-container-lowest/70 px-6">
-        <div className="flex items-center gap-3">
-          <h1 className="text-base font-semibold text-on-surface">书库整理</h1>
-          <div className="flex items-center gap-1 rounded-full bg-surface-container p-0.5">
-            {(
-              [
-                { id: "translations", label: "译名互通", icon: Languages },
-                { id: "duplicates", label: "重复项合并", icon: CopyCheck },
-                { id: "collections", label: "虚拟合集", icon: FolderPlus },
-                { id: "journal", label: "事务日志", icon: History },
-              ] as const
-            ).map(({ id, label, icon: Icon }) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setTab(id)}
-                className={`flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                  tab === id
-                    ? "bg-secondary-container text-on-secondary-container"
-                    : "text-on-surface-variant hover:text-on-surface"
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <button
-          type="button"
-          onClick={onOpenImport}
-          className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary hover:opacity-90"
+      {(!embedded || tabItems.length > 1) && (
+        <div
+          className={
+            embedded
+              ? "mb-4 flex items-center justify-between gap-3"
+              : "flex h-14 shrink-0 items-center justify-between border-b border-outline-variant/60 bg-surface-container-lowest/70 px-6"
+          }
         >
-          <Upload className="h-3.5 w-3.5" />
-          导入本地文件
-        </button>
-      </header>
+          <div className="flex items-center gap-3">
+            {!embedded && (
+              <h1 className="text-base font-semibold text-on-surface">
+                书库整理
+              </h1>
+            )}
+            {tabItems.length > 1 && (
+              <div className="flex items-center gap-1 rounded-full bg-surface-container-high p-0.5">
+                {tabItems.map(({ id, label, icon: Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setTab(id)}
+                    className={`flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                      tab === id
+                        ? "bg-secondary-container text-on-secondary-container"
+                        : "text-on-surface-variant hover:text-on-surface"
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-6">
-        <div className="mx-auto flex max-w-4xl flex-col gap-5">
+          {!embedded && (
+            <button
+              type="button"
+              onClick={onOpenImport}
+              className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary hover:opacity-90"
+            >
+              <Upload className="h-3.5 w-3.5" />
+              导入本地文件
+            </button>
+          )}
+        </div>
+      )}
+
+      <div className={embedded ? "min-h-0 flex-1" : "min-h-0 flex-1 overflow-y-auto p-6"}>
+        <div className={embedded ? "flex flex-col gap-5" : "mx-auto flex max-w-4xl flex-col gap-5"}>
           {tab === "translations" && (
             <>
               <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">

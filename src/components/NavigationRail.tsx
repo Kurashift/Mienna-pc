@@ -40,7 +40,7 @@ export function NavigationRail({
       <div className="flex w-full flex-col items-center gap-5">
         <div
           className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary-container text-sm font-semibold tracking-wider text-on-primary-container"
-          title="Mienna PC"
+          title="Mienna"
         >
           M
         </div>

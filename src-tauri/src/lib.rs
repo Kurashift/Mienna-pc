@@ -208,7 +208,7 @@ pub fn run() {
             info!(
                 base_url = %api_info.base_url,
                 db_path = %api_info.db_path,
-                "Mienna PC 后端运行时初始化完成"
+                "Mienna 后端运行时初始化完成"
             );
 
             app.manage(BackendState {
@@ -220,14 +220,14 @@ pub fn run() {
 
             // 注册 Windows 系统托盘图标与右键菜单（显示主窗口 / 退出）
             let show_item =
-                MenuItem::with_id(app, "tray_show", "显示 Mienna PC", true, None::<&str>)?;
+                MenuItem::with_id(app, "tray_show", "显示 Mienna", true, None::<&str>)?;
             let quit_item =
-                MenuItem::with_id(app, "tray_quit", "退出 Mienna PC", true, None::<&str>)?;
+                MenuItem::with_id(app, "tray_quit", "退出 Mienna", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::with_id("main-tray")
                 .menu(&tray_menu)
-                .tooltip("Mienna PC")
+                .tooltip("Mienna")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app_handle, event| match event.id().as_ref() {
                     "tray_show" => {

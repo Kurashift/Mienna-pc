@@ -74,8 +74,8 @@ fn default_device_name() -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(|host| format!("Mienna PC ({host})"))
-        .unwrap_or_else(|| "Mienna PC".to_string())
+        .map(|host| format!("Mienna ({host})"))
+        .unwrap_or_else(|| "Mienna".to_string())
 }
 
 pub fn load_or_init_lan_settings(conn: &Connection) -> CoreResult<LanSettings> {
@@ -289,7 +289,7 @@ impl LanRuntime {
                 enabled: false,
                 port: DEFAULT_LAN_PORT,
                 token: String::new(),
-                device_name: "Mienna PC".to_string(),
+                device_name: "Mienna".to_string(),
             })
     }
 
@@ -344,7 +344,7 @@ impl LanRuntime {
                     enabled: false,
                     port: DEFAULT_LAN_PORT,
                     token: String::new(),
-                    device_name: "Mienna PC".to_string(),
+                    device_name: "Mienna".to_string(),
                 },
                 false,
                 DEFAULT_LAN_PORT,

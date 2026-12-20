@@ -1,10 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   AlertTriangle,
-  ArchiveRestore,
+  ArrowLeft,
   Check,
-  ChevronDown,
-  ChevronRight,
   Cloud,
   Copy,
   Download,
@@ -17,19 +15,17 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Smartphone,
-  Upload,
   Wifi,
-  WifiOff,
+  X,
 } from "lucide-react";
 import {
   COMPANION_LINKS,
   buildCloudSyncShareUri,
-  exportTachibkDownload,
   fetchLanStatus,
   fetchRelayConfig,
   fetchSyncClients,
   getLibrarySourceMode,
-  importTachibkFile,
+  isRelaySyncRunning,
   loadPhonePeerConfig,
   localQrSvgUrl,
   openExternalUrl,
@@ -39,6 +35,7 @@ import {
   savePhonePeerConfig,
   setLibrarySourceMode,
   subscribeLibrarySource,
+  subscribeRelaySyncState,
   updateLanSettings,
   updateRelayConfig,
   verifyPhonePeer,
@@ -48,10 +45,57 @@ import {
   type RelayMode,
   type RelaySyncReport,
   type SyncClientItem,
-  type TachibkImportReport,
 } from "../api/client";
 
-export function LanSyncPanel() {
+type SyncTab = "cloud" | "lan";
+
+interface LanSyncPanelProps {
+  onBack?: () => void;
+}
+
+function formatRelativeTime(ts: number): string {
+  if (!ts || ts <= 0) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return "刚刚";
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  return new Date(ts).toLocaleString("zh-CN", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function LiveStatusDot({
+  active,
+  syncing,
+}: {
+  active: boolean;
+  syncing: boolean;
+}) {
+  if (syncing) {
+    return <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-primary" />;
+  }
+  if (!active) {
+    return (
+      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+        <span className="h-2 w-2 rounded-full bg-outline-variant" />
+      </span>
+    );
+  }
+  return (
+    <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
+      <span className="absolute h-2.5 w-2.5 animate-ping rounded-full bg-tertiary/60" />
+      <span className="relative h-2 w-2 rounded-full bg-tertiary" />
+    </span>
+  );
+}
+
+export function LanSyncPanel({ onBack }: LanSyncPanelProps) {
+  const [activeTab, setActiveTab] = useState<SyncTab>("cloud");
+  const [tabInitialized, setTabInitialized] = useState(false);
+
   const [status, setStatus] = useState<LanStatusResponse | null>(null);
   const [clients, setClients] = useState<SyncClientItem[]>([]);
   const [portDraft, setPortDraft] = useState("14280");
@@ -61,11 +105,11 @@ export function LanSyncPanel() {
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 下载引导与高级设置折叠状态
-  const [showDownloadQr, setShowDownloadQr] = useState(false);
+  // 顶栏极简弹窗
+  const [downloadModalOpen, setDownloadModalOpen] = useState(false);
+  const [advancedModalOpen, setAdvancedModalOpen] = useState(false);
   const [showCloudShareQr, setShowCloudShareQr] = useState(false);
   const [showCloudPass, setShowCloudPass] = useState(false);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   // 连接手机书库状态
   const [phonePairDraft, setPhonePairDraft] = useState("");
@@ -83,7 +127,7 @@ export function LanSyncPanel() {
   const [phoneStatusMsg, setPhoneStatusMsg] = useState<string | null>(null);
   const [phoneError, setPhoneError] = useState<string | null>(null);
 
-  // 云同步与高级离线中转状态
+  // 云同步与高级备用中转状态
   const [relay, setRelay] = useState<RelayConfig | null>(null);
   const [cloudUrl, setCloudUrl] = useState("");
   const [cloudPassphrase, setCloudPassphrase] = useState("");
@@ -95,16 +139,11 @@ export function LanSyncPanel() {
   const [relayDavUser, setRelayDavUser] = useState("");
   const [relayDavPass, setRelayDavPass] = useState("");
   const [relayBusy, setRelayBusy] = useState(false);
+  const [bgRelaySyncing, setBgRelaySyncing] = useState(() =>
+    isRelaySyncRunning(),
+  );
   const [relayError, setRelayError] = useState<string | null>(null);
   const [relayReport, setRelayReport] = useState<RelaySyncReport | null>(null);
-
-  // .tachibk 备份导入/导出状态
-  const tachibkInputRef = useRef<HTMLInputElement | null>(null);
-  const [backupBusy, setBackupBusy] = useState(false);
-  const [backupError, setBackupError] = useState<string | null>(null);
-  const [backupReport, setBackupReport] = useState<TachibkImportReport | null>(
-    null,
-  );
 
   useEffect(() => {
     return subscribeLibrarySource(() => {
@@ -135,22 +174,43 @@ export function LanSyncPanel() {
       } else if (relayCfg.mode === "folder") {
         setAdvancedRelayMode("folder");
       }
+      if (!tabInitialized) {
+        const lanHasActivity = lan.enabled || Boolean(loadPhonePeerConfig().baseUrl);
+        if (relayCfg.mode !== "cloud" && lanHasActivity) {
+          setActiveTab("lan");
+        }
+        setTabInitialized(true);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [tabInitialized]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
+  useEffect(() => {
+    return subscribeRelaySyncState(() => {
+      const running = isRelaySyncRunning();
+      setBgRelaySyncing(running);
+      if (!running) {
+        void fetchRelayConfig()
+          .then((cfg) => setRelay(cfg))
+          .catch(() => {});
+      }
+    });
+  }, []);
+
   const isPhoneLinked = Boolean(phoneUrl.trim() && phoneToken.trim());
-  const hasAnyPairedPhone = isPhoneLinked || clients.length > 0;
+  const cloudEnabled = relay?.mode === "cloud";
   const cloudConfigured =
     cloudUrl.trim().length > 0 && cloudPassphrase.trim().length >= 4;
   const cloudShareUri = cloudConfigured
     ? buildCloudSyncShareUri(cloudUrl, cloudPassphrase)
     : "";
+  const isCloudSyncing = relayBusy || bgRelaySyncing;
+  const lanActive = Boolean(status?.running || isPhoneLinked);
 
   const applyUpdate = async (payload: {
     enabled?: boolean;
@@ -165,8 +225,7 @@ export function LanSyncPanel() {
       setStatus(next);
       setPortDraft(String(next.port));
       setNameDraft(next.device_name);
-      const syncList = await fetchSyncClients();
-      setClients(syncList);
+      setClients(await fetchSyncClients());
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -209,9 +268,7 @@ export function LanSyncPanel() {
         token: tok,
         deviceName: res.deviceName,
       });
-      setPhoneStatusMsg(
-        `已连接 ${res.deviceName}（手机库 ${res.workCount} 部作品）`,
-      );
+      setPhoneStatusMsg(`${res.deviceName} · ${res.workCount} 部作品`);
     } catch (err) {
       setPhoneError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -222,7 +279,7 @@ export function LanSyncPanel() {
   const handleApplyPhonePairUri = async () => {
     const parsed = parsePhonePairUri(phonePairDraft);
     if (!parsed) {
-      setPhoneError("配对码格式无效，请粘贴手机端复制的完整配对码");
+      setPhoneError("配对码格式无效");
       return;
     }
     setPhoneUrl(parsed.baseUrl);
@@ -257,8 +314,7 @@ export function LanSyncPanel() {
     setRelayBusy(true);
     setRelayError(null);
     try {
-      const next = await updateRelayConfig({ mode: "off" });
-      setRelay(next);
+      setRelay(await updateRelayConfig({ mode: "off" }));
     } catch (err) {
       setRelayError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -290,337 +346,217 @@ export function LanSyncPanel() {
 
   const handlePickRelayFolder = async () => {
     const picked = await pickFolderDialog("选择离线同步共享目录");
-    if (picked) {
-      setRelayFolder(picked);
-    }
-  };
-
-  const handleImportTachibk = async (file: File) => {
-    setBackupBusy(true);
-    setBackupError(null);
-    setBackupReport(null);
-    try {
-      const rep = await importTachibkFile(file);
-      setBackupReport(rep);
-    } catch (err) {
-      setBackupError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBackupBusy(false);
-    }
-  };
-
-  const handleExportTachibk = async () => {
-    setBackupBusy(true);
-    setBackupError(null);
-    try {
-      await exportTachibkDownload();
-    } catch (err) {
-      setBackupError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBackupBusy(false);
-    }
+    if (picked) setRelayFolder(picked);
   };
 
   return (
     <div className="flex flex-col gap-5">
-      {/* 未配对手机时的安静下载引导卡片（配对后自动收起） */}
-      {!hasAnyPairedPhone && (
-        <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary-container/80 text-on-primary-container">
-                <Smartphone className="h-4 w-4" />
-              </div>
-              <div>
-                <div className="text-sm font-medium text-on-surface">
-                  配套手机端 · Mihon Vienna
-                </div>
-                <div className="mt-0.5 text-xs text-on-surface-variant">
-                  在 Android 手机安装后，可扫码互看书库并自动同步进度与译名
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowDownloadQr((v) => !v)}
-                className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
-              >
-                <QrCode className="h-3.5 w-3.5" />
-                {showDownloadQr ? "收起二维码" : "扫码下载"}
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  void openExternalUrl(COMPANION_LINKS.mihonViennaReleases)
-                }
-                className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 text-xs font-medium text-on-primary hover:opacity-90"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                下载安装包
-              </button>
-            </div>
-          </div>
-
-          {showDownloadQr && (
-            <div className="mt-4 flex items-center gap-4 rounded-xl bg-surface-container p-3.5">
-              <img
-                src={localQrSvgUrl(COMPANION_LINKS.mihonViennaReleases)}
-                alt="Mihon Vienna 下载二维码"
-                className="h-28 w-28 shrink-0 rounded-xl border border-outline-variant/60"
-              />
-              <div className="flex flex-col gap-1.5 text-xs text-on-surface-variant">
-                <div className="font-medium text-on-surface">
-                  手机相机扫码即可打开 GitHub 下载页
-                </div>
-                <div className="font-mono text-[11px] break-all">
-                  {COMPANION_LINKS.mihonViennaReleases}
-                </div>
-              </div>
-            </div>
+      {/* 顶栏：返回 + 多端同步 + 极简动作图标 */}
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          {onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+              title="返回"
+            >
+              <ArrowLeft className="h-4 w-4" />
+            </button>
           )}
-        </section>
-      )}
-
-      {/* 板块 1：局域网手机互联（免服务器） */}
-      <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5">
-            {status?.running ? (
-              <Wifi className="h-4 w-4 text-tertiary" />
-            ) : (
-              <WifiOff className="h-4 w-4 text-on-surface-variant" />
-            )}
-            <h2 className="text-sm font-medium text-on-surface">
-              局域网互联（同一 Wi-Fi）
-            </h2>
-            {status?.running && (
-              <span className="rounded-full bg-surface-container-highest px-2 py-0.5 text-[11px] font-medium text-tertiary">
-                共享中
-              </span>
-            )}
-          </div>
-
-          <button
-            type="button"
-            disabled={busy || !status}
-            onClick={() => void applyUpdate({ enabled: !status?.enabled })}
-            className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
-              status?.enabled
-                ? "bg-primary text-on-primary"
-                : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
-            }`}
-          >
-            {status?.enabled ? "已开启电脑共享" : "开启电脑共享"}
-          </button>
+          <h2 className="text-base font-semibold text-on-surface">多端同步</h2>
         </div>
 
-        {(errorMsg || status?.last_error) && (
-          <div className="mb-4 rounded-xl bg-error-container/60 px-4 py-2.5 text-xs text-on-error-container">
-            {errorMsg ?? status?.last_error}
-          </div>
-        )}
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setDownloadModalOpen(true)}
+            title="获取 Mihon"
+            className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+          >
+            <Download className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setAdvancedModalOpen(true)}
+            title="高级"
+            className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+          >
+            <SlidersHorizontal className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
 
-        {/* 电脑共享给手机：扫码配对 */}
-        {status?.enabled && status.qr_svg && (
-          <div className="mb-4 flex flex-col items-center gap-4 rounded-xl bg-surface-container p-4 sm:flex-row">
-            <img
-              src={`data:image/svg+xml;utf8,${encodeURIComponent(status.qr_svg)}`}
-              alt="局域网扫码配对二维码"
-              className="h-36 w-36 shrink-0 rounded-xl border border-outline-variant/60"
-            />
-            <div className="flex min-w-0 flex-1 flex-col gap-2.5 text-xs">
-              <div className="font-medium text-on-surface">
-                用手机 Mihon Vienna 扫码即可连上本机
+      {/* 顶部双栏分段切换：云同步 | 局域网 */}
+      <div className="grid grid-cols-2 gap-1 rounded-2xl bg-surface-container-high p-1">
+        <button
+          type="button"
+          onClick={() => setActiveTab("cloud")}
+          className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-medium transition-colors ${
+            activeTab === "cloud"
+              ? "bg-secondary-container text-on-secondary-container"
+              : "text-on-surface-variant hover:text-on-surface"
+          }`}
+        >
+          <Cloud className="h-4 w-4" />
+          <span>云同步</span>
+          {cloudEnabled && (
+            <span className="h-1.5 w-1.5 rounded-full bg-tertiary" />
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("lan")}
+          className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-medium transition-colors ${
+            activeTab === "lan"
+              ? "bg-secondary-container text-on-secondary-container"
+              : "text-on-surface-variant hover:text-on-surface"
+          }`}
+        >
+          <Wifi className="h-4 w-4" />
+          <span>局域网</span>
+          {lanActive && (
+            <span className="h-1.5 w-1.5 rounded-full bg-tertiary" />
+          )}
+        </button>
+      </div>
+
+      {/* Tab 1 · 云同步 */}
+      {activeTab === "cloud" && (
+        <div className="flex flex-col gap-4">
+          {/* 动态运行状态卡 */}
+          <section className="rounded-2xl bg-surface-container-low px-5 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <LiveStatusDot active={cloudEnabled} syncing={isCloudSyncing} />
+                <div>
+                  <div className="text-sm font-medium text-on-surface">
+                    {isCloudSyncing
+                      ? "同步中…"
+                      : cloudEnabled
+                        ? "运行中"
+                        : "未启用"}
+                  </div>
+                  {relay && relay.last_sync_at > 0 && !isCloudSyncing && (
+                    <div className="mt-0.5 text-xs text-on-surface-variant">
+                      {formatRelativeTime(relay.last_sync_at)}
+                    </div>
+                  )}
+                </div>
               </div>
-              <div className="text-on-surface-variant">
-                打开手机「本地书库 → 右上角菜单 → 电脑联动」，扫码或粘贴配对码即可互看书库与同步进度。
-              </div>
-              <div className="flex flex-wrap items-center gap-2 pt-1">
+
+              <div className="flex items-center gap-2">
+                {cloudEnabled && !isCloudSyncing && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDisableRelay()}
+                    className="cursor-pointer rounded-full px-3 py-1.5 text-xs text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+                  >
+                    停用
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => void copyText("pair", status.pair_uri)}
-                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
+                  disabled={isCloudSyncing || !cloudConfigured}
+                  onClick={() => void handleCloudSyncNow()}
+                  className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90 disabled:opacity-50"
                 >
-                  {copiedField === "pair" ? (
-                    <>
-                      <Check className="h-3.5 w-3.5 text-tertiary" />
-                      已复制配对码
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3.5 w-3.5" />
-                      复制配对码
-                    </>
-                  )}
+                  立即同步
                 </button>
               </div>
             </div>
-          </div>
-        )}
 
-        {/* 电脑连到手机书库 */}
-        <div className="rounded-xl bg-surface-container p-4">
-          <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs font-medium text-on-surface">
-              <Smartphone className="h-3.5 w-3.5 text-primary" />
-              <span>
-                {isPhoneLinked
-                  ? `已连手机：${phoneName || "Mihon Vienna"}`
-                  : "连到手机书库"}
-              </span>
-              {sourceMode === "remote" && (
-                <span className="rounded-full bg-primary-container px-2 py-0.5 text-[10px] font-medium text-on-primary-container">
-                  正在浏览手机库
+            {relayError && (
+              <div className="mt-3 rounded-xl bg-error-container/60 px-3.5 py-2 text-xs text-on-error-container">
+                {relayError}
+              </div>
+            )}
+
+            {relayReport && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-outline-variant/40 pt-3 text-xs text-on-surface-variant">
+                <span>
+                  合并设备 {relayReport.peers_merged} · 更新{" "}
+                  {relayReport.applied_chapters +
+                    relayReport.applied_works +
+                    relayReport.applied_marks}
                 </span>
-              )}
-            </div>
-
-            {isPhoneLinked && (
-              <button
-                type="button"
-                disabled={phoneBusy}
-                onClick={() => {
-                  if (sourceMode === "remote") {
-                    setLibrarySourceMode("local");
-                  } else {
-                    setLibrarySourceMode("remote");
-                  }
-                }}
-                className={`cursor-pointer rounded-full px-3.5 py-1 text-xs font-medium transition-colors ${
-                  sourceMode === "remote"
-                    ? "bg-primary text-on-primary"
-                    : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
-                }`}
-              >
-                {sourceMode === "remote" ? "切回本机书库" : "打开手机书库"}
-              </button>
+                {relayReport.unmatched_details.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void copyText(
+                        "relay-unmatched",
+                        relayReport.unmatched_details
+                          .map(
+                            (u) =>
+                              `[${u.kind}] ${u.rel_path ?? u.sync_uid ?? "-"} (${u.reason})`,
+                          )
+                          .join("\n"),
+                      )
+                    }
+                    className="flex cursor-pointer items-center gap-1 text-error hover:underline"
+                  >
+                    <AlertTriangle className="h-3.5 w-3.5" />
+                    {copiedField === "relay-unmatched"
+                      ? "已复制未匹配清单"
+                      : `${relayReport.unmatched_details.length} 条未匹配`}
+                  </button>
+                )}
+              </div>
             )}
-          </div>
+          </section>
 
-          {phoneError && (
-            <div className="mb-2.5 rounded-lg bg-error-container/60 px-3 py-2 text-xs text-on-error-container">
-              {phoneError}
-            </div>
-          )}
-          {phoneStatusMsg && (
-            <div className="mb-2.5 rounded-lg bg-surface-container-high px-3 py-2 text-xs text-tertiary">
-              {phoneStatusMsg}
-            </div>
-          )}
+          {/* 服务器与口令配置卡 */}
+          <section className="flex flex-col gap-3.5 rounded-2xl bg-surface-container-low p-5">
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs text-on-surface-variant">服务器地址</span>
+              <input
+                type="text"
+                value={cloudUrl}
+                onChange={(e) => setCloudUrl(e.target.value)}
+                placeholder="https://IP:端口#pin=… 或 https://域名"
+                className="h-10 rounded-xl bg-surface-container-high px-3.5 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+              />
+            </label>
 
-          <div className="flex gap-2">
-            <input
-              type="text"
-              value={phonePairDraft}
-              onChange={(e) => setPhonePairDraft(e.target.value)}
-              placeholder="粘贴手机端复制的共享配对码"
-              className="h-9 flex-1 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
-            />
-            <button
-              type="button"
-              disabled={phoneBusy || !phonePairDraft.trim()}
-              onClick={() => void handleApplyPhonePairUri()}
-              className="cursor-pointer rounded-xl bg-primary px-4 text-xs font-medium text-on-primary disabled:opacity-50"
-            >
-              {phoneBusy ? "连接中…" : "连接"}
-            </button>
-          </div>
-        </div>
-      </section>
+            <label className="flex flex-col gap-1.5">
+              <span className="text-xs text-on-surface-variant">同步口令</span>
+              <div className="flex items-center rounded-xl bg-surface-container-high pr-2">
+                <input
+                  type={showCloudPass ? "text" : "password"}
+                  value={cloudPassphrase}
+                  onChange={(e) => setCloudPassphrase(e.target.value)}
+                  placeholder="至少 4 位字符"
+                  className="h-10 flex-1 bg-transparent px-3.5 text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowCloudPass((v) => !v)}
+                  className="cursor-pointer p-1.5 text-on-surface-variant hover:text-on-surface"
+                >
+                  {showCloudPass ? (
+                    <EyeOff className="h-4 w-4" />
+                  ) : (
+                    <Eye className="h-4 w-4" />
+                  )}
+                </button>
+              </div>
+            </label>
 
-      {/* 板块 2：免注册云同步（跨公网 / 错峰自动同步） */}
-      <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5">
-            <Cloud className="h-4 w-4 text-primary" />
-            <h2 className="text-sm font-medium text-on-surface">
-              云同步（跨网 / 错峰）
-            </h2>
-            {relay?.mode === "cloud" && (
-              <span className="rounded-full bg-surface-container-highest px-2 py-0.5 text-[11px] font-medium text-tertiary">
-                自动同步已开启
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-3 text-xs">
-            {relay && relay.last_sync_at > 0 && (
-              <span className="text-[11px] text-on-surface-variant">
-                上次：{new Date(relay.last_sync_at).toLocaleString("zh-CN")}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() =>
-                void openExternalUrl(COMPANION_LINKS.relayDeployGuide)
-              }
-              className="flex cursor-pointer items-center gap-1 text-[11px] text-primary hover:underline"
-            >
-              自建中继教程
-              <ExternalLink className="h-3 w-3" />
-            </button>
-          </div>
-        </div>
-
-        <p className="mb-3 text-xs text-on-surface-variant">
-          无需注册账号。两端填写同一个中继地址和自定义口令，启动软件与退出阅读时会自动静默同步。
-        </p>
-
-        {relayError && (
-          <div className="mb-3 rounded-xl bg-error-container/60 px-4 py-2.5 text-xs text-on-error-container">
-            {relayError}
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          <input
-            type="text"
-            value={cloudUrl}
-            onChange={(e) => setCloudUrl(e.target.value)}
-            placeholder="中继地址（https://IP:端口#pin=... 或 https://域名）"
-            className="h-9 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
-          />
-          <div className="flex items-center rounded-xl bg-surface-container-high pr-2">
-            <input
-              type={showCloudPass ? "text" : "password"}
-              value={cloudPassphrase}
-              onChange={(e) => setCloudPassphrase(e.target.value)}
-              placeholder="同步口令（自定义，至少 4 位）"
-              className="h-9 flex-1 bg-transparent px-3 text-xs text-on-surface focus:outline-none"
-            />
-            <button
-              type="button"
-              onClick={() => setShowCloudPass((v) => !v)}
-              className="cursor-pointer p-1 text-on-surface-variant hover:text-on-surface"
-              title={showCloudPass ? "隐藏口令" : "显示口令"}
-            >
-              {showCloudPass ? (
-                <EyeOff className="h-3.5 w-3.5" />
-              ) : (
-                <Eye className="h-3.5 w-3.5" />
-              )}
-            </button>
-          </div>
-        </div>
-
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
             {cloudConfigured && (
-              <>
+              <div className="flex flex-wrap items-center gap-2 pt-1">
                 <button
                   type="button"
                   onClick={() => setShowCloudShareQr((v) => !v)}
-                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 py-1.5 text-xs text-on-surface hover:bg-surface-container-highest"
+                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
                 >
                   <QrCode className="h-3.5 w-3.5" />
-                  {showCloudShareQr ? "收起同步码" : "扫码传给手机"}
+                  {showCloudShareQr ? "收起二维码" : "手机扫码导入"}
                 </button>
                 <button
                   type="button"
                   onClick={() => void copyText("cloud-uri", cloudShareUri)}
-                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 py-1.5 text-xs text-on-surface hover:bg-surface-container-highest"
+                  className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
                 >
                   {copiedField === "cloud-uri" ? (
                     <>
@@ -634,238 +570,318 @@ export function LanSyncPanel() {
                     </>
                   )}
                 </button>
-              </>
+              </div>
             )}
-          </div>
 
-          <div className="flex items-center gap-2">
-            {relay?.mode === "cloud" && (
+            {showCloudShareQr && cloudShareUri && (
+              <div className="flex items-center justify-center rounded-xl bg-surface-container p-4">
+                <img
+                  src={localQrSvgUrl(cloudShareUri)}
+                  alt="云同步二维码"
+                  className="h-36 w-36 rounded-xl border border-outline-variant/60"
+                />
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* Tab 2 · 局域网 */}
+      {activeTab === "lan" && (
+        <div className="flex flex-col gap-4">
+          {/* 卡片 1：共享本机书库 */}
+          <section className="flex flex-col gap-4 rounded-2xl bg-surface-container-low p-5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <LiveStatusDot active={Boolean(status?.running)} syncing={false} />
+                <div>
+                  <div className="text-sm font-medium text-on-surface">
+                    共享本机书库
+                  </div>
+                  {status?.running && status.candidate_urls[0] && (
+                    <div className="mt-0.5 font-mono text-xs text-on-surface-variant">
+                      {status.candidate_urls[0]}
+                    </div>
+                  )}
+                </div>
+              </div>
+
               <button
                 type="button"
-                disabled={relayBusy}
-                onClick={() => void handleDisableRelay()}
-                className="cursor-pointer rounded-full bg-surface-container-high px-3.5 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface disabled:opacity-50"
+                disabled={busy || !status}
+                onClick={() => void applyUpdate({ enabled: !status?.enabled })}
+                className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                  status?.enabled
+                    ? "bg-primary text-on-primary"
+                    : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                }`}
               >
-                停用
+                {status?.enabled ? "已开启" : "开启"}
               </button>
+            </div>
+
+            {(errorMsg || status?.last_error) && (
+              <div className="rounded-xl bg-error-container/60 px-3.5 py-2 text-xs text-on-error-container">
+                {errorMsg ?? status?.last_error}
+              </div>
             )}
+
+            {status?.enabled && status.qr_svg && (
+              <div className="flex flex-col items-center gap-4 rounded-xl bg-surface-container p-4 sm:flex-row">
+                <img
+                  src={`data:image/svg+xml;utf8,${encodeURIComponent(status.qr_svg)}`}
+                  alt="局域网配对二维码"
+                  className="h-32 w-32 shrink-0 rounded-xl border border-outline-variant/60"
+                />
+                <div className="flex flex-col items-start gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => void copyText("pair", status.pair_uri)}
+                    className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-4 py-2 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
+                  >
+                    {copiedField === "pair" ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-tertiary" />
+                        已复制配对码
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" />
+                        复制配对码
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+          </section>
+
+          {/* 卡片 2：连接手机书库 */}
+          <section className="flex flex-col gap-3.5 rounded-2xl bg-surface-container-low p-5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-3">
+                <LiveStatusDot active={isPhoneLinked} syncing={phoneBusy} />
+                <div>
+                  <div className="text-sm font-medium text-on-surface">
+                    {isPhoneLinked ? phoneName || "Mihon" : "连接手机书库"}
+                  </div>
+                  {phoneStatusMsg && (
+                    <div className="mt-0.5 text-xs text-on-surface-variant">
+                      {phoneStatusMsg}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {isPhoneLinked && (
+                <button
+                  type="button"
+                  disabled={phoneBusy}
+                  onClick={() =>
+                    setLibrarySourceMode(
+                      sourceMode === "remote" ? "local" : "remote",
+                    )
+                  }
+                  className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-medium transition-colors ${
+                    sourceMode === "remote"
+                      ? "bg-primary text-on-primary"
+                      : "bg-secondary-container text-on-secondary-container hover:opacity-90"
+                  }`}
+                >
+                  {sourceMode === "remote" ? "切回本机书库" : "打开手机书库"}
+                </button>
+              )}
+            </div>
+
+            {phoneError && (
+              <div className="rounded-xl bg-error-container/60 px-3.5 py-2 text-xs text-on-error-container">
+                {phoneError}
+              </div>
+            )}
+
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={phonePairDraft}
+                onChange={(e) => setPhonePairDraft(e.target.value)}
+                placeholder="粘贴手机配对码（mienna-phone://pair?…）"
+                className="h-10 flex-1 rounded-xl bg-surface-container-high px-3.5 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={phoneBusy || !phonePairDraft.trim()}
+                onClick={() => void handleApplyPhonePairUri()}
+                className="cursor-pointer rounded-xl bg-primary px-4 text-xs font-medium text-on-primary disabled:opacity-50"
+              >
+                连接
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* 极简弹窗：获取手机端 Mihon */}
+      {downloadModalOpen && (
+        <div
+          onClick={() => setDownloadModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex w-full max-w-xs flex-col items-center gap-4 rounded-2xl border border-outline-variant/60 bg-surface-container-high p-5 shadow-2xl"
+          >
+            <div className="flex w-full items-center justify-between">
+              <span className="flex items-center gap-2 text-sm font-medium text-on-surface">
+                <Smartphone className="h-4 w-4 text-primary" />
+                获取 Mihon
+              </span>
+              <button
+                type="button"
+                onClick={() => setDownloadModalOpen(false)}
+                className="cursor-pointer rounded-full p-1 text-on-surface-variant hover:text-on-surface"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <img
+              src={localQrSvgUrl(COMPANION_LINKS.mihonViennaReleases)}
+              alt="Mihon 下载二维码"
+              className="h-40 w-40 rounded-xl border border-outline-variant/60"
+            />
+
             <button
               type="button"
-              disabled={relayBusy || !cloudConfigured}
-              onClick={() => void handleCloudSyncNow()}
-              className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary hover:opacity-90 disabled:opacity-50"
+              onClick={() =>
+                void openExternalUrl(COMPANION_LINKS.mihonViennaReleases)
+              }
+              className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-full bg-primary py-2 text-xs font-medium text-on-primary hover:opacity-90"
             >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${relayBusy ? "animate-spin" : ""}`}
-              />
-              {relayBusy ? "同步中…" : "立即同步"}
+              <ExternalLink className="h-3.5 w-3.5" />
+              打开下载页
             </button>
           </div>
         </div>
+      )}
 
-        {showCloudShareQr && cloudShareUri && (
-          <div className="mt-3 flex items-center gap-4 rounded-xl bg-surface-container p-3.5">
-            <img
-              src={localQrSvgUrl(cloudShareUri)}
-              alt="云同步配置二维码"
-              className="h-28 w-28 shrink-0 rounded-xl border border-outline-variant/60"
-            />
-            <div className="text-xs text-on-surface-variant">
-              在手机 Mihon Vienna「电脑联动」中扫码或粘贴云同步码，即可免手打自动填入服务器地址与口令。
-            </div>
-          </div>
-        )}
-
-        {relayReport && (
-          <div className="mt-3 flex flex-col gap-2 rounded-xl bg-surface-container p-3 text-xs">
-            <div className="flex flex-wrap gap-x-4 gap-y-1 text-on-surface">
-              <span>已合并设备 {relayReport.peers_merged}</span>
-              <span>篇目 {relayReport.applied_chapters}</span>
-              <span>标记 {relayReport.applied_marks}</span>
-              <span>分类 {relayReport.applied_collections}</span>
-              {relayReport.downloaded_covers + relayReport.uploaded_covers >
-                0 && (
-                <span>
-                  封面 +{relayReport.downloaded_covers} / ↑
-                  {relayReport.uploaded_covers}
-                </span>
-              )}
-            </div>
-            {relayReport.unmatched_details.length > 0 && (
-              <div className="flex items-center justify-between text-[11px] text-error">
-                <span className="flex items-center gap-1">
-                  <AlertTriangle className="h-3.5 w-3.5" />
-                  {relayReport.unmatched_details.length} 条记录未在本机找到对应路径
-                </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void copyText(
-                      "relay-unmatched",
-                      relayReport.unmatched_details
-                        .map(
-                          (u) =>
-                            `[${u.kind}] ${u.rel_path ?? u.sync_uid ?? "-"} (${u.reason})`,
-                        )
-                        .join("\n"),
-                    )
-                  }
-                  className="cursor-pointer text-primary hover:underline"
-                >
-                  {copiedField === "relay-unmatched" ? "已复制" : "复制清单"}
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-      </section>
-
-      {/* 可折叠区：高级设置与备份工具 */}
-      <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low">
-        <button
-          type="button"
-          onClick={() => setAdvancedOpen((v) => !v)}
-          className="flex w-full cursor-pointer items-center justify-between px-5 py-3.5 text-left text-xs font-medium text-on-surface-variant hover:text-on-surface"
+      {/* 极简弹窗：高级设置（端口、密钥、手动连接、共享目录/WebDAV） */}
+      {advancedModalOpen && (
+        <div
+          onClick={() => setAdvancedModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
         >
-          <span className="flex items-center gap-2">
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            高级设置与备份工具（端口、Token、共享目录 / WebDAV、.tachibk）
-          </span>
-          {advancedOpen ? (
-            <ChevronDown className="h-4 w-4" />
-          ) : (
-            <ChevronRight className="h-4 w-4" />
-          )}
-        </button>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[82vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high shadow-2xl"
+          >
+            <div className="flex items-center justify-between border-b border-outline-variant/40 px-5 py-3.5">
+              <span className="text-sm font-medium text-on-surface">高级</span>
+              <button
+                type="button"
+                onClick={() => setAdvancedModalOpen(false)}
+                className="cursor-pointer rounded-full p-1 text-on-surface-variant hover:text-on-surface"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
 
-        {advancedOpen && (
-          <div className="flex flex-col gap-5 border-t border-outline-variant/40 p-5">
-            {/* 局域网高级设置 */}
-            {status && (
-              <div className="flex flex-col gap-3">
-                <h3 className="text-xs font-medium text-on-surface">
-                  局域网端口、地址与密钥
-                </h3>
-                <form
-                  onSubmit={handleSavePortAndName}
-                  className="grid grid-cols-1 gap-3 sm:grid-cols-3"
-                >
-                  <label className="flex flex-col gap-1 text-xs">
-                    <span className="text-on-surface-variant">局域网端口</span>
+            <div className="flex flex-col gap-5 overflow-y-auto p-5">
+              {status && (
+                <div className="flex flex-col gap-3">
+                  <div className="text-xs font-medium text-primary">局域网</div>
+                  <form
+                    onSubmit={handleSavePortAndName}
+                    className="grid grid-cols-3 gap-2.5"
+                  >
                     <input
                       type="number"
                       min={1024}
                       max={65535}
                       value={portDraft}
                       onChange={(e) => setPortDraft(e.target.value)}
-                      className="h-9 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
+                      placeholder="端口"
+                      className="h-9 rounded-xl bg-surface-container px-3 font-mono text-xs text-on-surface focus:outline-none"
                     />
-                  </label>
-
-                  <label className="flex flex-col gap-1 text-xs sm:col-span-2">
-                    <span className="text-on-surface-variant">本机识别名称</span>
-                    <div className="flex gap-2">
+                    <div className="col-span-2 flex gap-2">
                       <input
                         type="text"
                         value={nameDraft}
                         onChange={(e) => setNameDraft(e.target.value)}
-                        className="h-9 flex-1 rounded-xl bg-surface-container-high px-3 text-xs text-on-surface focus:outline-none"
+                        placeholder="设备名称"
+                        className="h-9 flex-1 rounded-xl bg-surface-container px-3 text-xs text-on-surface focus:outline-none"
                       />
                       <button
                         type="submit"
                         disabled={busy}
-                        className="cursor-pointer rounded-xl bg-surface-container-high px-3.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
+                        className="cursor-pointer rounded-xl bg-surface-container px-3 text-xs font-medium text-on-surface hover:bg-surface-container-highest"
                       >
-                        应用
+                        保存
                       </button>
                     </div>
-                  </label>
-                </form>
+                  </form>
 
-                <div className="flex flex-wrap gap-1.5">
-                  {status.candidate_urls.map((url) => (
-                    <button
-                      key={url}
-                      type="button"
-                      onClick={() => void copyText(url, url)}
-                      className="flex cursor-pointer items-center gap-1.5 rounded-lg bg-surface-container-high px-2.5 py-1 font-mono text-[11px] text-on-surface hover:bg-surface-container-highest"
-                    >
-                      <span>{url}</span>
-                      {copiedField === url ? (
-                        <Check className="h-3 w-3 text-tertiary" />
-                      ) : (
-                        <Copy className="h-3 w-3 text-on-surface-variant" />
-                      )}
-                    </button>
-                  ))}
-                </div>
-
-                <div>
-                  <div className="mb-1 flex items-center justify-between text-xs text-on-surface-variant">
-                    <span className="flex items-center gap-1">
-                      <KeyRound className="h-3 w-3" />
-                      Bearer Token
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setShowToken((v) => !v)}
-                        className="cursor-pointer hover:text-on-surface"
-                      >
-                        {showToken ? (
-                          <EyeOff className="h-3.5 w-3.5" />
-                        ) : (
-                          <Eye className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void copyText("token", status.token)}
-                        className="cursor-pointer hover:text-on-surface"
-                      >
-                        {copiedField === "token" ? (
-                          <Check className="h-3.5 w-3.5 text-tertiary" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void applyUpdate({ rotate_token: true })}
-                        className="flex cursor-pointer items-center gap-0.5 text-primary hover:opacity-80"
-                      >
-                        <RefreshCw className="h-3 w-3" />
-                        轮换
-                      </button>
+                  <div>
+                    <div className="mb-1 flex items-center justify-between text-xs text-on-surface-variant">
+                      <span className="flex items-center gap-1">
+                        <KeyRound className="h-3 w-3" />
+                        配对密钥
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowToken((v) => !v)}
+                          className="cursor-pointer hover:text-on-surface"
+                        >
+                          {showToken ? (
+                            <EyeOff className="h-3.5 w-3.5" />
+                          ) : (
+                            <Eye className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void copyText("token", status.token)}
+                          className="cursor-pointer hover:text-on-surface"
+                        >
+                          {copiedField === "token" ? (
+                            <Check className="h-3.5 w-3.5 text-tertiary" />
+                          ) : (
+                            <Copy className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() =>
+                            void applyUpdate({ rotate_token: true })
+                          }
+                          className="cursor-pointer text-primary hover:opacity-80"
+                        >
+                          轮换
+                        </button>
+                      </div>
+                    </div>
+                    <div className="truncate rounded-xl bg-surface-container px-3 py-2 font-mono text-[11px] text-on-surface select-text">
+                      {showToken
+                        ? status.token
+                        : `${status.token.slice(0, 6)}••••••••••••••••••••••••${status.token.slice(-4)}`}
                     </div>
                   </div>
-                  <div className="truncate rounded-lg bg-surface-container-high px-2.5 py-1.5 font-mono text-[11px] text-on-surface select-text">
-                    {showToken
-                      ? status.token
-                      : `${status.token.slice(0, 6)}••••••••••••••••••••••••${status.token.slice(-4)}`}
-                  </div>
-                </div>
 
-                {/* 手动填写手机地址与 Token */}
-                <div className="pt-2">
-                  <div className="mb-1.5 text-xs text-on-surface-variant">
-                    手动填写手机共享地址
-                  </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                     <input
                       type="text"
                       value={phoneUrl}
                       onChange={(e) => setPhoneUrl(e.target.value)}
-                      placeholder="http://192.168.1.110:14281"
-                      className="h-9 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
+                      placeholder="手机地址"
+                      className="h-9 rounded-xl bg-surface-container px-3 font-mono text-xs text-on-surface focus:outline-none"
                     />
                     <input
                       type="password"
                       value={phoneToken}
                       onChange={(e) => setPhoneToken(e.target.value)}
-                      placeholder="手机 Bearer Token"
-                      className="h-9 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
+                      placeholder="手机密钥"
+                      className="h-9 rounded-xl bg-surface-container px-3 font-mono text-xs text-on-surface focus:outline-none"
                     />
                     <button
                       type="button"
@@ -873,245 +889,131 @@ export function LanSyncPanel() {
                         phoneBusy || !phoneUrl.trim() || !phoneToken.trim()
                       }
                       onClick={() => void handleVerifyPhone()}
-                      className="cursor-pointer rounded-xl bg-surface-container-high px-3 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
+                      className="cursor-pointer rounded-xl bg-surface-container px-3 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
                     >
-                      测试手机连接
+                      测试连接
                     </button>
                   </div>
-                </div>
 
-                {/* 已配对设备列表 */}
-                {clients.length > 0 && (
-                  <div className="pt-2">
-                    <div className="mb-1.5 flex items-center justify-between text-xs text-on-surface-variant">
-                      <span>已配对设备（{clients.length}）</span>
-                      <button
-                        type="button"
-                        onClick={() => void load()}
-                        className="cursor-pointer text-[11px] hover:text-on-surface"
-                      >
-                        刷新
-                      </button>
-                    </div>
+                  {clients.length > 0 && (
                     <div className="flex flex-col divide-y divide-outline-variant/40 rounded-xl bg-surface-container px-3">
                       {clients.map((c) => (
                         <div
                           key={c.client_id}
                           className="flex items-center justify-between py-2 text-xs"
                         >
-                          <span className="font-medium text-on-surface">
+                          <span className="text-on-surface">
                             {c.device_name}
                           </span>
                           <span className="text-[11px] text-on-surface-variant">
                             {c.last_sync_at
-                              ? new Date(c.last_sync_at).toLocaleString("zh-CN")
+                              ? formatRelativeTime(c.last_sync_at)
                               : "已配对"}
                           </span>
                         </div>
                       ))}
                     </div>
+                  )}
+                </div>
+              )}
+
+              {/* 共享目录 / WebDAV 备用中转 */}
+              <div className="flex flex-col gap-3 border-t border-outline-variant/40 pt-4">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium text-primary">
+                    备用中转
+                  </span>
+                  <div className="flex items-center gap-1 rounded-full bg-surface-container p-0.5 text-xs">
+                    {(
+                      [
+                        ["folder", "共享目录"],
+                        ["webdav", "WebDAV"],
+                      ] as const
+                    ).map(([m, label]) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setAdvancedRelayMode(m)}
+                        className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium ${
+                          advancedRelayMode === m
+                            ? "bg-secondary-container text-on-secondary-container"
+                            : "text-on-surface-variant hover:text-on-surface"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
                   </div>
-                )}
-              </div>
-            )}
+                </div>
 
-            {/* 离线同步备用方式：共享目录 / WebDAV */}
-            <div className="border-t border-outline-variant/40 pt-4">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <h3 className="text-xs font-medium text-on-surface">
-                  备用离线中转（共享目录 / WebDAV）
-                </h3>
-                <div className="flex items-center gap-1 rounded-full bg-surface-container-high p-0.5 text-xs">
-                  {(
-                    [
-                      ["folder", "共享目录"],
-                      ["webdav", "WebDAV"],
-                    ] as const
-                  ).map(([m, label]) => (
+                {advancedRelayMode === "folder" ? (
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={relayFolder}
+                      onChange={(e) => setRelayFolder(e.target.value)}
+                      placeholder="共享目录路径"
+                      className="h-9 flex-1 rounded-xl bg-surface-container px-3 font-mono text-xs text-on-surface focus:outline-none"
+                    />
                     <button
-                      key={m}
                       type="button"
-                      onClick={() => setAdvancedRelayMode(m)}
-                      className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium ${
-                        advancedRelayMode === m
-                          ? "bg-primary text-on-primary"
-                          : "text-on-surface-variant hover:text-on-surface"
-                      }`}
+                      onClick={() => void handlePickRelayFolder()}
+                      className="flex cursor-pointer items-center gap-1 rounded-xl bg-surface-container px-3 text-xs text-on-surface hover:bg-surface-container-highest"
                     >
-                      {label}
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      选择
                     </button>
-                  ))}
-                </div>
-              </div>
-
-              {advancedRelayMode === "folder" ? (
-                <div className="flex gap-2">
-                  <input
-                    type="text"
-                    value={relayFolder}
-                    onChange={(e) => setRelayFolder(e.target.value)}
-                    placeholder="Syncthing / 坚果云同步目录下的文件夹"
-                    className="h-9 flex-1 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => void handlePickRelayFolder()}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-surface-container-high px-3 text-xs text-on-surface hover:bg-surface-container-highest"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                    选择
-                  </button>
-                  <button
-                    type="button"
-                    disabled={relayBusy || !relayFolder.trim()}
-                    onClick={() => void handleRunAdvancedRelay("folder")}
-                    className="cursor-pointer rounded-xl bg-primary px-3.5 text-xs font-medium text-on-primary disabled:opacity-50"
-                  >
-                    同步
-                  </button>
-                </div>
-              ) : (
-                <div className="flex flex-col gap-2">
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <button
+                      type="button"
+                      disabled={relayBusy || !relayFolder.trim()}
+                      onClick={() => void handleRunAdvancedRelay("folder")}
+                      className="cursor-pointer rounded-xl bg-primary px-3.5 text-xs font-medium text-on-primary disabled:opacity-50"
+                    >
+                      同步
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2">
                     <input
                       type="text"
                       value={relayDavUrl}
                       onChange={(e) => setRelayDavUrl(e.target.value)}
-                      placeholder="WebDAV 目录 URL"
-                      className="h-9 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none sm:col-span-2"
+                      placeholder="WebDAV 地址"
+                      className="h-9 rounded-xl bg-surface-container px-3 font-mono text-xs text-on-surface focus:outline-none"
                     />
-                    <input
-                      type="text"
-                      value={relayDavUser}
-                      onChange={(e) => setRelayDavUser(e.target.value)}
-                      placeholder="用户名"
-                      className="h-9 rounded-xl bg-surface-container-high px-3 text-xs text-on-surface focus:outline-none"
-                    />
-                    <input
-                      type="password"
-                      value={relayDavPass}
-                      onChange={(e) => setRelayDavPass(e.target.value)}
-                      placeholder="应用密码"
-                      className="h-9 rounded-xl bg-surface-container-high px-3 text-xs text-on-surface focus:outline-none"
-                    />
-                  </div>
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      disabled={relayBusy || !relayDavUrl.trim()}
-                      onClick={() => void handleRunAdvancedRelay("webdav")}
-                      className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary disabled:opacity-50"
-                    >
-                      使用 WebDAV 同步
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Mihon .tachibk 通用备份 */}
-            <div className="border-t border-outline-variant/40 pt-4">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <span className="flex items-center gap-1.5 text-xs font-medium text-on-surface">
-                  <ArchiveRestore className="h-3.5 w-3.5 text-primary" />
-                  Mihon .tachibk 离线备份
-                </span>
-                <div className="flex items-center gap-2">
-                  <input
-                    ref={tachibkInputRef}
-                    type="file"
-                    accept=".tachibk,.proto.gz,.gz"
-                    className="hidden"
-                    onChange={(e) => {
-                      const f = e.target.files?.[0];
-                      if (f) void handleImportTachibk(f);
-                      e.target.value = "";
-                    }}
-                  />
-                  <button
-                    type="button"
-                    disabled={backupBusy}
-                    onClick={() => tachibkInputRef.current?.click()}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
-                  >
-                    <Upload className="h-3.5 w-3.5" />
-                    导入 .tachibk
-                  </button>
-                  <button
-                    type="button"
-                    disabled={backupBusy}
-                    onClick={() => void handleExportTachibk()}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    导出 .tachibk
-                  </button>
-                </div>
-              </div>
-
-              {backupError && (
-                <div className="mb-2 rounded-xl bg-error-container/60 px-3 py-2 text-xs text-on-error-container">
-                  {backupError}
-                </div>
-              )}
-
-              {backupReport && (
-                <div className="flex flex-col gap-2 rounded-xl bg-surface-container p-3 text-xs">
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 text-on-surface">
-                    <span>
-                      作品 {backupReport.matched_works}/
-                      {backupReport.local_works_in_backup}
-                    </span>
-                    <span>进度 {backupReport.updated_chapters}</span>
-                    <span>译名 {backupReport.updated_translations}</span>
-                    <span>标记 {backupReport.imported_marks}</span>
-                    <span>分类 {backupReport.imported_categories}</span>
-                  </div>
-                  {backupReport.unmatched.length > 0 && (
-                    <div className="flex items-center justify-between text-[11px] text-error">
-                      <span>未匹配路径：{backupReport.unmatched.length}</span>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="text"
+                        value={relayDavUser}
+                        onChange={(e) => setRelayDavUser(e.target.value)}
+                        placeholder="用户名"
+                        className="h-9 rounded-xl bg-surface-container px-3 text-xs text-on-surface focus:outline-none"
+                      />
+                      <input
+                        type="password"
+                        value={relayDavPass}
+                        onChange={(e) => setRelayDavPass(e.target.value)}
+                        placeholder="密码"
+                        className="h-9 rounded-xl bg-surface-container px-3 text-xs text-on-surface focus:outline-none"
+                      />
+                    </div>
+                    <div className="flex justify-end">
                       <button
                         type="button"
-                        onClick={() =>
-                          void copyText(
-                            "backup-unmatched",
-                            backupReport.unmatched
-                              .map(
-                                (u) => `[${u.kind}] ${u.rel_path} (${u.reason})`,
-                              )
-                              .join("\n"),
-                          )
-                        }
-                        className="cursor-pointer text-primary hover:underline"
+                        disabled={relayBusy || !relayDavUrl.trim()}
+                        onClick={() => void handleRunAdvancedRelay("webdav")}
+                        className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary disabled:opacity-50"
                       >
-                        {copiedField === "backup-unmatched"
-                          ? "已复制"
-                          : "复制清单"}
+                        同步
                       </button>
                     </div>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {hasAnyPairedPhone && (
-              <div className="flex items-center justify-between border-t border-outline-variant/40 pt-3 text-xs text-on-surface-variant">
-                <span>配套 Android 端：Mihon Vienna</span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void openExternalUrl(COMPANION_LINKS.mihonViennaReleases)
-                  }
-                  className="flex cursor-pointer items-center gap-1 text-primary hover:underline"
-                >
-                  前往下载页
-                  <ExternalLink className="h-3 w-3" />
-                </button>
+                  </div>
+                )}
               </div>
-            )}
+            </div>
           </div>
-        )}
-      </section>
+        </div>
+      )}
     </div>
   );
 }

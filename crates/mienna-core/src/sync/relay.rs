@@ -81,7 +81,7 @@ impl Default for RelayConfig {
             webdav_username: String::new(),
             webdav_password: String::new(),
             client_id: format!("mienna-pc-{}", new_sync_uid()),
-            device_name: "Mienna PC".to_string(),
+            device_name: "Mienna".to_string(),
             last_sync_at: 0,
         }
     }

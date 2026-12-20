@@ -585,7 +585,7 @@ export function App() {
             className="flex w-full max-w-sm flex-col gap-4 rounded-2xl border border-outline-variant/70 bg-surface-container-high p-5 shadow-2xl"
           >
             <h3 className="text-sm font-semibold text-on-surface">
-              关闭 Mienna PC
+              关闭 Mienna
             </h3>
 
             <div className="flex flex-col gap-2">
