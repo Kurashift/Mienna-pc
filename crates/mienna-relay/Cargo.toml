@@ -3,7 +3,7 @@ name = "mienna-relay"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Lightweight zero-registration WAN sync relay for Mienna PC and Mihon Vienna"
+description = "Lightweight zero-registration WAN sync relay for Mienna and Mihon Vienna"
 
 [[bin]]
 name = "mienna-relay"

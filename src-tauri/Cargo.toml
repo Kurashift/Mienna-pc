@@ -1,11 +1,11 @@
 [package]
-name = "mienna-pc"
+name = "mienna"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [lib]
-name = "mienna_pc_lib"
+name = "mienna_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

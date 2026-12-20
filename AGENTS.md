@@ -1,6 +1,6 @@
-# Mienna PC 仓库工作约定
+# Mienna 仓库工作约定
 
-Mienna PC —— 基于 Tauri v2（Rust + Axum + SQLite）+ React/TypeScript 的 Windows 本地漫画/本子阅读器，Mihon Vienna 的桌面姊妹项目。
+Mienna —— 基于 Tauri v2（Rust + Axum + SQLite）+ React/TypeScript 的 Windows 本地漫画/本子阅读器，Mihon Vienna 的桌面姊妹项目。
 
 ## 设计基线与开发路线
 

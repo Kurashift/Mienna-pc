@@ -1,4 +1,4 @@
--- Mienna PC 迁移（v4）：对称双端同步 v2 + Mihon .tachibk 互通 + 离线错峰中转
+-- Mienna 迁移（v4）：对称双端同步 v2 + Mihon .tachibk 互通 + 离线错峰中转
 -- 1) works / chapters 补齐 notes、bookmark、custom_cover_hash 与变更时间戳
 -- 2) good_doujins / chapter_flags / collection_items 补齐 deleted_at 墓碑与 updated_at
 -- 3) 新增 reading_duration_buckets（按设备分桶 CRDT 累计阅读时长）与 reading_ledger（永久阅读记录）

@@ -8,6 +8,7 @@ pub mod random;
 pub mod reader;
 pub mod roots;
 pub mod sync;
+pub mod updater;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -36,6 +37,7 @@ use crate::{
     error::CoreResult,
     lan::{load_or_init_lan_settings, LanRuntime},
     scanner::{watcher::LibraryWatcher, ScanCoordinator},
+    updater::{load_updater_prefs, UpdaterRuntime},
 };
 
 pub struct AppState {
@@ -47,6 +49,7 @@ pub struct AppState {
     pub scanner: ScanCoordinator,
     pub watcher: LibraryWatcher,
     pub lan: Arc<LanRuntime>,
+    pub updater: Arc<UpdaterRuntime>,
 }
 
 #[derive(Debug, Clone)]
@@ -344,7 +347,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/transfer/push-to-peer",
             post(sync::push_chapter_to_peer_handler),
         )
-        .route("/lan/clients", get(lan::list_sync_clients_handler));
+        .route("/lan/clients", get(lan::list_sync_clients_handler))
+        // 端内版本检查与安装包下载（仅本机环回）
+        .route("/updater/state", get(updater::get_updater_state_handler))
+        .route("/updater/check", post(updater::check_updates_handler))
+        .route("/updater/prefs", patch(updater::patch_updater_prefs_handler))
+        .route("/updater/download", post(updater::start_download_handler))
+        .route(
+            "/updater/download/cancel",
+            post(updater::cancel_download_handler),
+        );
 
     Router::new()
         .nest("/api/v1", api_v1)
@@ -395,10 +407,13 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
     let local_addr = listener.local_addr()?;
     let base_url = format!("http://{}:{}", local_addr.ip(), local_addr.port());
 
-    let lan_settings = {
+    let (lan_settings, updater_prefs) = {
         let conn = db.get_conn()?;
         let _ = crate::library_ops::recover_pending_journals(&conn);
-        load_or_init_lan_settings(&conn)?
+        (
+            load_or_init_lan_settings(&conn)?,
+            load_updater_prefs(&conn)?,
+        )
     };
     let lan_auto_start = lan_settings.enabled;
     let lan_port = lan_settings.port;
@@ -406,10 +421,16 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
     let cache_dir = config
         .cache_dir
         .unwrap_or_else(|| default_cache_dir_for_db(&db));
+    let updates_dir = db
+        .path()
+        .parent()
+        .map(|p| p.join("updates"))
+        .unwrap_or_else(|| cache_dir.join("updates"));
     let thumb_cache = ThumbnailCache::new(&cache_dir)?;
     let scanner = ScanCoordinator::new();
     let watcher = LibraryWatcher::start(db.clone(), scanner.clone());
     let lan_runtime = Arc::new(LanRuntime::new(lan_settings));
+    let updater_runtime = Arc::new(UpdaterRuntime::new(updates_dir, updater_prefs));
 
     let state = Arc::new(AppState {
         db,
@@ -420,6 +441,7 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
         scanner,
         watcher,
         lan: lan_runtime,
+        updater: updater_runtime,
     });
     let app = build_router(Arc::clone(&state));
 
@@ -462,9 +484,12 @@ mod tests {
 
     fn make_test_state(dir: &std::path::Path) -> Arc<AppState> {
         let db = Database::open(dir.join("test.db")).expect("open db");
-        let lan_settings = {
+        let (lan_settings, updater_prefs) = {
             let conn = db.get_conn().expect("conn");
-            load_or_init_lan_settings(&conn).expect("lan settings")
+            (
+                load_or_init_lan_settings(&conn).expect("lan settings"),
+                load_updater_prefs(&conn).expect("updater prefs"),
+            )
         };
         let thumb_cache = ThumbnailCache::new(dir.join("cache")).expect("thumb cache");
         let scanner = ScanCoordinator::new();
@@ -478,6 +503,7 @@ mod tests {
             scanner,
             watcher,
             lan: Arc::new(LanRuntime::new(lan_settings)),
+            updater: Arc::new(UpdaterRuntime::new(dir.join("updates"), updater_prefs)),
         })
     }
 
@@ -522,7 +548,7 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json");
 
         assert_eq!(json["status"], "ok");
-        assert_eq!(json["service"], "mienna-pc");
+        assert_eq!(json["service"], "mienna");
         assert_eq!(json["database"]["connected"], true);
         assert_eq!(json["database"]["journal_mode"], "wal");
         assert_eq!(json["database"]["foreign_keys"], true);
@@ -793,5 +819,66 @@ mod tests {
         assert!(buf.contains("\"journal_mode\":\"wal\""));
 
         handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn updater_prefs_endpoint_persists_ignore_and_auto_check() {
+        let dir = tempdir().expect("create tempdir");
+        let state = make_test_state(dir.path());
+        let app = build_router(Arc::clone(&state));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/updater/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let initial: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(initial["current_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(initial["auto_check"], true);
+        assert!(initial["ignored_version"].is_null());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/updater/prefs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"auto_check":false,"ignored_version":"v0.1.5"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let updated: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(updated["auto_check"], false);
+        assert_eq!(updated["ignored_version"], "0.1.5");
+
+        // 清空忽略版本
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/api/v1/updater/prefs")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"ignored_version":""}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let cleared: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(cleared["ignored_version"].is_null());
     }
 }

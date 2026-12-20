@@ -1,4 +1,4 @@
--- Mienna PC 初始数据库结构（v1）
+-- Mienna 初始数据库结构（v1）
 -- 遵循 docs/architecture.md 第 7 节，从 P0 预埋同步字段与事务日志表。
 
 CREATE TABLE IF NOT EXISTS library_roots (

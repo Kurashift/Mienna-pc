@@ -58,7 +58,9 @@ import {
   SettingsView,
   type SettingsNavigationTarget,
 } from "./components/SettingsView";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { WorkDetailView } from "./components/WorkDetailView";
+import { useAppUpdater } from "./hooks/useAppUpdater";
 
 interface ReaderSession {
   chapterId: number;
@@ -171,6 +173,7 @@ export function App() {
   const [rememberCloseChoice, setRememberCloseChoice] = useState(false);
 
   const { shortcuts } = useShortcuts();
+  const updater = useAppUpdater(health.status === "ok");
 
   const bumpRefresh = useCallback(() => {
     setRefreshSignal((n) => n + 1);
@@ -668,6 +671,7 @@ export function App() {
         sourceMode={sourceMode}
         phoneConfigured={phoneConfigured}
         phoneDeviceName={phoneDeviceName}
+        hasUpdate={updater.hasUnignoredUpdate}
         onToggleSourceMode={() => {
           const next: LibrarySourceMode =
             sourceMode === "remote" ? "local" : "remote";
@@ -746,6 +750,7 @@ export function App() {
           <SettingsView
             roots={roots}
             health={health}
+            updater={updater}
             onRefreshHealth={() => void checkHealth()}
             onRootsChanged={() => {
               void loadRoots();
@@ -855,6 +860,19 @@ export function App() {
             </label>
           </div>
         </div>
+      )}
+
+      {/* 仅在非阅读态与非设置页显示克制浮层更新提示；阅读器内永不打扰 */}
+      {!readerSession && activeTab !== "settings" && (
+        <UpdateBanner
+          updater={updater}
+          onNotify={showNotice}
+          onOpenDetails={() => {
+            setSelectedWork(null);
+            setSettingsNav({ category: "about", token: Date.now() });
+            setActiveTab("settings");
+          }}
+        />
       )}
 
       {notice && (

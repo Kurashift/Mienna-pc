@@ -11,7 +11,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
- * Mienna PC ↔ 手机端 Mihon Vienna 增量双向同步客户端（基于 sync_uid / content_hash / updated_at）。
+ * Mienna ↔ 手机端 Mihon Vienna 增量双向同步客户端（基于 sync_uid / content_hash / updated_at）。
  */
 class MiennaSyncClient(
     private val client: OkHttpClient,

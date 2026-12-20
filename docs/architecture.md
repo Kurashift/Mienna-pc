@@ -1,6 +1,6 @@
-# Mienna PC — 架构与设计蓝图
+# Mienna — 架构与设计蓝图
 
-> 本文档为 Mienna PC（PC 端本地本子阅读器，Mihon Vienna 桌面姊妹项目）的完整架构与实施基线。
+> 本文档为 Mienna（PC 端本地本子阅读器，Mihon Vienna 桌面姊妹项目）的完整架构与实施基线。
 
 ## 1. 产品定位与核心原则
 
@@ -263,3 +263,11 @@ flowchart TD
 ### P3：局域网访问与手机 Mihon Vienna 原生联动
 - PC 端（已完成）：局域网安全配对（Bearer Token / 二维码扫码）、REST API、移动端适配 WebP 缩放图流、`/api/v1/sync/changes` 与 `/api/v1/sync/merge` 双向同步接口，以及 `integrations/mihon-lan-source/` 下的参考源码。
 - 手机端（已在 `d:\DATA\mihon` 分支 `feat/mienna-pc-lan-sync` 完成内置接入）：内置 `MiennaLanSource`（免外部插件 APK）、`MiennaSyncClient` 与 `MiennaSyncService`、`mienna://pair` 扫码深链接配对、`SettingsMiennaScreen` 设置与同步页，以及阅读器实时进度回写与页级进度/收藏/中文译名壳双向增量合并。
+
+---
+
+## 10. 应用更新机制（端内检查与安装）
+
+- **单源发布**：对接 GitHub Releases（自动跟随系统代理），使用语义化版本号（SemVer）比对当前构建版本与最新发布版本。
+- **端内流式下载**：直接在 Rust 核心层将安装包流式写入 `<data_dir>/updates/`（临时 `.part` 落盘，支持实时进度查询、取消下载与可选 `.sha256` 完整性校验，校验通过后原子重命名），就绪后由桌面壳拉起安装程序并安全退出当前进程。
+- **克制打扰策略**：支持启动静默检查、单次跳过（本次会话不再提醒）与永久忽略指定版本（持久化在 `app_settings`，后续更高版本发布时自动恢复提醒），阅读器全屏/阅读态下永不弹窗打扰。

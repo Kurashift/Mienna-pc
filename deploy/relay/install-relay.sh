@@ -93,7 +93,7 @@ else
     HOST_SHOW="${PUBLIC_HOST:-<你的服务器IP>}"
     echo ""
     echo "================================================================"
-    echo "部署完成！把下面这行地址直接复制进 Mienna PC / Mihon Vienna："
+    echo "部署完成！把下面这行地址直接复制进 Mienna / Mihon Vienna："
     echo ""
     echo "  https://${HOST_SHOW}:${PORT}#pin=${PIN}"
     echo ""

@@ -70,6 +70,39 @@ fn exit_app(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn install_downloaded_update(
+    app: tauri::AppHandle,
+    state: State<'_, BackendState>,
+) -> Result<(), String> {
+    let installer = state
+        .app_state
+        .updater
+        .ready_installer_path()
+        .ok_or_else(|| "尚未检测到已就绪的安装包".to_string())?;
+
+    #[cfg(target_os = "windows")]
+    {
+        // 通过 Windows ShellExecute（explorer）独立拉起安装包，自动适配 UAC 与普通用户安装模式
+        std::process::Command::new("explorer")
+            .arg(&installer)
+            .spawn()
+            .map_err(|e| format!("启动安装程序失败: {e}"))?;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        return Err(format!(
+            "请手动运行安装包：{}",
+            installer.display()
+        ));
+    }
+
+    state.shutdown();
+    app.exit(0);
+    Ok(())
+}
+
+#[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://") && !trimmed.starts_with("http://") {
@@ -290,6 +323,7 @@ pub fn run() {
             toggle_fullscreen,
             hide_to_tray,
             exit_app,
+            install_downloaded_update,
             reveal_in_explorer,
             open_external_url,
             export_chapter_page,

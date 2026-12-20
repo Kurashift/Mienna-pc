@@ -277,7 +277,7 @@ fn normalize_ts_ms(raw: i64) -> i64 {
     }
 }
 
-/// 将 Mihon 1-based `last_page_read` 转为 Mienna PC 0-based `read_page`。
+/// 将 Mihon 1-based `last_page_read` 转为 Mienna 0-based `read_page`。
 fn mihon_to_mienna_page(read: bool, last_page_read: i64, total_pages: i64) -> i64 {
     if read {
         let upper = if total_pages > 0 {
@@ -294,7 +294,7 @@ fn mihon_to_mienna_page(read: bool, last_page_read: i64, total_pages: i64) -> i6
     }
 }
 
-/// 将 Mienna PC 0-based `read_page` 转为 Mihon 1-based `last_page_read`。
+/// 将 Mienna 0-based `read_page` 转为 Mihon 1-based `last_page_read`。
 fn mienna_to_mihon_page(is_read: bool, read_page: i64, page_count: i64, last_read_at: Option<i64>) -> i64 {
     if is_read {
         return if page_count > 0 {
@@ -827,7 +827,7 @@ pub fn import_tachibk_bytes(
     Ok(report)
 }
 
-/// 将 Mienna PC 本地库全量状态导出为标准 Mihon Vienna `.tachibk`（gzip + Protobuf），可直接喂给手机恢复。
+/// 将 Mienna 本地库全量状态导出为标准 Mihon Vienna `.tachibk`（gzip + Protobuf），可直接喂给手机恢复。
 pub fn export_tachibk_bytes(
     conn: &Connection,
     thumb_cache: &ThumbnailCache,

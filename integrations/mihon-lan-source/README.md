@@ -1,6 +1,6 @@
-# Mienna PC 手机端 Mihon / Mihon Vienna 局域网联动扩展
+# Mienna 手机端 Mihon / Mihon Vienna 局域网联动扩展
 
-本目录提供与 Mienna PC 仓库解耦、可直接复制到 Android 端 Mihon / Mihon Vienna 扩展工程中编译的 Kotlin 源码：
+本目录提供与 Mienna 仓库解耦、可直接复制到 Android 端 Mihon / Mihon Vienna 扩展工程中编译的 Kotlin 源码：
 
 - `MiennaLanSource.kt`：实现 Mihon `HttpSource` + `ConfigurableSource`，支持：
   - 直接粘贴 `mienna://pair?...` 配对链接或手动填写电脑地址与 Bearer Token；
@@ -11,7 +11,7 @@
 
 ## 接入方式
 
-1. 在 Mienna PC「设置 → 局域网访问与手机 Mihon 联动」中开启局域网开关，扫码或复制 `mienna://pair?...` 链接；
+1. 在 Mienna「设置 → 局域网访问与手机 Mihon 联动」中开启局域网开关，扫码或复制 `mienna://pair?...` 链接；
 2. 将本目录 `src/` 下的两个 `.kt` 文件放入你的 Mihon Extension 模块或 Mihon Vienna 内置局域网源模块（需要 `tachiyomi:extensions-lib`、`okhttp3`、`kotlinx-serialization-json` 依赖）；
 3. 在手机端 Mihon 扩展设置中粘贴配对链接（或填写地址与 Bearer Token），刷新即可直连电脑书库。
 

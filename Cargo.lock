@@ -2502,8 +2502,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "mienna"
+version = "0.1.2"
+dependencies = [
+ "mienna-core",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-single-instance",
+ "tracing",
+ "tracing-appender",
+]
+
+[[package]]
 name = "mienna-core"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "axum",
  "blake3",
@@ -2545,23 +2560,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "mienna-pc"
-version = "0.1.0"
-dependencies = [
- "mienna-core",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-single-instance",
- "tracing",
- "tracing-appender",
-]
-
-[[package]]
 name = "mienna-relay"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "axum",
  "http-body-util",

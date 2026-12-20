@@ -151,7 +151,7 @@ pub async fn verify_pair_handler(
 
     Ok(Json(PairVerifyResponse {
         paired: true,
-        service: "mienna-pc",
+        service: "mienna",
         version: env!("CARGO_PKG_VERSION"),
         device_name: state.lan.settings().device_name,
     }))
@@ -161,7 +161,7 @@ pub async fn verify_pair_handler(
 pub async fn lan_health_handler(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "status": "ok",
-        "service": "mienna-pc",
+        "service": "mienna",
         "version": env!("CARGO_PKG_VERSION"),
         "device_name": state.lan.settings().device_name,
         "auth_required": true

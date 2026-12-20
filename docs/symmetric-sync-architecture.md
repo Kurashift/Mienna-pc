@@ -1,6 +1,6 @@
-# Mienna PC ↔ Mihon Vienna 对称双端与离线错峰同步架构设计
+# Mienna ↔ Mihon Vienna 对称双端与离线错峰同步架构设计
 
-> 本文档为 Mienna PC 与 Mihon Vienna 双向对称联动与全量数据互通的正式设计基线，按 **阶段 A → 阶段 B → 阶段 C** 顺序推进落地。
+> 本文档为 Mienna 与 Mihon Vienna 双向对称联动与全量数据互通的正式设计基线，按 **阶段 A → 阶段 B → 阶段 C** 顺序推进落地。
 
 ---
 
@@ -10,7 +10,7 @@
 | --- | --- |
 | **顶层拓扑** | **对称双端（Peer-to-Peer 双模）**：手机与电脑互为服务端与客户端。任意一端都可开启局域网共享给对面直接串流看，也可在两边都有本地库时执行双向状态合并，不写死主从角色。 |
 | **离线错峰机制** | **同步包与传输层彻底解耦**：默认在两台设备再次连到同一 Wi-Fi（或 Tailscale 等 `100.64.0.0/10` 组网）时自动/一键补同步；同时支持将同一份轻量同步包写入 **WebDAV / 共享同步目录**，实现两台设备不必同时在线的真正异步错峰同步。 |
-| **备份文件互通** | **原生兼容 Mihon `.tachibk`（gzip + Protobuf）**：Mienna PC 直接支持导入与导出 Mihon Vienna `.tachibk` 备份文件，实现冷备份、跨端搬家与本地特化数据复用。 |
+| **备份文件互通** | **原生兼容 Mihon `.tachibk`（gzip + Protobuf）**：Mienna 直接支持导入与导出 Mihon Vienna `.tachibk` 备份文件，实现冷备份、跨端搬家与本地特化数据复用。 |
 | **文件本体边界** | **按需串流 + 手动精选推拉**：App 内提供双向局域网串流，以及对选中单本/合集的手动推送/拉取离线；几百 GB 整库持续镜像交给外部工具（如 Syncthing），文件层级与归属由外部保持一致。 |
 | **身份匹配与纠错** | **确定性认领 + 清晰差异报告**：按 `sync_uid` → `content_hash` → 精确相对路径 `rel_path` 匹配，不做过度模糊猜测；匹配失败时直接输出清晰的「未匹配路径清单」（列出缺失/路径偏差的具体位置），方便用户核对目录层级。 |
 
@@ -24,13 +24,13 @@
    - `works`: `sync_uid`、`rel_path`、`translated_title`、`favorite`、`rating`、`notes`、`hidden_at`、`reading_mode`、`spread_offset`、`updated_at`、`deleted_at`
    - `chapters`: `sync_uid`、`work_sync_uid`、`rel_path`、`content_hash`、`translated_title`、`read_page`（统一 0-based）、`is_read`、`bookmark`、`last_read_at`、`marked_read_at`、`last_opened_at`、`updated_at`、`deleted_at`
 2. **好本子与标记 / 个人清单（带墓碑 LWW）**：
-   - 对应 Mihon `good_doujins` / `BackupMarks` / `PersonalListStore` 与 Mienna PC `good_doujins` / `chapter_flags`；
+   - 对应 Mihon `good_doujins` / `BackupMarks` / `PersonalListStore` 与 Mienna `good_doujins` / `chapter_flags`；
    - 每条记录携带 `(chapter_key, list_type / list_name, marked_at, deleted_at, updated_at)`，离线在一端取消标记后写入墓碑 `deleted_at`，同步后另一端准确移除，绝不“死灰复燃”。
 3. **阅读历史与累计阅读时长（分设备累加 CRDT）**：
    - 对齐 Mihon `BackupReadingLedger`（`record_key`、`work_key`、`read_at`、`read_duration`、`completed`、`hidden`、`location_aliases`）；
    - 每个设备维护自己的 `device_duration_ms[client_id]`，合并时对每个 `client_id` 取 `max`，总阅读时长为所有设备桶之和——两端离线各自看 20 分钟，合并后准确累计为 40 分钟，永不覆盖丢失。
 4. **书架分类与自定义合集**：
-   - Mihon `categories` / `mangas_categories` ↔ Mienna PC `collections` / `collection_items`，按稳定 `sync_uid`（或同名分类自动认领）同步名称、排序与作品归属（支持移除墓碑）。
+   - Mihon `categories` / `mangas_categories` ↔ Mienna `collections` / `collection_items`，按稳定 `sync_uid`（或同名分类自动认领）同步名称、排序与作品归属（支持移除墓碑）。
 5. **自定义封面图片（内容寻址去重）**：
    - 作品与篇目自定义封面按 SHA-256 哈希标识（`cover_hash`），元数据增量只传哈希与更新时间，仅当对端缺少该哈希时才按需传输 WebP 二进制字节（支持在 `.tachibk` 的 `BackupChapter.customCover` 与局域网/WebDAV 同步包间无损转换）。
 
@@ -50,7 +50,7 @@
 
 ```mermaid
 flowchart LR
-    subgraph PC["Mienna PC (Rust Core)"]
+    subgraph PC["Mienna (Rust Core)"]
         PC_DB[("SQLite + 变更日志")]
         PC_ENG["Sync v2 合并引擎 + .tachibk 编解码"]
         PC_SRV["Axum 局域网服务 (可选)"]
@@ -93,21 +93,21 @@ flowchart LR
 ## 4. 分阶段实施路线（A → B → C）
 
 ### 阶段 A：全量状态同步 v2 + `.tachibk` 通用互通 + 离线错峰中转
-1. **Mienna PC 支持 `.tachibk` 导入与导出**
+1. **Mienna 支持 `.tachibk` 导入与导出**
    - 用 Rust（`prost` + `flate2`）解析与生成 Mihon Vienna `.tachibk`（对应 `Backup` / `BackupManga` / `BackupChapter` / `BackupCategory` / `BackupHistory` / `BackupMarks` / `BackupReadingLedger`）；
    - 导入本地作品数据时按精确路径对齐本地库，写入进度、已读、中文译名、好本子、标记、分类、书签、自定义封面、阅读历史与累计时长，并弹出清晰的路径未匹配清单；
-   - 支持把 Mienna PC 本地库数据导出为标准 `.tachibk`，可直接喂给手机 Mihon Vienna 恢复。
+   - 支持把 Mienna 本地库数据导出为标准 `.tachibk`，可直接喂给手机 Mihon Vienna 恢复。
 2. **双端数据库补齐同步元数据与墓碑**
    - 补齐 `notes`、`bookmark`、`good_doujins` / `chapter_flags` 墓碑、分设备阅读时长表与 `cover_hash`；
-   - 升级 `/api/v1/sync/merge` 到 **v2**，双端（Mienna PC + Mihon Vienna）支持全量个人数据增量合并与未匹配路径报告。
+   - 升级 `/api/v1/sync/merge` 到 **v2**，双端（Mienna + Mihon Vienna）支持全量个人数据增量合并与未匹配路径报告。
 3. **离线错峰传输层（WebDAV + 共享同步目录）**
    - 复用同一套 v2 增量包结构，在 PC 与手机设置页新增「异步同步中转（WebDAV / 本地共享目录）」配置，实现设备完全不同时在线也能错峰合并。
 
 ### 阶段 B：手机端对称服务化（手机主库 → 电脑直接串流阅读）
 1. **Mihon Vienna 内置轻量局域网 HTTP 服务**
    - 新增「局域网共享」开关（带 Android 前台保活通知、Bearer Token 鉴权、二维码 `mienna-phone://pair?...` 与自动内网 IP 探测）；
-   - 暴露与 Mienna PC 对称的只读浏览 + 实时写回端点（`/api/v1/works`、`chapters`、`pages`、`covers`、`progress`、`good-doujin`、`flag`、`sync/merge`）。
-2. **Mienna PC 增加「连接手机主库」模式**
+   - 暴露与 Mienna 对称的只读浏览 + 实时写回端点（`/api/v1/works`、`chapters`、`pages`、`covers`、`progress`、`good-doujin`、`flag`、`sync/merge`）。
+2. **Mienna 增加「连接手机主库」模式**
    - 支持扫码/填地址配对手机，在书架顶栏切换「本机库 / 手机 Mihon 库」；
    - 电脑端直接享受横竖图智能跨页、键鼠快捷键、裁白边与画质缩放，阅读进度、好本子、标记、译名实时写回手机 SQLite。
 

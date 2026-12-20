@@ -10,7 +10,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/mienna-relay ./crates/mienna-relay
 
 # 仅保留 mienna-relay 作为构建成员，避免拉取桌面端依赖
-RUN printf '[workspace]\nresolver = "2"\nmembers = ["crates/mienna-relay"]\n\n[workspace.package]\nversion = "0.1.0"\nedition = "2021"\nlicense = "MIT"\n' > Cargo.toml \
+RUN printf '[workspace]\nresolver = "2"\nmembers = ["crates/mienna-relay"]\n\n[workspace.package]\nversion = "0.1.2"\nedition = "2021"\nlicense = "MIT"\n' > Cargo.toml \
     && cargo build --release --package mienna-relay
 
 FROM alpine:3.21
