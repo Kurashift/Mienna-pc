@@ -37,6 +37,7 @@ impl BackendState {
     fn shutdown(&self) {
         if let Ok(mut guard) = self.server.lock() {
             if let Some(mut handle) = guard.take() {
+                tauri::async_runtime::block_on(self.app_state.sync.flush_before_shutdown());
                 handle.shutdown();
             }
         }

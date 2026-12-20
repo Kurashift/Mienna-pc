@@ -23,9 +23,12 @@ use crate::{
     sync::{
         self,
         relay::{
-            load_relay_config, run_cloud_relay_sync, run_folder_relay_sync, run_webdav_relay_sync,
-            save_relay_config, RelayConfig, RelayConfigUpdateRequest, RelayMode, RelaySyncReport,
+            delete_cloud_room_device, list_cloud_room_devices, list_safety_snapshots_in_dir,
+            load_relay_config, restore_safety_snapshot_from_dir, safety_snapshots_dir_for_db,
+            save_relay_config, CloudRoomDeviceInfo, RelayConfig, RelayConfigUpdateRequest,
+            RelaySyncReport, SafetySnapshotItem,
         },
+        scheduler::SyncStatusSnapshot,
         SyncChangesResponse, SyncMergeRequest, SyncMergeResponse,
     },
 };
@@ -193,44 +196,79 @@ pub async fn update_relay_config_handler(
         Ok::<_, CoreError>(cfg)
     })
     .await??;
+    state.sync.refresh_from_config(&updated);
     Ok(Json(updated))
 }
 
 pub async fn run_relay_sync_handler(
     State(state): State<Arc<AppState>>,
 ) -> CoreResult<Json<RelaySyncReport>> {
+    let report = state.sync.run_sync_now("manual").await?;
+    Ok(Json(report))
+}
+
+pub async fn check_relay_sync_handler(
+    State(state): State<Arc<AppState>>,
+) -> CoreResult<Json<RelaySyncReport>> {
+    let report = state.sync.run_sync_now("heartbeat").await?;
+    Ok(Json(report))
+}
+
+pub async fn get_relay_status_handler(
+    State(state): State<Arc<AppState>>,
+) -> CoreResult<Json<SyncStatusSnapshot>> {
+    Ok(Json(state.sync.status()))
+}
+
+pub async fn list_cloud_room_devices_handler(
+    State(state): State<Arc<AppState>>,
+) -> CoreResult<Json<Vec<CloudRoomDeviceInfo>>> {
     let db = state.db.clone();
-    let mut cfg = tokio::task::spawn_blocking(move || {
+    let cfg = tokio::task::spawn_blocking(move || {
         let conn = db.get_conn()?;
         load_relay_config(&conn)
     })
     .await??;
+    let items = list_cloud_room_devices(state.db.clone(), &cfg).await?;
+    Ok(Json(items))
+}
 
-    match cfg.mode {
-        RelayMode::Off => Err(CoreError::InvalidInput(
-            "云同步与离线中转当前处于关闭状态".to_string(),
-        )),
-        RelayMode::Cloud => {
-            let report =
-                run_cloud_relay_sync(state.db.clone(), state.thumb_cache.clone(), cfg).await?;
-            Ok(Json(report))
-        }
-        RelayMode::Folder => {
-            let db = state.db.clone();
-            let cache = state.thumb_cache.clone();
-            let report = tokio::task::spawn_blocking(move || {
-                let mut conn = db.get_conn()?;
-                run_folder_relay_sync(&mut conn, &cache, &mut cfg)
-            })
-            .await??;
-            Ok(Json(report))
-        }
-        RelayMode::Webdav => {
-            let report =
-                run_webdav_relay_sync(state.db.clone(), state.thumb_cache.clone(), cfg).await?;
-            Ok(Json(report))
-        }
-    }
+pub async fn delete_cloud_room_device_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(filename): AxumPath<String>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let db = state.db.clone();
+    let cfg = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        load_relay_config(&conn)
+    })
+    .await??;
+    let deleted = delete_cloud_room_device(&cfg, &filename).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
+}
+
+pub async fn list_safety_snapshots_handler(
+    State(state): State<Arc<AppState>>,
+) -> CoreResult<Json<Vec<SafetySnapshotItem>>> {
+    let dir = safety_snapshots_dir_for_db(state.db.path());
+    let items = tokio::task::spawn_blocking(move || list_safety_snapshots_in_dir(&dir)).await??;
+    Ok(Json(items))
+}
+
+pub async fn restore_safety_snapshot_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(filename): AxumPath<String>,
+) -> CoreResult<Json<TachibkImportReport>> {
+    let db = state.db.clone();
+    let cache = state.thumb_cache.clone();
+    let dir = safety_snapshots_dir_for_db(db.path());
+    let report = tokio::task::spawn_blocking(move || {
+        let mut conn = db.get_conn()?;
+        restore_safety_snapshot_from_dir(&mut conn, &cache, &dir, &filename)
+    })
+    .await??;
+    state.sync.mark_dirty();
+    Ok(Json(report))
 }
 
 // ============================================================

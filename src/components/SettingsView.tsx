@@ -30,11 +30,14 @@ import {
   createRoot,
   deleteRoot,
   exportTachibkDownload,
+  fetchSafetySnapshots,
   importTachibkFile,
   pickFolderDialog,
+  restoreSafetySnapshot,
   triggerScan,
   updateRoot,
   type LibraryRootItem,
+  type SafetySnapshotItem,
   type TachibkImportReport,
 } from "../api/client";
 import {
@@ -150,13 +153,43 @@ export function SettingsView({
   } | null>(null);
   const [closeBehavior, setCloseBehavior] = useCloseBehavior();
 
-  // 数据与存储：.tachibk 备份与恢复
+  // 数据与存储：.tachibk 备份与恢复 + 同步前自动安全快照
   const tachibkInputRef = useRef<HTMLInputElement | null>(null);
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupError, setBackupError] = useState<string | null>(null);
   const [backupReport, setBackupReport] = useState<TachibkImportReport | null>(
     null,
   );
+  const [safetySnapshots, setSafetySnapshots] = useState<SafetySnapshotItem[]>(
+    [],
+  );
+  const [restoringSnapshot, setRestoringSnapshot] = useState<string | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (category === "data" && dataSubPage === "backup") {
+      void fetchSafetySnapshots()
+        .then((items) => setSafetySnapshots(items))
+        .catch(() => {});
+    }
+  }, [category, dataSubPage]);
+
+  const handleRestoreSafetySnapshot = async (filename: string) => {
+    setRestoringSnapshot(filename);
+    setBackupError(null);
+    setBackupReport(null);
+    try {
+      const report = await restoreSafetySnapshot(filename);
+      setBackupReport(report);
+      onRootsChanged();
+      onNotify("已从同步前自动快照还原");
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRestoringSnapshot(null);
+    }
+  };
 
   // 快捷键录制模式：捕获阶段拦截
   useEffect(() => {
@@ -823,6 +856,51 @@ export function SettingsView({
                   </div>
                 )}
               </section>
+
+              {safetySnapshots.length > 0 && (
+                <section className="flex flex-col gap-3 rounded-2xl bg-surface-container-low p-5">
+                  <div className="text-xs font-medium text-primary">
+                    同步前自动安全快照
+                  </div>
+                  <div className="flex flex-col divide-y divide-outline-variant/40 rounded-xl bg-surface-container px-3.5">
+                    {safetySnapshots.map((snap) => (
+                      <div
+                        key={snap.filename}
+                        className="flex items-center justify-between gap-3 py-2.5 text-xs"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate font-mono text-on-surface">
+                            {new Date(snap.created_at).toLocaleString("zh-CN", {
+                              month: "2-digit",
+                              day: "2-digit",
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                          </div>
+                          <div className="text-[11px] text-on-surface-variant">
+                            {(snap.size_bytes / 1024).toFixed(0)} KB
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={
+                            backupBusy || restoringSnapshot === snap.filename
+                          }
+                          onClick={() =>
+                            void handleRestoreSafetySnapshot(snap.filename)
+                          }
+                          className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-3.5 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                          {restoringSnapshot === snap.filename
+                            ? "还原中…"
+                            : "还原"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
             </div>
           )}
 

@@ -601,7 +601,7 @@ pub fn import_translations(
 
         if let Some(wid) = matched_work {
             tx.execute(
-                "UPDATE works SET translated_title = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE works SET translated_title = ?1, title_updated_at = ?2, updated_at = ?2 WHERE id = ?3",
                 params![translated, now, wid],
             )?;
             report.matched_works += 1;

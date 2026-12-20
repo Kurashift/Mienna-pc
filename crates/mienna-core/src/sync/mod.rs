@@ -1,6 +1,25 @@
 pub mod relay;
+pub mod scheduler;
 
 use std::collections::HashMap;
+
+/// 允许的最大时钟超前容差（5 分钟）：超过此阈值的远端未来时间戳将被钳位到当前时间，避免错误时钟锁死 LWW。
+pub const MAX_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
+
+/// 钳位异常超前时间戳（保留 0 或负值原样，仅压平明显超前的未来时间）。
+#[inline]
+pub fn clamp_remote_ts(ts: i64, now: i64) -> i64 {
+    if ts > now.saturating_add(MAX_FUTURE_SKEW_MS) {
+        now
+    } else {
+        ts
+    }
+}
+
+#[inline]
+fn clamp_opt_remote_ts(ts: Option<i64>, now: i64) -> Option<i64> {
+    ts.map(|v| clamp_remote_ts(v, now))
+}
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -86,6 +105,14 @@ pub struct WorkSyncRecord {
     pub custom_cover_hash: Option<String>,
     #[serde(default)]
     pub custom_cover_updated_at: i64,
+    #[serde(default)]
+    pub title_updated_at: i64,
+    #[serde(default)]
+    pub favorite_updated_at: i64,
+    #[serde(default)]
+    pub notes_updated_at: i64,
+    #[serde(default)]
+    pub reader_prefs_updated_at: i64,
     pub updated_at: i64,
     pub deleted_at: Option<i64>,
 }
@@ -308,6 +335,14 @@ pub struct IncomingWorkSync {
     pub custom_cover_hash: Option<String>,
     #[serde(default)]
     pub custom_cover_updated_at: Option<i64>,
+    #[serde(default)]
+    pub title_updated_at: Option<i64>,
+    #[serde(default)]
+    pub favorite_updated_at: Option<i64>,
+    #[serde(default)]
+    pub notes_updated_at: Option<i64>,
+    #[serde(default)]
+    pub reader_prefs_updated_at: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -428,6 +463,7 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
         "SELECT sync_uid, rel_path, original_title, translated_title,
                 favorite, rating, notes, reading_mode, spread_offset,
                 hidden_at, hidden_updated_at, custom_cover_hash, custom_cover_updated_at,
+                title_updated_at, favorite_updated_at, notes_updated_at, reader_prefs_updated_at,
                 updated_at, deleted_at
          FROM works
          WHERE updated_at > ?1
@@ -449,8 +485,12 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 hidden_updated_at: r.get(10)?,
                 custom_cover_hash: r.get(11)?,
                 custom_cover_updated_at: r.get(12)?,
-                updated_at: r.get(13)?,
-                deleted_at: r.get(14)?,
+                title_updated_at: r.get(13)?,
+                favorite_updated_at: r.get(14)?,
+                notes_updated_at: r.get(15)?,
+                reader_prefs_updated_at: r.get(16)?,
+                updated_at: r.get(17)?,
+                deleted_at: r.get(18)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -825,6 +865,10 @@ pub fn merge_sync_changes(
             local_hidden_updated,
             local_cover_hash,
             local_cover_updated,
+            local_title_updated,
+            local_fav_updated,
+            local_notes_updated,
+            local_prefs_updated,
             local_updated,
         ): (
             Option<String>,
@@ -838,9 +882,15 @@ pub fn merge_sync_changes(
             Option<String>,
             i64,
             i64,
+            i64,
+            i64,
+            i64,
+            i64,
         ) = tx.query_row(
             "SELECT translated_title, favorite, rating, notes, reading_mode, spread_offset,
-                    hidden_at, hidden_updated_at, custom_cover_hash, custom_cover_updated_at, updated_at
+                    hidden_at, hidden_updated_at, custom_cover_hash, custom_cover_updated_at,
+                    title_updated_at, favorite_updated_at, notes_updated_at, reader_prefs_updated_at,
+                    updated_at
              FROM works WHERE id = ?1",
             [work_id],
             |r| {
@@ -856,14 +906,65 @@ pub fn merge_sync_changes(
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    r.get(11)?,
+                    r.get(12)?,
+                    r.get(13)?,
+                    r.get(14)?,
                 ))
             },
         )?;
 
-        let remote_newer = inc.updated_at > local_updated;
+        // 对异常超前时间戳做钳位，并按字段独立时间戳比较（旧版客户端无字段时间戳时回退到行级 updated_at）
+        let remote_row_ts = clamp_remote_ts(inc.updated_at, now);
+        let remote_title_ts = clamp_remote_ts(
+            inc.title_updated_at.filter(|v| *v > 0).unwrap_or(remote_row_ts),
+            now,
+        );
+        let remote_fav_ts = clamp_remote_ts(
+            inc.favorite_updated_at
+                .filter(|v| *v > 0)
+                .unwrap_or(remote_row_ts),
+            now,
+        );
+        let remote_notes_ts = clamp_remote_ts(
+            inc.notes_updated_at.filter(|v| *v > 0).unwrap_or(remote_row_ts),
+            now,
+        );
+        let remote_prefs_ts = clamp_remote_ts(
+            inc.reader_prefs_updated_at
+                .filter(|v| *v > 0)
+                .unwrap_or(remote_row_ts),
+            now,
+        );
+
+        let eff_local_title_ts = if local_title_updated > 0 {
+            local_title_updated
+        } else {
+            local_updated
+        };
+        let eff_local_fav_ts = if local_fav_updated > 0 {
+            local_fav_updated
+        } else {
+            local_updated
+        };
+        let eff_local_notes_ts = if local_notes_updated > 0 {
+            local_notes_updated
+        } else {
+            local_updated
+        };
+        let eff_local_prefs_ts = if local_prefs_updated > 0 {
+            local_prefs_updated
+        } else {
+            local_updated
+        };
+
+        let title_remote_newer = remote_title_ts > eff_local_title_ts;
+        let fav_remote_newer = remote_fav_ts > eff_local_fav_ts;
+        let notes_remote_newer = remote_notes_ts > eff_local_notes_ts;
+        let prefs_remote_newer = remote_prefs_ts > eff_local_prefs_ts;
         let mut changed = false;
 
-        let merged_trans = match (
+        let (merged_trans, merged_title_ts) = match (
             local_trans.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             inc.translated_title
                 .as_deref()
@@ -872,75 +973,79 @@ pub fn merge_sync_changes(
         ) {
             (None, Some(rt)) => {
                 changed = true;
-                Some(rt.to_string())
+                (Some(rt.to_string()), eff_local_title_ts.max(remote_title_ts))
             }
-            (Some(lt), Some(rt)) if remote_newer && lt != rt => {
+            (Some(lt), Some(rt)) if title_remote_newer && lt != rt => {
                 changed = true;
-                Some(rt.to_string())
+                (Some(rt.to_string()), remote_title_ts)
             }
-            _ => local_trans,
+            _ => (local_trans, eff_local_title_ts),
         };
 
-        let merged_fav = match inc.favorite {
-            Some(rf) if remote_newer && rf != local_fav => {
+        let (merged_fav, merged_fav_ts) = match inc.favorite {
+            Some(rf) if fav_remote_newer && rf != local_fav => {
                 changed = true;
-                rf
+                (rf, remote_fav_ts)
             }
-            _ => local_fav,
+            _ => (local_fav, eff_local_fav_ts),
         };
 
+        let mut next_prefs_ts = eff_local_prefs_ts;
         let merged_rating = match inc.rating {
-            Some(rr) if (0.5..=5.0).contains(&rr) && (local_rating.is_none() || remote_newer) => {
+            Some(rr) if (0.5..=5.0).contains(&rr) && (local_rating.is_none() || prefs_remote_newer) => {
                 let snapped = (rr * 2.0).round() / 2.0;
                 if local_rating != Some(snapped) {
                     changed = true;
+                    next_prefs_ts = next_prefs_ts.max(remote_prefs_ts);
                 }
                 Some(snapped)
             }
             _ => local_rating,
         };
 
-        let merged_notes = match inc.notes.as_deref().map(str::trim) {
-            Some(rn) if !rn.is_empty() && (local_notes.trim().is_empty() || remote_newer) => {
+        let (merged_notes, merged_notes_ts) = match inc.notes.as_deref().map(str::trim) {
+            Some(rn) if !rn.is_empty() && (local_notes.trim().is_empty() || notes_remote_newer) => {
                 if rn != local_notes {
                     changed = true;
                 }
-                rn.to_string()
+                (rn.to_string(), eff_local_notes_ts.max(remote_notes_ts))
             }
-            Some("") if remote_newer && !local_notes.is_empty() => {
+            Some("") if notes_remote_newer && !local_notes.is_empty() => {
                 changed = true;
-                String::new()
+                (String::new(), remote_notes_ts)
             }
-            _ => local_notes,
+            _ => (local_notes, eff_local_notes_ts),
         };
 
         let merged_mode = match inc.reading_mode.as_deref() {
             Some(m)
-                if remote_newer
+                if prefs_remote_newer
                     && matches!(m, "smart_spread" | "single" | "webtoon")
                     && m != local_mode =>
             {
                 changed = true;
+                next_prefs_ts = next_prefs_ts.max(remote_prefs_ts);
                 m.to_string()
             }
             _ => local_mode,
         };
 
         let merged_offset = match inc.spread_offset {
-            Some(o) if remote_newer => {
+            Some(o) if prefs_remote_newer => {
                 let clamped = if o <= 0 { 0 } else { 1 };
                 if clamped != local_offset {
                     changed = true;
+                    next_prefs_ts = next_prefs_ts.max(remote_prefs_ts);
                 }
                 clamped
             }
             _ => local_offset,
         };
 
-        let (merged_hidden_at, merged_hidden_updated) = match inc.hidden_updated_at {
+        let (merged_hidden_at, merged_hidden_updated) = match inc.hidden_updated_at.map(|v| clamp_remote_ts(v, now)) {
             Some(rts) if rts > local_hidden_updated && inc.hidden_at != local_hidden_at => {
                 changed = true;
-                (inc.hidden_at, rts)
+                (clamp_opt_remote_ts(inc.hidden_at, now), rts)
             }
             _ => (local_hidden_at, local_hidden_updated),
         };
@@ -950,7 +1055,7 @@ pub fn merge_sync_changes(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty()),
-            inc.custom_cover_updated_at.unwrap_or(0),
+            clamp_remote_ts(inc.custom_cover_updated_at.unwrap_or(0), now),
         ) {
             (Some(rh), rts)
                 if rts > local_cover_updated && local_cover_hash.as_deref() != Some(rh) =>
@@ -962,7 +1067,13 @@ pub fn merge_sync_changes(
         };
 
         if changed {
-            let new_ts = local_updated.max(inc.updated_at).max(now);
+            let new_ts = local_updated
+                .max(merged_title_ts)
+                .max(merged_fav_ts)
+                .max(merged_notes_ts)
+                .max(next_prefs_ts)
+                .max(merged_hidden_updated)
+                .max(merged_cover_updated);
             tx.execute(
                 "UPDATE works
                  SET translated_title = ?1,
@@ -975,8 +1086,12 @@ pub fn merge_sync_changes(
                      hidden_updated_at = ?8,
                      custom_cover_hash = ?9,
                      custom_cover_updated_at = ?10,
-                     updated_at = ?11
-                 WHERE id = ?12",
+                     title_updated_at = ?11,
+                     favorite_updated_at = ?12,
+                     notes_updated_at = ?13,
+                     reader_prefs_updated_at = ?14,
+                     updated_at = ?15
+                 WHERE id = ?16",
                 params![
                     merged_trans,
                     i64::from(merged_fav),
@@ -988,6 +1103,10 @@ pub fn merge_sync_changes(
                     merged_hidden_updated,
                     merged_cover_hash,
                     merged_cover_updated,
+                    merged_title_ts,
+                    merged_fav_ts,
+                    merged_notes_ts,
+                    next_prefs_ts,
                     new_ts,
                     work_id
                 ],
@@ -1069,7 +1188,8 @@ pub fn merge_sync_changes(
             },
         )?;
 
-        let remote_newer = inc.updated_at > local_updated;
+        let remote_updated = clamp_remote_ts(inc.updated_at, now);
+        let remote_newer = remote_updated > local_updated;
         let mut changed = false;
 
         let merged_trans = match (
@@ -1181,7 +1301,7 @@ pub fn merge_sync_changes(
         }
 
         if changed {
-            let new_ts = local_updated.max(inc.updated_at).max(now);
+            let new_ts = local_updated.max(remote_updated);
             tx.execute(
                 "UPDATE chapters
                  SET translated_title = ?1,
@@ -2147,5 +2267,111 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cool_count, 1);
+    }
+
+    #[test]
+    fn field_level_work_timestamps_and_future_clock_clamp_prevent_overwrite() {
+        let tmp = tempdir().unwrap();
+        let db = crate::db::Database::open(tmp.path().join("field_sync.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+        let t0 = now - 60_000;
+        let t1 = now - 20_000;
+        let t2 = now - 10_000;
+        let w_uid = new_sync_uid();
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at) VALUES ('D:/M', 'M', 1, ?1, ?1)",
+            [t0],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, translated_title, favorite, title_updated_at, favorite_updated_at, notes_updated_at, reader_prefs_updated_at, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistA', 0, 'ArtistA', '电脑新译名', 0, ?3, ?4, ?4, ?4, ?4, ?3)",
+            params![w_uid, rid, t1, t0],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+
+        // 手机在 t2（比 t1 晚）只改了收藏 favorite=true，译名仍停留在旧值且 title_updated_at=t0
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone-1".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                works: vec![IncomingWorkSync {
+                    sync_uid: Some(w_uid.clone()),
+                    rel_path: Some("ArtistA".to_string()),
+                    translated_title: Some("旧译名".to_string()),
+                    favorite: Some(true),
+                    title_updated_at: Some(t0),
+                    favorite_updated_at: Some(t2),
+                    updated_at: t2,
+                    ..Default::default()
+                }],
+                chapters: vec![],
+                marks: vec![],
+                collections: vec![],
+                collection_items: vec![],
+                durations: vec![],
+                personal_lists: vec![],
+                personal_list_items: vec![],
+                ledger_records: vec![],
+                random_cooldowns: vec![],
+            },
+        )
+        .unwrap();
+
+        let (trans, fav, updated_at): (Option<String>, i64, i64) = conn
+            .query_row(
+                "SELECT translated_title, favorite, updated_at FROM works WHERE id = ?1",
+                [wid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        // 收藏更新为 true，但电脑的新译名必须保留不被旧译名覆盖！
+        assert_eq!(trans.as_deref(), Some("电脑新译名"));
+        assert_eq!(fav, 1);
+        assert_eq!(updated_at, t2);
+
+        // 未来 1 年的恶意/错乱时间戳必须被钳位到当前时间附近，不能锁死后续更新
+        let far_future = now + 365 * 24 * 3600 * 1000i64;
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "broken-clock".to_string(),
+                device_name: "Broken".to_string(),
+                since: 0,
+                works: vec![IncomingWorkSync {
+                    sync_uid: Some(w_uid),
+                    rel_path: Some("ArtistA".to_string()),
+                    notes: Some("错乱时钟备注".to_string()),
+                    notes_updated_at: Some(far_future),
+                    updated_at: far_future,
+                    ..Default::default()
+                }],
+                chapters: vec![],
+                marks: vec![],
+                collections: vec![],
+                collection_items: vec![],
+                durations: vec![],
+                personal_lists: vec![],
+                personal_list_items: vec![],
+                ledger_records: vec![],
+                random_cooldowns: vec![],
+            },
+        )
+        .unwrap();
+
+        let notes_ts: i64 = conn
+            .query_row(
+                "SELECT notes_updated_at FROM works WHERE id = ?1",
+                [wid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(notes_ts <= now_unix_ms() + 1000, "future timestamp must be clamped");
     }
 }

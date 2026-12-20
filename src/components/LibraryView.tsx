@@ -79,7 +79,7 @@ export interface ShelfFilterState {
 }
 
 export interface SyncIndicatorState {
-  status: "off" | "active" | "syncing";
+  status: "off" | "active" | "syncing" | "pending" | "error";
   label: string;
 }
 
@@ -722,6 +722,20 @@ export function LibraryView({
                   <>
                     <span className="absolute inset-0 animate-ping rounded-full bg-primary/25" />
                     <RefreshCw className="relative h-3.5 w-3.5 animate-spin text-primary" />
+                  </>
+                ) : syncIndicator.status === "error" ? (
+                  <>
+                    <Cloud className="h-3.5 w-3.5 text-error" />
+                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
+                      <span className="relative h-1.5 w-1.5 rounded-full bg-error" />
+                    </span>
+                  </>
+                ) : syncIndicator.status === "pending" ? (
+                  <>
+                    <Cloud className="h-3.5 w-3.5 text-on-surface-variant" />
+                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
+                      <span className="relative h-1.5 w-1.5 rounded-full bg-secondary" />
+                    </span>
                   </>
                 ) : (
                   <>

@@ -1381,6 +1381,16 @@ export interface RelayConfig {
   client_id: string;
   device_name: string;
   last_sync_at: number;
+  last_uploaded_sha256?: string;
+  local_dirty?: boolean;
+  last_error_code?: string | null;
+  last_error_message?: string | null;
+  last_error_at?: number | null;
+}
+
+export interface SkippedPeerError {
+  filename: string;
+  reason: string;
 }
 
 export interface UnmatchedSyncItem {
@@ -1394,6 +1404,12 @@ export interface RelaySyncReport {
   mode: RelayMode;
   synced_at: number;
   peers_merged: number;
+  skipped_unchanged_peers?: number;
+  skipped_upload?: boolean;
+  partial_failure?: boolean;
+  skipped_peers?: SkippedPeerError[];
+  clock_skew_ms?: number | null;
+  safety_snapshot_path?: string | null;
   applied_works: number;
   applied_chapters: number;
   applied_marks: number;
@@ -1405,6 +1421,35 @@ export interface RelaySyncReport {
   uploaded_covers: number;
   downloaded_covers: number;
   unmatched_details: UnmatchedSyncItem[];
+}
+
+export interface SyncStatusSnapshot {
+  mode: RelayMode;
+  configured: boolean;
+  syncing: boolean;
+  dirty: boolean;
+  last_sync_at: number;
+  last_error_code: string | null;
+  last_error_message: string | null;
+  last_error_at: number | null;
+  next_retry_at: number | null;
+  applied_revision: number;
+}
+
+export interface CloudRoomDeviceInfo {
+  filename: string;
+  size: number;
+  updated_at: number;
+  sha256: string;
+  is_self: boolean;
+  device_name: string | null;
+  last_consumed_at: number | null;
+}
+
+export interface SafetySnapshotItem {
+  filename: string;
+  size_bytes: number;
+  created_at: number;
 }
 
 export async function importTachibkFile(
@@ -1474,6 +1519,36 @@ export async function updateRelayConfig(payload: {
 
 let manualRelaySyncCount = 0;
 
+export function fetchRelayStatus(): Promise<SyncStatusSnapshot> {
+  return apiRequest<SyncStatusSnapshot>("/api/v1/sync/relay/status");
+}
+
+export function fetchCloudRoomDevices(): Promise<CloudRoomDeviceInfo[]> {
+  return apiRequest<CloudRoomDeviceInfo[]>("/api/v1/sync/relay/devices");
+}
+
+export function deleteCloudRoomDevice(
+  filename: string,
+): Promise<{ ok: boolean; deleted: boolean }> {
+  return apiRequest<{ ok: boolean; deleted: boolean }>(
+    `/api/v1/sync/relay/devices/${encodeURIComponent(filename)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function fetchSafetySnapshots(): Promise<SafetySnapshotItem[]> {
+  return apiRequest<SafetySnapshotItem[]>("/api/v1/sync/snapshots");
+}
+
+export function restoreSafetySnapshot(
+  filename: string,
+): Promise<TachibkImportReport> {
+  return apiRequest<TachibkImportReport>(
+    `/api/v1/sync/snapshots/${encodeURIComponent(filename)}/restore`,
+    { method: "POST" },
+  );
+}
+
 export async function runRelaySync(): Promise<RelaySyncReport> {
   manualRelaySyncCount += 1;
   notifyRelaySyncListeners();
@@ -1485,6 +1560,19 @@ export async function runRelaySync(): Promise<RelaySyncReport> {
     manualRelaySyncCount = Math.max(0, manualRelaySyncCount - 1);
     notifyRelaySyncListeners();
   }
+}
+
+export function relayReportAppliedTotal(report: RelaySyncReport): number {
+  return (
+    report.applied_works +
+    report.applied_chapters +
+    report.applied_marks +
+    report.applied_collections +
+    report.applied_durations +
+    (report.applied_personal_lists ?? 0) +
+    (report.applied_ledger_records ?? 0) +
+    (report.applied_cooldowns ?? 0)
+  );
 }
 
 export function localQrSvgUrl(text: string): string {
@@ -1520,8 +1608,8 @@ export function subscribeRelaySyncState(listener: () => void): () => void {
 }
 
 /**
- * 关键时机（启动 / 退出阅读器）静默触发一次云同步或离线中转同步；
- * 若未启用或网络不可达则静默忽略，绝不弹出打扰提示。
+ * 关键时机（启动 / 退出阅读器 / 前台心跳）静默触发一次云同步或离线中转同步；
+ * 服务端支持 SHA-256 指纹短路（无变化时流量 < 500B），仅在确实合并入远端新变更时返回 true。
  */
 export async function triggerSilentRelaySync(minIntervalMs = 10_000): Promise<boolean> {
   const now = Date.now();
@@ -1531,16 +1619,13 @@ export async function triggerSilentRelaySync(minIntervalMs = 10_000): Promise<bo
   silentRelaySyncInFlight = true;
   notifyRelaySyncListeners();
   try {
-    const cfg = await fetchRelayConfig();
-    if (cfg.mode === "off") return false;
-    if (cfg.mode === "cloud" && (!cfg.cloud_url.trim() || cfg.cloud_passphrase.trim().length < 4)) {
-      return false;
-    }
-    if (cfg.mode === "folder" && !cfg.folder_path.trim()) return false;
-    if (cfg.mode === "webdav" && !cfg.webdav_url.trim()) return false;
-    await runRelaySync();
+    const status = await fetchRelayStatus();
+    if (!status.configured || status.mode === "off") return false;
+    const report = await apiRequest<RelaySyncReport>("/api/v1/sync/relay/check", {
+      method: "POST",
+    });
     lastSilentRelaySyncAt = Date.now();
-    return true;
+    return relayReportAppliedTotal(report) > 0;
   } catch {
     return false;
   } finally {

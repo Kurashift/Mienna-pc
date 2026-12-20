@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -8,7 +8,7 @@ import {
   exitApp,
   fetchHealth,
   fetchLanStatus,
-  fetchRelayConfig,
+  fetchRelayStatus,
   fetchRoots,
   getLibrarySourceMode,
   hideAppToTray,
@@ -201,53 +201,74 @@ export function App() {
     }
   }, [shelfFilter]);
 
+  const lastAppliedRevRef = useRef<number>(0);
+
   const refreshSyncIndicator = useCallback(async () => {
-    const syncingNow = isRelaySyncRunning();
+    const syncingClient = isRelaySyncRunning();
     try {
-      const [relay, lan] = await Promise.all([
-        fetchRelayConfig().catch(() => null),
+      const [relayStatus, lan] = await Promise.all([
+        fetchRelayStatus().catch(() => null),
         fetchLanStatus().catch(() => null),
       ]);
-      const cloudReady =
-        relay?.mode === "cloud" &&
-        relay.cloud_url.trim().length > 0 &&
-        relay.cloud_passphrase.trim().length >= 4;
-      const folderReady =
-        relay?.mode === "folder" && relay.folder_path.trim().length > 0;
-      const webdavReady =
-        relay?.mode === "webdav" && relay.webdav_url.trim().length > 0;
+      const syncingNow = syncingClient || Boolean(relayStatus?.syncing);
+      const relayConfigured = Boolean(
+        relayStatus?.configured && relayStatus.mode !== "off",
+      );
       const lanRunning = Boolean(lan?.running);
       const phoneLinked = isPhonePeerConfigured();
 
+      if (
+        relayStatus &&
+        relayStatus.applied_revision > lastAppliedRevRef.current
+      ) {
+        const hadPrev = lastAppliedRevRef.current > 0;
+        lastAppliedRevRef.current = relayStatus.applied_revision;
+        if (hadPrev) {
+          bumpRefresh();
+        }
+      }
+
       const activeChannels: string[] = [];
-      if (cloudReady) activeChannels.push("云同步");
-      else if (webdavReady) activeChannels.push("WebDAV");
-      else if (folderReady) activeChannels.push("共享目录");
+      if (relayConfigured) {
+        if (relayStatus?.mode === "cloud") activeChannels.push("云同步");
+        else if (relayStatus?.mode === "webdav") activeChannels.push("WebDAV");
+        else if (relayStatus?.mode === "folder") activeChannels.push("共享目录");
+      }
       if (lanRunning) activeChannels.push("局域网共享");
       else if (phoneLinked) activeChannels.push("手机共享");
 
       if (syncingNow) {
         setSyncIndicator({
           status: "syncing",
-          label: "正在同步数据…（点击查看多端同步）",
+          label: "同步中…（点击查看多端同步）",
+        });
+      } else if (relayConfigured && relayStatus?.last_error_message) {
+        setSyncIndicator({
+          status: "error",
+          label: `同步异常：${relayStatus.last_error_message}`,
+        });
+      } else if (relayConfigured && relayStatus?.dirty) {
+        setSyncIndicator({
+          status: "pending",
+          label: "待同步：本地有未推送改动（点击查看多端同步）",
         });
       } else if (activeChannels.length > 0) {
         setSyncIndicator({
           status: "active",
-          label: `${activeChannels.join(" · ")}运行中（点击查看多端同步）`,
+          label: `${activeChannels.join(" · ")}已同步（点击查看多端同步）`,
         });
       } else {
         setSyncIndicator({ status: "off", label: "" });
       }
     } catch {
-      if (syncingNow) {
+      if (syncingClient) {
         setSyncIndicator({
           status: "syncing",
-          label: "正在同步数据…",
+          label: "同步中…",
         });
       }
     }
-  }, []);
+  }, [bumpRefresh]);
 
   useEffect(() => {
     return subscribeRelaySyncState(() => {
@@ -269,12 +290,13 @@ export function App() {
     });
   }, [refreshSyncIndicator]);
 
-  // 窗口切回前台时自动静默同步一次（60 秒冷却），确保手机刚看的进度/历史立刻出现在 PC
+  // 窗口切回前台时自动静默检查一次（60 秒冷却），确保手机刚看的进度/清单立刻出现在 PC
   useEffect(() => {
     const onResume = () => {
       if (document.visibilityState === "hidden") return;
-      void triggerSilentRelaySync(60_000).then((synced) => {
-        if (synced) bumpRefresh();
+      void refreshSyncIndicator();
+      void triggerSilentRelaySync(60_000).then((applied) => {
+        if (applied) bumpRefresh();
       });
     };
     window.addEventListener("focus", onResume);
@@ -283,7 +305,29 @@ export function App() {
       window.removeEventListener("focus", onResume);
       document.removeEventListener("visibilitychange", onResume);
     };
-  }, [bumpRefresh]);
+  }, [bumpRefresh, refreshSyncIndicator]);
+
+  // 前台非阅读态每 2 分钟执行一次极轻量摘要检查（< 500B，仅对端 sha256 变更时拉包合并）；
+  // 同时每 12 秒轻量同步状态灯（感知后台 8 秒防抖自动推的待同步/同步中/异常态）。
+  useEffect(() => {
+    if (health.status !== "ok") return;
+    const statusTimer = window.setInterval(() => {
+      if (document.visibilityState === "hidden") return;
+      void refreshSyncIndicator();
+    }, 12_000);
+    const pullTimer = window.setInterval(() => {
+      if (document.visibilityState === "hidden" || readerSession !== null) {
+        return;
+      }
+      void triggerSilentRelaySync(110_000).then((applied) => {
+        if (applied) bumpRefresh();
+      });
+    }, 120_000);
+    return () => {
+      window.clearInterval(statusTimer);
+      window.clearInterval(pullTimer);
+    };
+  }, [health.status, readerSession, bumpRefresh, refreshSyncIndicator]);
 
   // 全局全屏快捷键（默认 F11，支持在设置中自定义）
   useEffect(() => {

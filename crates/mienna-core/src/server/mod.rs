@@ -37,6 +37,7 @@ use crate::{
     error::CoreResult,
     lan::{load_or_init_lan_settings, LanRuntime},
     scanner::{watcher::LibraryWatcher, ScanCoordinator},
+    sync::{relay::load_relay_config, scheduler::SyncScheduler},
     updater::{load_updater_prefs, UpdaterRuntime},
 };
 
@@ -49,6 +50,7 @@ pub struct AppState {
     pub scanner: ScanCoordinator,
     pub watcher: LibraryWatcher,
     pub lan: Arc<LanRuntime>,
+    pub sync: Arc<SyncScheduler>,
     pub updater: Arc<UpdaterRuntime>,
 }
 
@@ -93,6 +95,7 @@ impl ServerHandle {
     }
 
     pub fn shutdown(&mut self) {
+        self.state.sync.stop();
         self.state.lan.stop();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -104,6 +107,36 @@ impl Drop for ServerHandle {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// 识别会影响跨端同步数据的写操作路径：成功返回 2xx 后自动标记 dirty 并触发 8 秒防抖推送。
+fn is_syncable_mutation_path(path: &str) -> bool {
+    path.starts_with("/api/v1/works/")
+        || path.starts_with("/api/v1/chapters/")
+        || path.starts_with("/api/v1/personal-lists")
+        || path.starts_with("/api/v1/collections")
+        || path.starts_with("/api/v1/history/")
+        || path.starts_with("/api/v1/translations/import")
+        || path.starts_with("/api/v1/backup/tachibk/import")
+        || path == "/api/v1/random"
+        || path.starts_with("/api/v1/random/")
+}
+
+async fn mark_sync_dirty_middleware(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let is_write = matches!(
+        *req.method(),
+        Method::POST | Method::PATCH | Method::PUT | Method::DELETE
+    );
+    let path = req.uri().path().to_string();
+    let resp = next.run(req).await;
+    if is_write && resp.status().is_success() && is_syncable_mutation_path(&path) {
+        state.sync.mark_dirty();
+    }
+    resp
 }
 
 fn is_allowed_local_origin(origin: &HeaderValue) -> bool {
@@ -338,6 +371,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(sync::get_relay_config_handler).put(sync::update_relay_config_handler),
         )
         .route("/sync/relay/run", post(sync::run_relay_sync_handler))
+        .route("/sync/relay/status", get(sync::get_relay_status_handler))
+        .route("/sync/relay/check", post(sync::check_relay_sync_handler))
+        .route(
+            "/sync/relay/devices",
+            get(sync::list_cloud_room_devices_handler),
+        )
+        .route(
+            "/sync/relay/devices/{filename}",
+            delete(sync::delete_cloud_room_device_handler),
+        )
+        .route(
+            "/sync/snapshots",
+            get(sync::list_safety_snapshots_handler),
+        )
+        .route(
+            "/sync/snapshots/{filename}/restore",
+            post(sync::restore_safety_snapshot_handler),
+        )
         // 对称同步阶段 C：精选单篇双向文件推拉
         .route(
             "/transfer/pull-from-peer",
@@ -360,6 +411,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .nest("/api/v1", api_v1)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            mark_sync_dirty_middleware,
+        ))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -407,11 +462,12 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
     let local_addr = listener.local_addr()?;
     let base_url = format!("http://{}:{}", local_addr.ip(), local_addr.port());
 
-    let (lan_settings, updater_prefs) = {
+    let (lan_settings, relay_cfg, updater_prefs) = {
         let conn = db.get_conn()?;
         let _ = crate::library_ops::recover_pending_journals(&conn);
         (
             load_or_init_lan_settings(&conn)?,
+            load_relay_config(&conn)?,
             load_updater_prefs(&conn)?,
         )
     };
@@ -430,6 +486,8 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
     let scanner = ScanCoordinator::new();
     let watcher = LibraryWatcher::start(db.clone(), scanner.clone());
     let lan_runtime = Arc::new(LanRuntime::new(lan_settings));
+    let sync_scheduler = SyncScheduler::new(db.clone(), thumb_cache.clone(), &relay_cfg);
+    sync_scheduler.spawn_background_worker();
     let updater_runtime = Arc::new(UpdaterRuntime::new(updates_dir, updater_prefs));
 
     let state = Arc::new(AppState {
@@ -441,6 +499,7 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
         scanner,
         watcher,
         lan: lan_runtime,
+        sync: sync_scheduler,
         updater: updater_runtime,
     });
     let app = build_router(Arc::clone(&state));
@@ -484,16 +543,18 @@ mod tests {
 
     fn make_test_state(dir: &std::path::Path) -> Arc<AppState> {
         let db = Database::open(dir.join("test.db")).expect("open db");
-        let (lan_settings, updater_prefs) = {
+        let (lan_settings, relay_cfg, updater_prefs) = {
             let conn = db.get_conn().expect("conn");
             (
                 load_or_init_lan_settings(&conn).expect("lan settings"),
+                load_relay_config(&conn).expect("relay cfg"),
                 load_updater_prefs(&conn).expect("updater prefs"),
             )
         };
         let thumb_cache = ThumbnailCache::new(dir.join("cache")).expect("thumb cache");
         let scanner = ScanCoordinator::new();
         let watcher = LibraryWatcher::start(db.clone(), scanner.clone());
+        let sync_scheduler = SyncScheduler::new(db.clone(), thumb_cache.clone(), &relay_cfg);
         Arc::new(AppState {
             db,
             started_at: Instant::now(),
@@ -503,6 +564,7 @@ mod tests {
             scanner,
             watcher,
             lan: Arc::new(LanRuntime::new(lan_settings)),
+            sync: sync_scheduler,
             updater: Arc::new(UpdaterRuntime::new(dir.join("updates"), updater_prefs)),
         })
     }
@@ -552,7 +614,7 @@ mod tests {
         assert_eq!(json["database"]["connected"], true);
         assert_eq!(json["database"]["journal_mode"], "wal");
         assert_eq!(json["database"]["foreign_keys"], true);
-        assert_eq!(json["database"]["schema_version"], 5);
+        assert_eq!(json["database"]["schema_version"], 6);
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -20,6 +20,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     archive::cache::ThumbnailCache,
+    backup::{export_tachibk_bytes, import_tachibk_bytes, TachibkImportReport},
     error::{CoreError, CoreResult},
     new_sync_uid, now_unix_ms,
     sync::{
@@ -27,11 +28,13 @@ use crate::{
         CollectionItemSyncRecord, CollectionSyncRecord, DurationBucketSyncRecord,
         IncomingChapterSync, IncomingWorkSync, MarkSyncRecord, PersonalListItemSyncRecord,
         PersonalListSyncRecord, RandomCooldownSyncRecord, ReadingLedgerSyncRecord,
-        SyncMergeRequest, UnmatchedSyncItem,
+        SyncMergeRequest, UnmatchedSyncItem, MAX_FUTURE_SKEW_MS,
     },
 };
 
 const RELAY_SETTINGS_KEY: &str = "sync_relay_config";
+const SAFETY_SNAPSHOT_INTERVAL_MS: i64 = 12 * 60 * 60 * 1000;
+const SAFETY_SNAPSHOT_KEEP_COUNT: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +73,16 @@ pub struct RelayConfig {
     pub device_name: String,
     #[serde(default)]
     pub last_sync_at: i64,
+    #[serde(default)]
+    pub last_uploaded_sha256: String,
+    #[serde(default)]
+    pub local_dirty: bool,
+    #[serde(default)]
+    pub last_error_code: Option<String>,
+    #[serde(default)]
+    pub last_error_message: Option<String>,
+    #[serde(default)]
+    pub last_error_at: Option<i64>,
 }
 
 impl Default for RelayConfig {
@@ -85,6 +98,11 @@ impl Default for RelayConfig {
             client_id: format!("mienna-{}", new_sync_uid()),
             device_name: "Mienna".to_string(),
             last_sync_at: 0,
+            last_uploaded_sha256: String::new(),
+            local_dirty: false,
+            last_error_code: None,
+            last_error_message: None,
+            last_error_at: None,
         }
     }
 }
@@ -135,11 +153,23 @@ pub struct SyncRelayEnvelope {
     pub random_cooldowns: Vec<RandomCooldownSyncRecord>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkippedPeerError {
+    pub filename: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RelaySyncReport {
     pub mode: RelayMode,
     pub synced_at: i64,
     pub peers_merged: usize,
+    pub skipped_unchanged_peers: usize,
+    pub skipped_upload: bool,
+    pub partial_failure: bool,
+    pub skipped_peers: Vec<SkippedPeerError>,
+    pub clock_skew_ms: Option<i64>,
+    pub safety_snapshot_path: Option<String>,
     pub applied_works: usize,
     pub applied_chapters: usize,
     pub applied_marks: usize,
@@ -151,6 +181,62 @@ pub struct RelaySyncReport {
     pub uploaded_covers: usize,
     pub downloaded_covers: usize,
     pub unmatched_details: Vec<UnmatchedSyncItem>,
+}
+
+impl RelaySyncReport {
+    pub fn new(mode: RelayMode, downloaded_covers: usize) -> Self {
+        Self {
+            mode,
+            synced_at: now_unix_ms(),
+            peers_merged: 0,
+            skipped_unchanged_peers: 0,
+            skipped_upload: false,
+            partial_failure: false,
+            skipped_peers: Vec::new(),
+            clock_skew_ms: None,
+            safety_snapshot_path: None,
+            applied_works: 0,
+            applied_chapters: 0,
+            applied_marks: 0,
+            applied_collections: 0,
+            applied_durations: 0,
+            applied_personal_lists: 0,
+            applied_ledger_records: 0,
+            applied_cooldowns: 0,
+            uploaded_covers: 0,
+            downloaded_covers,
+            unmatched_details: Vec::new(),
+        }
+    }
+
+    pub fn total_applied(&self) -> usize {
+        self.applied_works
+            + self.applied_chapters
+            + self.applied_marks
+            + self.applied_collections
+            + self.applied_durations
+            + self.applied_personal_lists
+            + self.applied_ledger_records
+            + self.applied_cooldowns
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CloudRoomDeviceInfo {
+    pub filename: String,
+    pub size: u64,
+    pub updated_at: i64,
+    pub sha256: String,
+    pub is_self: bool,
+    pub device_name: Option<String>,
+    pub last_consumed_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SafetySnapshotItem {
+    pub filename: String,
+    pub size_bytes: u64,
+    pub created_at: i64,
 }
 
 pub fn load_relay_config(conn: &Connection) -> CoreResult<RelayConfig> {
@@ -216,6 +302,10 @@ pub fn build_local_envelope(
                 hidden_updated_at: Some(w.hidden_updated_at),
                 custom_cover_hash: w.custom_cover_hash,
                 custom_cover_updated_at: Some(w.custom_cover_updated_at),
+                title_updated_at: Some(w.title_updated_at),
+                favorite_updated_at: Some(w.favorite_updated_at),
+                notes_updated_at: Some(w.notes_updated_at),
+                reader_prefs_updated_at: Some(w.reader_prefs_updated_at),
                 updated_at: w.updated_at,
             }
         })
@@ -315,6 +405,7 @@ fn collect_envelope_cover_hashes(env: &SyncRelayEnvelope) -> Vec<String> {
 fn apply_peer_envelope(
     conn: &mut Connection,
     env: SyncRelayEnvelope,
+    consumed_fingerprint: Option<&str>,
     report: &mut RelaySyncReport,
 ) -> CoreResult<()> {
     let req = SyncMergeRequest {
@@ -345,16 +436,190 @@ fn apply_peer_envelope(
     report.unmatched_details.extend(merged.unmatched_details);
 
     let now = now_unix_ms();
+    let fp = consumed_fingerprint.unwrap_or("");
     conn.execute(
-        "INSERT INTO sync_relay_peers (client_id, device_name, last_consumed_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO sync_relay_peers (client_id, device_name, last_consumed_at, last_consumed_sha256, last_error, last_error_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, NULL, NULL, ?5)
          ON CONFLICT(client_id) DO UPDATE SET
             device_name = excluded.device_name,
             last_consumed_at = MAX(last_consumed_at, excluded.last_consumed_at),
+            last_consumed_sha256 = CASE WHEN excluded.last_consumed_sha256 != '' THEN excluded.last_consumed_sha256 ELSE last_consumed_sha256 END,
+            last_error = NULL,
+            last_error_at = NULL,
             updated_at = excluded.updated_at",
-        params![env.client_id, env.device_name, env.generated_at, now],
+        params![env.client_id, env.device_name, env.generated_at, fp, now],
     )?;
     Ok(())
+}
+
+/// 同步前本地自动安全快照目录（位于数据库同级 `auto_snapshots/`）。
+pub fn safety_snapshots_dir_for_db(db_path: &Path) -> PathBuf {
+    db_path
+        .parent()
+        .map(|p| p.join("auto_snapshots"))
+        .unwrap_or_else(|| PathBuf::from("auto_snapshots"))
+}
+
+/// 若距上次快照超过 12 小时（或尚未留存快照），在同步合并前自动写入一份轻量 `.tachibk` 安全回滚点，滚动保留最近 3 份。
+pub fn maybe_create_safety_snapshot(
+    conn: &Connection,
+    thumb_cache: &ThumbnailCache,
+    snapshots_dir: &Path,
+    force: bool,
+) -> CoreResult<Option<PathBuf>> {
+    std::fs::create_dir_all(snapshots_dir)?;
+    let existing = list_safety_snapshots_in_dir(snapshots_dir)?;
+    let now = now_unix_ms();
+    if !force {
+        if let Some(latest) = existing.first() {
+            if now.saturating_sub(latest.created_at) < SAFETY_SNAPSHOT_INTERVAL_MS {
+                return Ok(None);
+            }
+        }
+    }
+
+    let bytes = export_tachibk_bytes(conn, thumb_cache)?;
+    let fname = format!("pre-sync-{now}.tachibk");
+    let target = snapshots_dir.join(&fname);
+    let tmp = snapshots_dir.join(format!(".{fname}.tmp"));
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &target)?;
+
+    // 滚动清理超出保留数量的历史安全快照
+    let updated = list_safety_snapshots_in_dir(snapshots_dir)?;
+    for old in updated.into_iter().skip(SAFETY_SNAPSHOT_KEEP_COUNT) {
+        let _ = std::fs::remove_file(snapshots_dir.join(&old.filename));
+    }
+    Ok(Some(target))
+}
+
+pub fn list_safety_snapshots_in_dir(snapshots_dir: &Path) -> CoreResult<Vec<SafetySnapshotItem>> {
+    if !snapshots_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    for entry in std::fs::read_dir(snapshots_dir)?.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.starts_with("pre-sync-") || !fname.ends_with(".tachibk") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let ts_from_name = fname
+            .strip_prefix("pre-sync-")
+            .and_then(|s| s.strip_suffix(".tachibk"))
+            .and_then(|s| s.parse::<i64>().ok());
+        let created_at = ts_from_name.unwrap_or_else(|| {
+            meta.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+        });
+        items.push(SafetySnapshotItem {
+            filename: fname.to_string(),
+            size_bytes: meta.len(),
+            created_at,
+        });
+    }
+    items.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+    Ok(items)
+}
+
+pub fn restore_safety_snapshot_from_dir(
+    conn: &mut Connection,
+    thumb_cache: &ThumbnailCache,
+    snapshots_dir: &Path,
+    filename: &str,
+) -> CoreResult<TachibkImportReport> {
+    let trimmed = filename.trim();
+    if !trimmed.starts_with("pre-sync-")
+        || !trimmed.ends_with(".tachibk")
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err(CoreError::InvalidInput("无效的安全快照文件名".to_string()));
+    }
+    let path = snapshots_dir.join(trimmed);
+    if !path.is_file() {
+        return Err(CoreError::NotFound("安全快照文件不存在".to_string()));
+    }
+    let raw = std::fs::read(&path)?;
+    import_tachibk_bytes(conn, thumb_cache, &raw)
+}
+
+fn load_consumed_peer_fingerprints(conn: &Connection) -> CoreResult<HashMap<String, String>> {
+    let mut stmt = conn.prepare(
+        "SELECT client_id, last_consumed_sha256 FROM sync_relay_peers WHERE last_consumed_sha256 != ''",
+    )?;
+    let mut map = HashMap::new();
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows.flatten() {
+        let (cid, fp) = row;
+        let fname = format!("{}.json.gz", sanitize_filename(&cid));
+        map.insert(fname, fp);
+    }
+    Ok(map)
+}
+
+pub fn classify_cloud_sync_error(raw: &str) -> (&'static str, String) {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("badsignature")
+        || lower.contains("invalidcertificate")
+        || lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("pin")
+    {
+        (
+            "tls_pin_mismatch",
+            "服务器证书指纹已变更，请重新扫码或更新云同步地址".to_string(),
+        )
+    } else if lower.contains("401") || lower.contains("口令") {
+        (
+            "auth_failed",
+            "同步口令不一致，请确认两端填写了完全相同的口令".to_string(),
+        )
+    } else if lower.contains("507") || lower.contains("quota") || lower.contains("storage") {
+        (
+            "quota_exceeded",
+            "云同步空间已满，可在高级里清理旧设备或调大服务器配额".to_string(),
+        )
+    } else if lower.contains("时钟") || lower.contains("系统时间") || lower.contains("clock") {
+        ("clock_skew", raw.to_string())
+    } else if lower.contains("连接")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("dns")
+        || lower.contains("connect")
+        || lower.contains("refused")
+        || lower.contains("reset")
+    {
+        (
+            "network_unreachable",
+            "暂时无法连接云同步服务器，改动已安全保存在本机".to_string(),
+        )
+    } else {
+        ("sync_failed", raw.to_string())
+    }
+}
+
+fn persist_relay_error(db: &crate::db::Database, code: &str, message: &str) {
+    if let Ok(conn) = db.get_conn() {
+        if let Ok(mut cfg) = load_relay_config(&conn) {
+            cfg.last_error_code = Some(code.to_string());
+            cfg.last_error_message = Some(message.to_string());
+            cfg.last_error_at = Some(now_unix_ms());
+            let _ = save_relay_config(&conn, &cfg);
+        }
+    }
 }
 
 /// 在本地共享同步目录（如 Syncthing / 坚果云目录）执行一次离线错峰同步。
@@ -372,22 +637,7 @@ pub fn run_folder_relay_sync(
     std::fs::create_dir_all(&devices_dir)?;
     std::fs::create_dir_all(&covers_dir)?;
 
-    let mut report = RelaySyncReport {
-        mode: RelayMode::Folder,
-        synced_at: now_unix_ms(),
-        peers_merged: 0,
-        applied_works: 0,
-        applied_chapters: 0,
-        applied_marks: 0,
-        applied_collections: 0,
-        applied_durations: 0,
-        applied_personal_lists: 0,
-        applied_ledger_records: 0,
-        applied_cooldowns: 0,
-        uploaded_covers: 0,
-        downloaded_covers: 0,
-        unmatched_details: Vec::new(),
-    };
+    let mut report = RelaySyncReport::new(RelayMode::Folder, 0);
 
     let self_filename = format!("{}.json.gz", sanitize_filename(&cfg.client_id));
 
@@ -429,7 +679,7 @@ pub fn run_folder_relay_sync(
                 }
             }
 
-            apply_peer_envelope(conn, env, &mut report)?;
+            apply_peer_envelope(conn, env, None, &mut report)?;
         }
     }
 
@@ -569,24 +819,9 @@ pub async fn run_webdav_relay_sync(
     let cfg_clone = cfg.clone();
     let (mut report, local_payload, local_covers) = tokio::task::spawn_blocking(move || {
         let mut conn = db_clone.get_conn()?;
-        let mut report = RelaySyncReport {
-            mode: RelayMode::Webdav,
-            synced_at: now_unix_ms(),
-            peers_merged: 0,
-            applied_works: 0,
-            applied_chapters: 0,
-            applied_marks: 0,
-            applied_collections: 0,
-            applied_durations: 0,
-            applied_personal_lists: 0,
-            applied_ledger_records: 0,
-            applied_cooldowns: 0,
-            uploaded_covers: 0,
-            downloaded_covers,
-            unmatched_details: Vec::new(),
-        };
+        let mut report = RelaySyncReport::new(RelayMode::Webdav, downloaded_covers);
         for env in peer_envelopes {
-            apply_peer_envelope(&mut conn, env, &mut report)?;
+            apply_peer_envelope(&mut conn, env, None, &mut report)?;
         }
         let (local_env, local_covers) =
             build_local_envelope(&conn, &cfg_clone.client_id, &cfg_clone.device_name)?;
@@ -678,11 +913,34 @@ pub fn derive_cloud_room_and_token(passphrase: &str) -> (String, String) {
 #[derive(Debug, Deserialize)]
 struct CloudDeviceItem {
     filename: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct CloudDeviceListResp {
     devices: Vec<CloudDeviceItem>,
+    #[serde(default)]
+    server_time: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudPutResp {
+    #[serde(default)]
+    sha256: String,
+}
+
+fn device_entry_fingerprint(dev: &CloudDeviceItem) -> String {
+    let h = dev.sha256.trim().to_ascii_lowercase();
+    if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        h
+    } else {
+        format!("legacy:{}:{}", dev.size, dev.updated_at)
+    }
 }
 
 #[derive(Debug)]
@@ -825,7 +1083,144 @@ fn build_cloud_http_client(pin: Option<[u8; 32]>) -> CoreResult<reqwest::Client>
         .map_err(|e| CoreError::InvalidInput(format!("初始化 HTTP 客户端失败: {e}")))
 }
 
-/// 通过免注册轻量云中继（`mienna-relay`）执行跨公网/错峰对称同步。
+/// 列举云同步房间内全部设备槽位（供设置「高级 → 房间设备」查看与清理旧设备）。
+pub async fn list_cloud_room_devices(
+    db: crate::db::Database,
+    cfg: &RelayConfig,
+) -> CoreResult<Vec<CloudRoomDeviceInfo>> {
+    let (base, cert_pin) = parse_cloud_url_and_pin(&cfg.cloud_url)?;
+    if cfg.cloud_passphrase.trim().len() < 4 {
+        return Err(CoreError::InvalidInput("同步口令至少需要 4 个字符".to_string()));
+    }
+    let (room_id, auth_token) = derive_cloud_room_and_token(&cfg.cloud_passphrase);
+    let auth_header = format!("Bearer {auth_token}");
+    let client = build_cloud_http_client(cert_pin)?;
+    let list_url = format!("{base}/v1/rooms/{room_id}/devices");
+    let resp = client
+        .get(&list_url)
+        .header("Authorization", &auth_header)
+        .send()
+        .await
+        .map_err(|e| {
+            let (_, msg) = classify_cloud_sync_error(&e.to_string());
+            CoreError::InvalidInput(msg)
+        })?;
+    if resp.status().as_u16() == 401 {
+        return Err(CoreError::InvalidInput(
+            "同步口令不一致，请确认两端填写了完全相同的口令".to_string(),
+        ));
+    }
+    if !resp.status().is_success() {
+        return Err(CoreError::InvalidInput(format!(
+            "云同步服务器返回异常: HTTP {}",
+            resp.status()
+        )));
+    }
+    let list_body: CloudDeviceListResp = resp
+        .json()
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("解析云同步设备列表失败: {e}")))?;
+
+    let self_filename = format!("{}.json.gz", sanitize_filename(&cfg.client_id));
+    let self_device_name = cfg.device_name.clone();
+    let peer_meta = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT client_id, device_name, last_consumed_at FROM sync_relay_peers",
+        )?;
+        let mut map: HashMap<String, (String, i64)> = HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let fname = format!("{}.json.gz", sanitize_filename(&row.0));
+            map.insert(fname, (row.1, row.2));
+        }
+        Ok::<_, CoreError>(map)
+    })
+    .await??;
+
+    let items = list_body
+        .devices
+        .into_iter()
+        .map(|d| {
+            let is_self = d.filename == self_filename;
+            let (device_name, last_consumed_at) = if is_self {
+                (Some(self_device_name.clone()), None)
+            } else if let Some((name, consumed)) = peer_meta.get(&d.filename) {
+                (Some(name.clone()), Some(*consumed))
+            } else {
+                (None, None)
+            };
+            CloudRoomDeviceInfo {
+                filename: d.filename,
+                size: d.size,
+                updated_at: d.updated_at,
+                sha256: d.sha256,
+                is_self,
+                device_name,
+                last_consumed_at,
+            }
+        })
+        .collect();
+    Ok(items)
+}
+
+/// 删除云同步房间内的过期/旧设备槽位（不允许误删本机当前槽位）。
+pub async fn delete_cloud_room_device(
+    cfg: &RelayConfig,
+    filename: &str,
+) -> CoreResult<bool> {
+    let trimmed = filename.trim();
+    if trimmed.is_empty()
+        || !trimmed.ends_with(".json.gz")
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err(CoreError::InvalidInput("无效的设备文件名".to_string()));
+    }
+    let self_filename = format!("{}.json.gz", sanitize_filename(&cfg.client_id));
+    if trimmed == self_filename {
+        return Err(CoreError::InvalidInput("不能删除当前设备的同步槽位".to_string()));
+    }
+
+    let (base, cert_pin) = parse_cloud_url_and_pin(&cfg.cloud_url)?;
+    if cfg.cloud_passphrase.trim().len() < 4 {
+        return Err(CoreError::InvalidInput("同步口令至少需要 4 个字符".to_string()));
+    }
+    let (room_id, auth_token) = derive_cloud_room_and_token(&cfg.cloud_passphrase);
+    let auth_header = format!("Bearer {auth_token}");
+    let client = build_cloud_http_client(cert_pin)?;
+    let del_url = format!("{base}/v1/rooms/{room_id}/devices/{trimmed}");
+    let resp = client
+        .delete(&del_url)
+        .header("Authorization", &auth_header)
+        .send()
+        .await
+        .map_err(|e| {
+            let (_, msg) = classify_cloud_sync_error(&e.to_string());
+            CoreError::InvalidInput(msg)
+        })?;
+    if resp.status().as_u16() == 405 {
+        return Err(CoreError::InvalidInput(
+            "当前云同步服务端版本较旧，尚未支持删除旧设备槽位，请升级 mienna-relay".to_string(),
+        ));
+    }
+    if !resp.status().is_success() {
+        return Err(CoreError::InvalidInput(format!(
+            "删除设备槽位失败: HTTP {}",
+            resp.status()
+        )));
+    }
+    Ok(true)
+}
+
+/// 通过免注册轻量云中继（`mienna-relay`）执行跨公网/错峰对称同步（支持 SHA-256 零浪费短路、时钟偏移护栏与合并前安全快照）。
 pub async fn run_cloud_relay_sync(
     db: crate::db::Database,
     thumb_cache: ThumbnailCache,
@@ -843,58 +1238,131 @@ pub async fn run_cloud_relay_sync(
 
     let client = build_cloud_http_client(cert_pin)?;
 
-    // 1) 列举同一口令房间下其他设备的状态包
+    // 1) 列举同一口令房间下所有设备的状态摘要（轻量 < 500B）
     let list_url = format!("{base}/v1/rooms/{room_id}/devices");
-    let list_resp = client
+    let list_resp = match client
         .get(&list_url)
         .header("Authorization", &auth_header)
         .send()
         .await
-        .map_err(|e| CoreError::InvalidInput(format!("连接云同步服务器失败: {e}")))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            let (code, msg) = classify_cloud_sync_error(&e.to_string());
+            persist_relay_error(&db, code, &msg);
+            return Err(CoreError::InvalidInput(msg));
+        }
+    };
 
     if list_resp.status().as_u16() == 401 {
-        return Err(CoreError::InvalidInput(
-            "同步口令验证未通过，请确认两端填写了完全一致的口令".to_string(),
-        ));
+        let msg = "同步口令不一致，请确认两端填写了完全相同的口令".to_string();
+        persist_relay_error(&db, "auth_failed", &msg);
+        return Err(CoreError::InvalidInput(msg));
     }
     if !list_resp.status().is_success() {
-        return Err(CoreError::InvalidInput(format!(
-            "云同步服务器返回异常: HTTP {}",
-            list_resp.status()
-        )));
+        let raw = format!("云同步服务器返回异常: HTTP {}", list_resp.status());
+        let (code, msg) = classify_cloud_sync_error(&raw);
+        persist_relay_error(&db, code, &msg);
+        return Err(CoreError::InvalidInput(msg));
     }
     let list_body: CloudDeviceListResp = list_resp
         .json()
         .await
         .map_err(|e| CoreError::InvalidInput(format!("解析云同步设备列表失败: {e}")))?;
 
+    // 1.5) 时钟偏移护栏：若本机与服务端相差超过 5 分钟，拒绝盲目上传以防污染 LWW 时间线
+    let clock_skew_ms = if list_body.server_time > 0 {
+        let skew = now_unix_ms() - list_body.server_time;
+        if skew.abs() > MAX_FUTURE_SKEW_MS {
+            let mins = (skew.abs() + 30_000) / 60_000;
+            let msg = format!(
+                "本机系统时间与服务器相差约 {mins} 分钟，已暂停同步以保护数据，请先校准系统时间"
+            );
+            persist_relay_error(&db, "clock_skew", &msg);
+            return Err(CoreError::InvalidInput(msg));
+        }
+        Some(skew)
+    } else {
+        None
+    };
+
+    // 读取已消费对端指纹表，未变化对端直接短路跳过下载与合并
+    let db_fp = db.clone();
+    let consumed_map = tokio::task::spawn_blocking(move || {
+        let conn = db_fp.get_conn()?;
+        load_consumed_peer_fingerprints(&conn)
+    })
+    .await??;
+
     let self_filename = format!("{}.json.gz", sanitize_filename(&cfg.client_id));
-    let mut peer_envelopes = Vec::new();
+    let mut remote_self_fp: Option<String> = None;
+    let mut peer_envelopes: Vec<(SyncRelayEnvelope, String)> = Vec::new();
+    let mut skipped_unchanged_peers = 0usize;
+    let mut skipped_peers: Vec<SkippedPeerError> = Vec::new();
+    let mut attempted_peers = 0usize;
     let mut downloaded_covers = 0usize;
 
     for dev in list_body.devices {
-        if dev.filename == self_filename || !dev.filename.ends_with(".json.gz") {
+        if !dev.filename.ends_with(".json.gz") {
             continue;
         }
+        let fp = device_entry_fingerprint(&dev);
+        if dev.filename == self_filename {
+            remote_self_fp = Some(fp);
+            continue;
+        }
+
+        // 指纹完全一致 -> 零流量跳过！
+        if let Some(prev_fp) = consumed_map.get(&dev.filename) {
+            if prev_fp == &fp {
+                skipped_unchanged_peers += 1;
+                continue;
+            }
+        }
+
+        attempted_peers += 1;
         let get_url = format!("{base}/v1/rooms/{room_id}/devices/{}", dev.filename);
-        let Ok(resp) = client
+        let resp = match client
             .get(&get_url)
             .header("Authorization", &auth_header)
             .send()
             .await
-        else {
-            continue;
+        {
+            Ok(r) => r,
+            Err(err) => {
+                tracing::warn!(file = %dev.filename, error = %err, "下载云同步对端包失败");
+                skipped_peers.push(SkippedPeerError {
+                    filename: dev.filename,
+                    reason: format!("下载失败: {err}"),
+                });
+                continue;
+            }
         };
         if !resp.status().is_success() {
+            skipped_peers.push(SkippedPeerError {
+                filename: dev.filename,
+                reason: format!("HTTP {}", resp.status().as_u16()),
+            });
             continue;
         }
-        let Ok(raw) = resp.bytes().await else {
-            continue;
+        let raw = match resp.bytes().await {
+            Ok(b) => b,
+            Err(err) => {
+                skipped_peers.push(SkippedPeerError {
+                    filename: dev.filename,
+                    reason: format!("读取数据失败: {err}"),
+                });
+                continue;
+            }
         };
         let env = match decode_envelope_gzip(&raw) {
             Ok(e) => e,
             Err(err) => {
-                tracing::warn!(file = %dev.filename, error = %err, "解析云同步对端包失败，已跳过");
+                tracing::warn!(file = %dev.filename, error = %err, "解析云同步对端包失败");
+                skipped_peers.push(SkippedPeerError {
+                    filename: dev.filename,
+                    reason: format!("解析失败: {err}"),
+                });
                 continue;
             }
         };
@@ -921,87 +1389,146 @@ pub async fn run_cloud_relay_sync(
             }
         }
 
-        peer_envelopes.push(env);
+        peer_envelopes.push((env, fp));
     }
 
-    // 2) 合并远端变更并打包本机最新状态
-    let db_clone = db.clone();
-    let cfg_clone = cfg.clone();
-    let (mut report, local_payload, local_covers) = tokio::task::spawn_blocking(move || {
-        let mut conn = db_clone.get_conn()?;
-        let mut report = RelaySyncReport {
-            mode: RelayMode::Cloud,
-            synced_at: now_unix_ms(),
-            peers_merged: 0,
-            applied_works: 0,
-            applied_chapters: 0,
-            applied_marks: 0,
-            applied_collections: 0,
-            applied_durations: 0,
-            applied_personal_lists: 0,
-            applied_ledger_records: 0,
-            applied_cooldowns: 0,
-            uploaded_covers: 0,
-            downloaded_covers,
-            unmatched_details: Vec::new(),
-        };
-        for env in peer_envelopes {
-            apply_peer_envelope(&mut conn, env, &mut report)?;
-        }
-        let (local_env, local_covers) =
-            build_local_envelope(&conn, &cfg_clone.client_id, &cfg_clone.device_name)?;
-        let payload = encode_envelope_gzip(&local_env)?;
-        Ok::<_, CoreError>((report, payload, local_covers))
-    })
-    .await??;
+    // 若所有有变化的对端包全部拉取/解析失败，绝不假装成功
+    if attempted_peers > 0 && peer_envelopes.is_empty() && !skipped_peers.is_empty() {
+        let first = &skipped_peers[0];
+        let msg = format!("拉取对端同步包失败（{}：{}）", first.filename, first.reason);
+        persist_relay_error(&db, "peer_fetch_failed", &msg);
+        return Err(CoreError::InvalidInput(msg));
+    }
 
-    // 3) 上传缺失自定义封面与本机状态包
-    for hash in local_covers {
-        let cov_url = format!("{base}/v1/rooms/{room_id}/covers/{hash}.webp");
-        let exists = client
-            .head(&cov_url)
-            .header("Authorization", &auth_header)
-            .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false);
-        if !exists {
-            if let Some(bytes) = load_sync_cover(&thumb_cache, &hash)? {
-                if client
-                    .put(&cov_url)
-                    .header("Authorization", &auth_header)
-                    .header("Content-Type", "image/webp")
-                    .body(bytes)
-                    .send()
-                    .await
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false)
-                {
-                    report.uploaded_covers += 1;
+    // 2) 在合并前按需自动落盘本地安全快照，再执行单事务合并；并根据脏标与远端槽位决定是否需要重新打包上传
+    let db_clone = db.clone();
+    let thumb_clone = thumb_cache.clone();
+    let cfg_clone = cfg.clone();
+    let remote_self_fp_clone = remote_self_fp.clone();
+    let snapshots_dir = safety_snapshots_dir_for_db(db.path());
+    let has_incoming_peers = !peer_envelopes.is_empty();
+
+    let (mut report, upload_bundle) = tokio::task::spawn_blocking(move || {
+        let mut conn = db_clone.get_conn()?;
+        let mut report = RelaySyncReport::new(RelayMode::Cloud, downloaded_covers);
+        report.skipped_unchanged_peers = skipped_unchanged_peers;
+        report.partial_failure = !skipped_peers.is_empty();
+        report.skipped_peers = skipped_peers;
+        report.clock_skew_ms = clock_skew_ms;
+
+        // 有远端待合并变更时，按 12 小时节流自动存一份本地轻量 .tachibk 安全回滚点
+        if has_incoming_peers {
+            match maybe_create_safety_snapshot(&conn, &thumb_clone, &snapshots_dir, false) {
+                Ok(Some(path)) => {
+                    report.safety_snapshot_path = Some(path.display().to_string());
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "生成同步前自动安全快照失败（不影响继续同步）");
                 }
             }
         }
+
+        for (env, fp) in peer_envelopes {
+            apply_peer_envelope(&mut conn, env, Some(&fp), &mut report)?;
+        }
+
+        // 上传短路判断：本机无待推改动、本次未合并入新变更、且服务器上自己的槽位存在且指纹匹配上次上传
+        let self_slot_matches = remote_self_fp_clone
+            .as_deref()
+            .is_some_and(|rfp| !cfg_clone.last_uploaded_sha256.is_empty() && rfp == cfg_clone.last_uploaded_sha256);
+        let need_upload =
+            cfg_clone.local_dirty || report.total_applied() > 0 || !self_slot_matches;
+
+        if !need_upload {
+            report.skipped_upload = true;
+            return Ok::<_, CoreError>((report, None));
+        }
+
+        let (local_env, local_covers) =
+            build_local_envelope(&conn, &cfg_clone.client_id, &cfg_clone.device_name)?;
+        let payload = encode_envelope_gzip(&local_env)?;
+        Ok::<_, CoreError>((report, Some((payload, local_covers))))
+    })
+    .await??;
+
+    // 3) 仅在需要上传时，上传缺失封面与本机状态包
+    if let Some((local_payload, local_covers)) = upload_bundle {
+        for hash in local_covers {
+            let cov_url = format!("{base}/v1/rooms/{room_id}/covers/{hash}.webp");
+            let exists = client
+                .head(&cov_url)
+                .header("Authorization", &auth_header)
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            if !exists {
+                if let Some(bytes) = load_sync_cover(&thumb_cache, &hash)? {
+                    if client
+                        .put(&cov_url)
+                        .header("Authorization", &auth_header)
+                        .header("Content-Type", "image/webp")
+                        .body(bytes)
+                        .send()
+                        .await
+                        .map(|r| r.status().is_success())
+                        .unwrap_or(false)
+                    {
+                        report.uploaded_covers += 1;
+                    }
+                }
+            }
+        }
+
+        let payload_sha = sha256_hex(&local_payload);
+        let put_url = format!("{base}/v1/rooms/{room_id}/devices/{self_filename}");
+        let put_resp = match client
+            .put(&put_url)
+            .header("Authorization", &auth_header)
+            .header("Content-Type", "application/gzip")
+            .body(local_payload)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let (code, msg) = classify_cloud_sync_error(&e.to_string());
+                persist_relay_error(&db, code, &msg);
+                return Err(CoreError::InvalidInput(msg));
+            }
+        };
+
+        if !put_resp.status().is_success() {
+            let raw = format!("上传云同步状态失败: HTTP {}", put_resp.status());
+            let (code, msg) = classify_cloud_sync_error(&raw);
+            persist_relay_error(&db, code, &msg);
+            return Err(CoreError::InvalidInput(msg));
+        }
+        let put_body = put_resp.json::<CloudPutResp>().await.ok();
+        let confirmed_sha = put_body
+            .map(|b| b.sha256)
+            .filter(|s| s.len() == 64)
+            .unwrap_or(payload_sha);
+        cfg.last_uploaded_sha256 = confirmed_sha;
     }
 
-    let put_url = format!("{base}/v1/rooms/{room_id}/devices/{self_filename}");
-    let put_resp = client
-        .put(&put_url)
-        .header("Authorization", &auth_header)
-        .header("Content-Type", "application/gzip")
-        .body(local_payload)
-        .send()
-        .await
-        .map_err(|e| CoreError::InvalidInput(format!("上传云同步状态失败: {e}")))?;
-
-    if !put_resp.status().is_success() {
-        return Err(CoreError::InvalidInput(format!(
-            "上传云同步状态失败: HTTP {}",
-            put_resp.status()
-        )));
+    // 只有在没有部分失败时才清空错误；但已成功上传时一定清除 local_dirty
+    cfg.local_dirty = false;
+    if !report.partial_failure {
+        cfg.last_sync_at = now_unix_ms();
+        cfg.last_error_code = None;
+        cfg.last_error_message = None;
+        cfg.last_error_at = None;
+    } else if let Some(first) = report.skipped_peers.first() {
+        cfg.last_error_code = Some("partial_peer_failure".to_string());
+        cfg.last_error_message = Some(format!(
+            "部分设备包拉取失败（{}：{}），下次将自动重试",
+            first.filename, first.reason
+        ));
+        cfg.last_error_at = Some(now_unix_ms());
     }
-
-    cfg.last_sync_at = now_unix_ms();
-    report.synced_at = cfg.last_sync_at;
+    report.synced_at = now_unix_ms();
     let cfg_save = cfg.clone();
     tokio::task::spawn_blocking(move || {
         let conn = db.get_conn()?;
@@ -1216,23 +1743,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut report = RelaySyncReport {
-            mode: RelayMode::Cloud,
-            synced_at: now_unix_ms(),
-            peers_merged: 0,
-            applied_works: 0,
-            applied_chapters: 0,
-            applied_marks: 0,
-            applied_collections: 0,
-            applied_durations: 0,
-            applied_personal_lists: 0,
-            applied_ledger_records: 0,
-            applied_cooldowns: 0,
-            uploaded_covers: 0,
-            downloaded_covers: 0,
-            unmatched_details: Vec::new(),
-        };
-        apply_peer_envelope(&mut conn, env, &mut report).unwrap();
+        let mut report = RelaySyncReport::new(RelayMode::Cloud, 0);
+        apply_peer_envelope(&mut conn, env, Some("test-sha"), &mut report).unwrap();
         assert_eq!(report.peers_merged, 1);
 
         let dropped_cnt: i64 = conn
@@ -1255,6 +1767,236 @@ mod tests {
             .unwrap();
         assert_eq!(dropped_cnt, 1);
         assert_eq!(authors_cnt, 1);
+    }
+
+    #[test]
+    fn safety_snapshot_keeps_latest_three_and_restores_cleanly() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("snap.db")).unwrap();
+        let cache = ThumbnailCache::new(tmp.path().join("cache")).unwrap();
+        let snap_dir = safety_snapshots_dir_for_db(db.path());
+        let mut conn = db.get_conn().unwrap();
+
+        // 连续强制生成 5 份安全快照，应自动滚动仅保留最新 3 份
+        for i in 0..5u64 {
+            std::thread::sleep(std::time::Duration::from_millis(5 + i));
+            let created = maybe_create_safety_snapshot(&conn, &cache, &snap_dir, true).unwrap();
+            assert!(created.is_some());
+        }
+        let items = list_safety_snapshots_in_dir(&snap_dir).unwrap();
+        assert_eq!(items.len(), SAFETY_SNAPSHOT_KEEP_COUNT);
+
+        // 非强制模式在 12 小时内应直接跳过
+        let skipped = maybe_create_safety_snapshot(&conn, &cache, &snap_dir, false).unwrap();
+        assert!(skipped.is_none());
+
+        // 验证最新快照可无报错还原
+        let report = restore_safety_snapshot_from_dir(
+            &mut conn,
+            &cache,
+            &snap_dir,
+            &items[0].filename,
+        )
+        .unwrap();
+        assert_eq!(report.matched_works, 0);
+    }
+
+    #[test]
+    fn error_classifier_maps_pin_auth_quota_and_network_clearly() {
+        assert_eq!(
+            classify_cloud_sync_error("InvalidCertificate(BadSignature)").0,
+            "tls_pin_mismatch"
+        );
+        assert_eq!(
+            classify_cloud_sync_error("HTTP 401 Unauthorized").0,
+            "auth_failed"
+        );
+        assert_eq!(
+            classify_cloud_sync_error("HTTP 507 room storage quota exceeded").0,
+            "quota_exceeded"
+        );
+        assert_eq!(
+            classify_cloud_sync_error("tcp connect timeout").0,
+            "network_unreachable"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_sync_short_circuits_unchanged_and_recovers_after_server_wipe() {
+        use axum::{
+            body::Bytes,
+            extract::Path as AxumPath,
+            http::StatusCode,
+            routing::get,
+            Json, Router,
+        };
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Mutex,
+        };
+
+        #[derive(Default)]
+        struct MockRelay {
+            files: Mutex<HashMap<String, Vec<u8>>>,
+            get_device_hits: AtomicUsize,
+            put_device_hits: AtomicUsize,
+            force_clock_offset_ms: Mutex<i64>,
+        }
+
+        let mock = Arc::new(MockRelay::default());
+        let app = Router::new()
+            .route(
+                "/v1/rooms/{room}/devices",
+                get({
+                    let mock = Arc::clone(&mock);
+                    move || {
+                        let mock = Arc::clone(&mock);
+                        async move {
+                            let files = mock.files.lock().unwrap();
+                            let devices: Vec<serde_json::Value> = files
+                                .iter()
+                                .map(|(fname, bytes)| {
+                                    serde_json::json!({
+                                        "filename": fname,
+                                        "size": bytes.len(),
+                                        "updated_at": now_unix_ms(),
+                                        "sha256": sha256_hex(bytes),
+                                    })
+                                })
+                                .collect();
+                            let offset = *mock.force_clock_offset_ms.lock().unwrap();
+                            Json(serde_json::json!({
+                                "devices": devices,
+                                "server_time": now_unix_ms() + offset,
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/v1/rooms/{room}/devices/{fname}",
+                get({
+                    let mock = Arc::clone(&mock);
+                    move |AxumPath((_room, fname)): AxumPath<(String, String)>| {
+                        let mock = Arc::clone(&mock);
+                        async move {
+                            mock.get_device_hits.fetch_add(1, Ordering::SeqCst);
+                            let files = mock.files.lock().unwrap();
+                            match files.get(&fname) {
+                                Some(b) => (StatusCode::OK, b.clone()),
+                                None => (StatusCode::NOT_FOUND, Vec::new()),
+                            }
+                        }
+                    }
+                })
+                .put({
+                    let mock = Arc::clone(&mock);
+                    move |AxumPath((_room, fname)): AxumPath<(String, String)>, body: Bytes| {
+                        let mock = Arc::clone(&mock);
+                        async move {
+                            mock.put_device_hits.fetch_add(1, Ordering::SeqCst);
+                            let digest = sha256_hex(&body);
+                            mock.files.lock().unwrap().insert(fname, body.to_vec());
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "size": body.len(),
+                                "sha256": digest,
+                                "server_time": now_unix_ms(),
+                            }))
+                        }
+                    }
+                }),
+            )
+            .with_state(());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 预先在模拟服务器上放入一个手机对端包
+        let peer_env = SyncRelayEnvelope {
+            schema_version: 2,
+            client_id: "phone-peer-1".to_string(),
+            device_name: "Xiaomi Phone".to_string(),
+            generated_at: now_unix_ms(),
+            works: vec![],
+            chapters: vec![],
+            marks: vec![],
+            collections: vec![],
+            collection_items: vec![],
+            durations: vec![],
+            personal_lists: vec![],
+            personal_list_items: vec![],
+            ledger_records: vec![],
+            random_cooldowns: vec![],
+        };
+        let peer_gz = encode_envelope_gzip(&peer_env).unwrap();
+        mock.files
+            .lock()
+            .unwrap()
+            .insert("phone-peer-1.json.gz".to_string(), peer_gz);
+
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("cloud_test.db")).unwrap();
+        let cache = ThumbnailCache::new(tmp.path().join("cache")).unwrap();
+        let cfg = RelayConfig {
+            mode: RelayMode::Cloud,
+            cloud_url: format!("http://{addr}"),
+            cloud_passphrase: "test-passphrase-123".to_string(),
+            client_id: "pc-self-1".to_string(),
+            device_name: "Mienna PC".to_string(),
+            ..Default::default()
+        };
+        {
+            let conn = db.get_conn().unwrap();
+            save_relay_config(&conn, &cfg).unwrap();
+        }
+
+        // 第 1 次同步：下载对端包 + 上传本机包
+        let r1 = run_cloud_relay_sync(db.clone(), cache.clone(), cfg.clone())
+            .await
+            .unwrap();
+        assert_eq!(r1.peers_merged, 1);
+        assert!(!r1.skipped_upload);
+        assert_eq!(mock.get_device_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.put_device_hits.load(Ordering::SeqCst), 1);
+
+        // 第 2 次同步：对端和本机均无变化 -> 零下载、零上传短路！
+        let cfg2 = load_relay_config(&db.get_conn().unwrap()).unwrap();
+        let r2 = run_cloud_relay_sync(db.clone(), cache.clone(), cfg2)
+            .await
+            .unwrap();
+        assert_eq!(r2.peers_merged, 0);
+        assert_eq!(r2.skipped_unchanged_peers, 1);
+        assert!(r2.skipped_upload);
+        assert_eq!(mock.get_device_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.put_device_hits.load(Ordering::SeqCst), 1);
+
+        // 第 3 次同步：模拟 VPS 丢盘清零 -> 自动检测到本机槽位缺失并立刻补传！
+        mock.files.lock().unwrap().clear();
+        let cfg3 = load_relay_config(&db.get_conn().unwrap()).unwrap();
+        let r3 = run_cloud_relay_sync(db.clone(), cache.clone(), cfg3)
+            .await
+            .unwrap();
+        assert!(!r3.skipped_upload);
+        assert_eq!(mock.put_device_hits.load(Ordering::SeqCst), 2);
+        assert!(mock
+            .files
+            .lock()
+            .unwrap()
+            .contains_key("pc-self-1.json.gz"));
+
+        // 第 4 次同步：模拟本机与服务器时钟相差 20 分钟 -> 被时钟护栏拦截
+        *mock.force_clock_offset_ms.lock().unwrap() = 20 * 60 * 1000;
+        let cfg4 = load_relay_config(&db.get_conn().unwrap()).unwrap();
+        let err = run_cloud_relay_sync(db.clone(), cache.clone(), cfg4)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("系统时间"));
+
+        server_task.abort();
     }
 
     #[tokio::test]

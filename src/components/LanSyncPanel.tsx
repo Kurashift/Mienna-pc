@@ -15,14 +15,18 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Smartphone,
+  Trash2,
   Wifi,
   X,
 } from "lucide-react";
 import {
   COMPANION_LINKS,
   buildCloudSyncShareUri,
+  deleteCloudRoomDevice,
+  fetchCloudRoomDevices,
   fetchLanStatus,
   fetchRelayConfig,
+  fetchRelayStatus,
   fetchSyncClients,
   getLibrarySourceMode,
   isRelaySyncRunning,
@@ -39,12 +43,14 @@ import {
   updateLanSettings,
   updateRelayConfig,
   verifyPhonePeer,
+  type CloudRoomDeviceInfo,
   type LanStatusResponse,
   type LibrarySourceMode,
   type RelayConfig,
   type RelayMode,
   type RelaySyncReport,
   type SyncClientItem,
+  type SyncStatusSnapshot,
 } from "../api/client";
 
 type SyncTab = "cloud" | "lan";
@@ -71,12 +77,30 @@ function formatRelativeTime(ts: number): string {
 function LiveStatusDot({
   active,
   syncing,
+  pending = false,
+  hasError = false,
 }: {
   active: boolean;
   syncing: boolean;
+  pending?: boolean;
+  hasError?: boolean;
 }) {
   if (syncing) {
     return <RefreshCw className="h-4 w-4 shrink-0 animate-spin text-primary" />;
+  }
+  if (hasError) {
+    return (
+      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+        <span className="h-2 w-2 rounded-full bg-error" />
+      </span>
+    );
+  }
+  if (pending) {
+    return (
+      <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+        <span className="h-2 w-2 rounded-full bg-secondary" />
+      </span>
+    );
   }
   if (!active) {
     return (
@@ -93,8 +117,14 @@ function LiveStatusDot({
   );
 }
 
+function formatSizeCompact(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
-  const [activeTab, setActiveTab] = useState<SyncTab>("cloud");
+  const [activeTab, setActiveTab] = useState<SyncTab>("lan");
   const [tabInitialized, setTabInitialized] = useState(false);
 
   const [status, setStatus] = useState<LanStatusResponse | null>(null);
@@ -130,6 +160,7 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
 
   // 云同步与高级备用中转状态
   const [relay, setRelay] = useState<RelayConfig | null>(null);
+  const [relayStatus, setRelayStatus] = useState<SyncStatusSnapshot | null>(null);
   const [cloudUrl, setCloudUrl] = useState("");
   const [cloudPassphrase, setCloudPassphrase] = useState("");
   const [advancedRelayMode, setAdvancedRelayMode] = useState<
@@ -145,6 +176,10 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
   );
   const [relayError, setRelayError] = useState<string | null>(null);
   const [relayReport, setRelayReport] = useState<RelaySyncReport | null>(null);
+  const [roomDevices, setRoomDevices] = useState<CloudRoomDeviceInfo[]>([]);
+  const [roomDevicesLoading, setRoomDevicesLoading] = useState(false);
+  const [roomDevicesError, setRoomDevicesError] = useState<string | null>(null);
+  const [deletingDevice, setDeletingDevice] = useState<string | null>(null);
 
   useEffect(() => {
     return subscribeLibrarySource(() => {
@@ -154,16 +189,18 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
 
   const load = useCallback(async () => {
     try {
-      const [lan, syncList, relayCfg] = await Promise.all([
+      const [lan, syncList, relayCfg, st] = await Promise.all([
         fetchLanStatus(),
         fetchSyncClients(),
         fetchRelayConfig(),
+        fetchRelayStatus().catch(() => null),
       ]);
       setStatus(lan);
       setPortDraft(String(lan.port));
       setNameDraft(lan.device_name);
       setClients(syncList);
       setRelay(relayCfg);
+      setRelayStatus(st);
       setCloudUrl(relayCfg.cloud_url);
       setCloudPassphrase(relayCfg.cloud_passphrase);
       setRelayFolder(relayCfg.folder_path);
@@ -177,8 +214,8 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
       }
       if (!tabInitialized) {
         const lanHasActivity = lan.enabled || Boolean(loadPhonePeerConfig().baseUrl);
-        if (relayCfg.mode !== "cloud" && lanHasActivity) {
-          setActiveTab("lan");
+        if (relayCfg.mode === "cloud" && !lanHasActivity) {
+          setActiveTab("cloud");
         }
         setTabInitialized(true);
       }
@@ -195,13 +232,47 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
     return subscribeRelaySyncState(() => {
       const running = isRelaySyncRunning();
       setBgRelaySyncing(running);
-      if (!running) {
-        void fetchRelayConfig()
-          .then((cfg) => setRelay(cfg))
-          .catch(() => {});
-      }
+      void Promise.all([
+        fetchRelayConfig().catch(() => null),
+        fetchRelayStatus().catch(() => null),
+      ]).then(([cfg, st]) => {
+        if (cfg) setRelay(cfg);
+        if (st) setRelayStatus(st);
+      });
     });
   }, []);
+
+  const loadRoomDevices = useCallback(async () => {
+    setRoomDevicesLoading(true);
+    setRoomDevicesError(null);
+    try {
+      const list = await fetchCloudRoomDevices();
+      setRoomDevices(list);
+    } catch (err) {
+      setRoomDevicesError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRoomDevicesLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (advancedModalOpen && relay?.mode === "cloud" && relay.cloud_url.trim()) {
+      void loadRoomDevices();
+    }
+  }, [advancedModalOpen, relay?.mode, relay?.cloud_url, loadRoomDevices]);
+
+  const handleDeleteRoomDevice = async (filename: string) => {
+    setDeletingDevice(filename);
+    setRoomDevicesError(null);
+    try {
+      await deleteCloudRoomDevice(filename);
+      setRoomDevices((prev) => prev.filter((d) => d.filename !== filename));
+    } catch (err) {
+      setRoomDevicesError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingDevice(null);
+    }
+  };
 
   const isPhoneLinked = Boolean(phoneUrl.trim() && phoneToken.trim());
   const cloudEnabled = relay?.mode === "cloud";
@@ -210,7 +281,16 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
   const cloudShareUri = cloudConfigured
     ? buildCloudSyncShareUri(cloudUrl, cloudPassphrase)
     : "";
-  const isCloudSyncing = relayBusy || bgRelaySyncing;
+  const isCloudSyncing =
+    relayBusy || bgRelaySyncing || Boolean(relayStatus?.syncing);
+  const cloudDirty = Boolean(
+    cloudEnabled && (relayStatus?.dirty || relay?.local_dirty),
+  );
+  const cloudLastError =
+    relayError ??
+    (cloudEnabled
+      ? (relayStatus?.last_error_message ?? relay?.last_error_message ?? null)
+      : null);
   const lanActive = Boolean(status?.running || isPhoneLinked);
 
   const applyUpdate = async (payload: {
@@ -390,23 +470,8 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
         </div>
       </div>
 
-      {/* 顶部双栏分段切换：云同步 | 局域网 */}
+      {/* 顶部双栏分段切换：局域网 | 云同步 */}
       <div className="grid grid-cols-2 gap-1 rounded-2xl bg-surface-container-high p-1">
-        <button
-          type="button"
-          onClick={() => setActiveTab("cloud")}
-          className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-medium transition-colors ${
-            activeTab === "cloud"
-              ? "bg-secondary-container text-on-secondary-container"
-              : "text-on-surface-variant hover:text-on-surface"
-          }`}
-        >
-          <Cloud className="h-4 w-4" />
-          <span>云同步</span>
-          {cloudEnabled && (
-            <span className="h-1.5 w-1.5 rounded-full bg-tertiary" />
-          )}
-        </button>
         <button
           type="button"
           onClick={() => setActiveTab("lan")}
@@ -422,6 +487,21 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
             <span className="h-1.5 w-1.5 rounded-full bg-tertiary" />
           )}
         </button>
+        <button
+          type="button"
+          onClick={() => setActiveTab("cloud")}
+          className={`flex cursor-pointer items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-medium transition-colors ${
+            activeTab === "cloud"
+              ? "bg-secondary-container text-on-secondary-container"
+              : "text-on-surface-variant hover:text-on-surface"
+          }`}
+        >
+          <Cloud className="h-4 w-4" />
+          <span>云同步</span>
+          {cloudEnabled && (
+            <span className="h-1.5 w-1.5 rounded-full bg-tertiary" />
+          )}
+        </button>
       </div>
 
       {/* Tab 1 · 云同步 */}
@@ -431,18 +511,33 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
           <section className="rounded-2xl bg-surface-container-low px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-3">
-                <LiveStatusDot active={cloudEnabled} syncing={isCloudSyncing} />
+                <LiveStatusDot
+                  active={cloudEnabled}
+                  syncing={isCloudSyncing}
+                  pending={cloudDirty}
+                  hasError={Boolean(cloudLastError)}
+                />
                 <div>
                   <div className="text-sm font-medium text-on-surface">
                     {isCloudSyncing
                       ? "同步中…"
-                      : cloudEnabled
-                        ? "运行中"
-                        : "未启用"}
+                      : cloudLastError
+                        ? "同步异常"
+                        : cloudDirty
+                          ? "待同步"
+                          : cloudEnabled
+                            ? "已同步"
+                            : "未启用"}
                   </div>
-                  {relay && relay.last_sync_at > 0 && !isCloudSyncing && (
+                  {!isCloudSyncing && (
                     <div className="mt-0.5 text-xs text-on-surface-variant">
-                      {formatRelativeTime(relay.last_sync_at)}
+                      {cloudDirty
+                        ? "本地改动等待自动推送"
+                        : relay && relay.last_sync_at > 0
+                          ? formatRelativeTime(relay.last_sync_at)
+                          : cloudEnabled
+                            ? "等待首次同步"
+                            : ""}
                     </div>
                   )}
                 </div>
@@ -469,22 +564,25 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
               </div>
             </div>
 
-            {relayError && (
+            {cloudLastError && (
               <div className="mt-3 rounded-xl bg-error-container/60 px-3.5 py-2 text-xs text-on-error-container">
-                {relayError}
+                {cloudLastError}
               </div>
             )}
 
             {relayReport && (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-outline-variant/40 pt-3 text-xs text-on-surface-variant">
                 <span>
-                  合并设备 {relayReport.peers_merged} · 更新{" "}
-                  {relayReport.applied_chapters +
-                    relayReport.applied_works +
-                    relayReport.applied_marks +
-                    relayReport.applied_collections +
-                    (relayReport.applied_personal_lists ?? 0) +
-                    (relayReport.applied_ledger_records ?? 0)}
+                  {relayReport.peers_merged === 0 && relayReport.skipped_upload
+                    ? "已是最新（无需传输）"
+                    : `合并设备 ${relayReport.peers_merged} · 更新 ${
+                        relayReport.applied_chapters +
+                        relayReport.applied_works +
+                        relayReport.applied_marks +
+                        relayReport.applied_collections +
+                        (relayReport.applied_personal_lists ?? 0) +
+                        (relayReport.applied_ledger_records ?? 0)
+                      }`}
                 </span>
                 {relayReport.unmatched_details.length > 0 && (
                   <button
@@ -927,6 +1025,85 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
                         </div>
                       ))}
                     </div>
+                  )}
+                </div>
+              )}
+
+              {/* 云同步房间设备清理（仅已启用云同步时显示） */}
+              {cloudEnabled && cloudConfigured && (
+                <div className="flex flex-col gap-2.5 border-t border-outline-variant/40 pt-4">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-primary">
+                      房间设备
+                    </span>
+                    <button
+                      type="button"
+                      disabled={roomDevicesLoading}
+                      onClick={() => void loadRoomDevices()}
+                      className="flex cursor-pointer items-center gap-1 text-[11px] text-on-surface-variant hover:text-on-surface disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3 w-3 ${roomDevicesLoading ? "animate-spin" : ""}`}
+                      />
+                      刷新
+                    </button>
+                  </div>
+
+                  {roomDevicesError && (
+                    <div className="rounded-xl bg-error-container/60 px-3 py-2 text-xs text-on-error-container">
+                      {roomDevicesError}
+                    </div>
+                  )}
+
+                  {roomDevices.length > 0 ? (
+                    <div className="flex flex-col divide-y divide-outline-variant/40 rounded-xl bg-surface-container px-3">
+                      {roomDevices.map((dev) => (
+                        <div
+                          key={dev.filename}
+                          className="flex items-center justify-between gap-2 py-2.5 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1.5 truncate text-on-surface">
+                              <span className="truncate">
+                                {dev.device_name ||
+                                  dev.filename.replace(/\.json\.gz$/, "")}
+                              </span>
+                              {dev.is_self && (
+                                <span className="shrink-0 rounded-full bg-secondary-container px-1.5 py-0.5 text-[10px] text-on-secondary-container">
+                                  本机
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-on-surface-variant">
+                              {formatSizeCompact(dev.size)}
+                              {dev.updated_at > 0
+                                ? ` · ${formatRelativeTime(dev.updated_at)}`
+                                : ""}
+                            </div>
+                          </div>
+                          {!dev.is_self && (
+                            <button
+                              type="button"
+                              disabled={deletingDevice === dev.filename}
+                              onClick={() =>
+                                void handleDeleteRoomDevice(dev.filename)
+                              }
+                              title="清理旧设备槽位"
+                              className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-error-container/60 hover:text-on-error-container disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    !roomDevicesLoading &&
+                    !roomDevicesError && (
+                      <div className="text-xs text-on-surface-variant/70">
+                        暂无已上传设备
+                      </div>
+                    )
                   )}
                 </div>
               )}

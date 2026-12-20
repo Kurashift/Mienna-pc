@@ -37,6 +37,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0005_personal_lists_and_history_sync",
         sql: include_str!("../../migrations/0005_personal_lists_and_history_sync.sql"),
     },
+    Migration {
+        version: 6,
+        name: "0006_sync_reliability",
+        sql: include_str!("../../migrations/0006_sync_reliability.sql"),
+    },
 ];
 
 fn now_unix_ms() -> i64 {

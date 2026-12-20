@@ -1351,7 +1351,7 @@ pub fn patch_work(conn: &Connection, work_id: i64, patch: &WorkPatchRequest) -> 
     let now = now_unix_ms();
     if let Some(fav) = patch.favorite {
         conn.execute(
-            "UPDATE works SET favorite = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE works SET favorite = ?1, favorite_updated_at = ?2, updated_at = ?2 WHERE id = ?3",
             params![i64::from(fav), now, work_id],
         )?;
     }
@@ -1360,14 +1360,14 @@ pub fn patch_work(conn: &Connection, work_id: i64, patch: &WorkPatchRequest) -> 
             return Err(CoreError::InvalidInput(format!("不支持的阅读模式: {mode}")));
         }
         conn.execute(
-            "UPDATE works SET reading_mode = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE works SET reading_mode = ?1, reader_prefs_updated_at = ?2, updated_at = ?2 WHERE id = ?3",
             params![mode, now, work_id],
         )?;
     }
     if let Some(offset) = patch.spread_offset {
         let clamped = if offset <= 0 { 0 } else { 1 };
         conn.execute(
-            "UPDATE works SET spread_offset = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE works SET spread_offset = ?1, reader_prefs_updated_at = ?2, updated_at = ?2 WHERE id = ?3",
             params![clamped, now, work_id],
         )?;
     }
@@ -1379,7 +1379,7 @@ pub fn patch_work(conn: &Connection, work_id: i64, patch: &WorkPatchRequest) -> 
             Some(normalized)
         };
         conn.execute(
-            "UPDATE works SET translated_title = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE works SET translated_title = ?1, title_updated_at = ?2, updated_at = ?2 WHERE id = ?3",
             params![val, now, work_id],
         )?;
     }

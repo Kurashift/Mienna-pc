@@ -1,10 +1,23 @@
 pub mod tls;
 
 use std::{
+    io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::UNIX_EPOCH,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 use axum::{
     body::Bytes,
@@ -100,17 +113,31 @@ pub struct DeviceEntry {
     pub filename: String,
     pub size: u64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub sha256: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DeviceListResponse {
     pub devices: Vec<DeviceEntry>,
+    #[serde(default)]
+    pub server_time: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PutOkResponse {
     pub ok: bool,
     pub size: usize,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub server_time: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeleteOkResponse {
+    pub ok: bool,
+    pub deleted: bool,
 }
 
 #[derive(Debug)]
@@ -151,7 +178,9 @@ pub fn build_router(config: RelayServerConfig) -> Router {
         .route("/v1/rooms/{room}/devices", get(list_devices_handler))
         .route(
             "/v1/rooms/{room}/devices/{filename}",
-            get(get_device_handler).put(put_device_handler),
+            get(get_device_handler)
+                .put(put_device_handler)
+                .delete(delete_device_handler),
         )
         .route(
             "/v1/rooms/{room}/covers/{filename}",
@@ -219,9 +248,7 @@ fn validate_cover_filename(filename: &str) -> Result<(), ApiError> {
     let stem = &filename[..filename.len() - ".webp".len()];
     if stem.len() < 16
         || stem.len() > 64
-        || !stem
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F'))
+        || !stem.bytes().all(|b| b.is_ascii_hexdigit())
     {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -322,14 +349,28 @@ fn verify_or_init_room(
             format!("create room covers dir failed: {e}"),
         )
     })?;
-    let tmp = rdir.join(".token_hash.tmp");
-    std::fs::write(&tmp, &provided_hash).map_err(|e| {
+    let tmp = rdir.join(format!(
+        ".token_hash.{}.{}.tmp",
+        std::process::id(),
+        TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut f = std::fs::File::create(&tmp).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("create token hash failed: {e}"),
+        )
+    })?;
+    f.write_all(provided_hash.as_bytes()).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("write token hash failed: {e}"),
         )
     })?;
+    let _ = f.sync_all();
+    drop(f);
     std::fs::rename(&tmp, &token_hash_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("commit token hash failed: {e}"),
@@ -385,6 +426,28 @@ fn check_quota(
     Ok(())
 }
 
+fn sha256_sidecar_path(target: &Path) -> PathBuf {
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("payload");
+    target.with_file_name(format!(".{fname}.sha256"))
+}
+
+fn read_or_compute_sha256(target: &Path) -> Option<String> {
+    let sidecar = sha256_sidecar_path(target);
+    if let Ok(s) = std::fs::read_to_string(&sidecar) {
+        let trimmed = s.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+    }
+    let bytes = std::fs::read(target).ok()?;
+    let digest = sha256_hex(&bytes);
+    let _ = atomic_write(&sidecar, digest.as_bytes());
+    Some(digest)
+}
+
 fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), ApiError> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {
@@ -394,21 +457,32 @@ fn atomic_write(target: &Path, bytes: &[u8]) -> Result<(), ApiError> {
             )
         })?;
     }
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        ".{}.{}.tmp",
+        ".{}.{}.{}.tmp",
         target
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("payload"),
-        std::process::id()
+        std::process::id(),
+        seq,
     );
     let tmp = target.with_file_name(tmp_name);
-    std::fs::write(&tmp, bytes).map_err(|e| {
+    let mut file = std::fs::File::create(&tmp).map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("create temp payload failed: {e}"),
+        )
+    })?;
+    file.write_all(bytes).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
         ApiError::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("write payload failed: {e}"),
         )
     })?;
+    let _ = file.sync_all();
+    drop(file);
     std::fs::rename(&tmp, target).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         ApiError::new(
@@ -450,10 +524,12 @@ async fn list_devices_handler(
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_millis() as i64)
                         .unwrap_or(0);
+                    let sha256 = read_or_compute_sha256(&path).unwrap_or_default();
                     out.push(DeviceEntry {
                         filename: fname.to_string(),
                         size: meta.len(),
                         updated_at,
+                        sha256,
                     });
                 }
             }
@@ -464,7 +540,10 @@ async fn list_devices_handler(
     .await
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
-    Ok(Json(DeviceListResponse { devices }))
+    Ok(Json(DeviceListResponse {
+        devices,
+        server_time: now_unix_ms(),
+    }))
 }
 
 async fn get_device_handler(
@@ -475,9 +554,13 @@ async fn get_device_handler(
     validate_room_id(&room)?;
     validate_device_filename(&filename)?;
     let token = extract_bearer_token(&headers)?;
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().trim_start_matches("W/").trim_matches('"').to_ascii_lowercase());
     let cfg = state.config.clone();
 
-    let bytes = tokio::task::spawn_blocking(move || {
+    let (maybe_bytes, etag) = tokio::task::spawn_blocking(move || {
         let Some(rdir) = verify_or_init_room(&cfg, &room, &token, false)? else {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "room not found"));
         };
@@ -485,21 +568,42 @@ async fn get_device_handler(
         if !target.exists() {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "device not found"));
         }
-        std::fs::read(&target).map_err(|e| {
+        let digest = read_or_compute_sha256(&target).unwrap_or_default();
+        if let Some(ref inm) = if_none_match {
+            if !digest.is_empty() && inm == &digest {
+                return Ok((None, digest));
+            }
+        }
+        let bytes = std::fs::read(&target).map_err(|e| {
             ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 format!("read device payload failed: {e}"),
             )
-        })
+        })?;
+        Ok((Some(bytes), digest))
     })
     .await
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    let Some(bytes) = maybe_bytes else {
+        let mut resp = Response::new(axum::body::Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(val) = HeaderValue::from_str(&format!("\"{etag}\"")) {
+            resp.headers_mut().insert(header::ETAG, val);
+        }
+        return Ok(resp);
+    };
 
     let mut resp = Response::new(axum::body::Body::from(bytes));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/gzip"),
     );
+    if !etag.is_empty() {
+        if let Ok(val) = HeaderValue::from_str(&format!("\"{etag}\"")) {
+            resp.headers_mut().insert(header::ETAG, val);
+        }
+    }
     Ok(resp)
 }
 
@@ -517,18 +621,63 @@ async fn put_device_handler(
     }
     let cfg = state.config.clone();
     let size = body.len();
+    let digest = sha256_hex(&body);
+    let digest_clone = digest.clone();
 
     tokio::task::spawn_blocking(move || {
         let rdir = verify_or_init_room(&cfg, &room, &token, true)?
             .ok_or_else(|| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "init room failed"))?;
         let target = rdir.join("devices").join(&filename);
         check_quota(&cfg, &rdir, &target, body.len() as u64)?;
-        atomic_write(&target, &body)
+        atomic_write(&target, &body)?;
+        let sidecar = sha256_sidecar_path(&target);
+        let _ = atomic_write(&sidecar, digest_clone.as_bytes());
+        Ok::<_, ApiError>(())
     })
     .await
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
-    Ok(Json(PutOkResponse { ok: true, size }))
+    Ok(Json(PutOkResponse {
+        ok: true,
+        size,
+        sha256: digest,
+        server_time: now_unix_ms(),
+    }))
+}
+
+async fn delete_device_handler(
+    State(state): State<Arc<RelayServerState>>,
+    AxumPath((room, filename)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<DeleteOkResponse>, ApiError> {
+    validate_room_id(&room)?;
+    validate_device_filename(&filename)?;
+    let token = extract_bearer_token(&headers)?;
+    let cfg = state.config.clone();
+
+    let deleted = tokio::task::spawn_blocking(move || {
+        let Some(rdir) = verify_or_init_room(&cfg, &room, &token, false)? else {
+            return Ok::<_, ApiError>(false);
+        };
+        let target = rdir.join("devices").join(&filename);
+        let sidecar = sha256_sidecar_path(&target);
+        let _ = std::fs::remove_file(&sidecar);
+        if target.exists() {
+            std::fs::remove_file(&target).map_err(|e| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("delete device payload failed: {e}"),
+                )
+            })?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .await
+    .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
+
+    Ok(Json(DeleteOkResponse { ok: true, deleted }))
 }
 
 async fn head_cover_handler(
@@ -614,6 +763,7 @@ async fn put_cover_handler(
     }
     let cfg = state.config.clone();
     let size = body.len();
+    let digest = sha256_hex(&body);
 
     tokio::task::spawn_blocking(move || {
         let rdir = verify_or_init_room(&cfg, &room, &token, true)?
@@ -625,7 +775,12 @@ async fn put_cover_handler(
     .await
     .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
 
-    Ok(Json(PutOkResponse { ok: true, size }))
+    Ok(Json(PutOkResponse {
+        ok: true,
+        size,
+        sha256: digest,
+        server_time: now_unix_ms(),
+    }))
 }
 
 #[cfg(test)]
@@ -756,5 +911,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn concurrent_puts_etag_304_and_device_deletion_work_safely() {
+        let dir = tempdir().unwrap();
+        let cfg = RelayServerConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let app = build_router(cfg);
+        let room = "fedcba9876543210fedcba98";
+        let token = "c".repeat(64);
+
+        // 1. 并发 16 次 PUT 同一个设备文件，不得因 .tmp 冲突报错
+        let mut handles = Vec::new();
+        for i in 0..16u32 {
+            let app_i = app.clone();
+            let tok = token.clone();
+            handles.push(tokio::spawn(async move {
+                let payload = format!("payload-{i:02}-{}", "x".repeat(512));
+                let resp = app_i
+                    .oneshot(
+                        Request::builder()
+                            .method("PUT")
+                            .uri(format!("/v1/rooms/{room}/devices/pc-concurrent.json.gz"))
+                            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                            .body(Body::from(payload.into_bytes()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        // 2. 列举设备必须返回 sha256 与 server_time
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/rooms/{room}/devices"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let list: DeviceListResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(list.devices.len(), 1);
+        assert_eq!(list.devices[0].sha256.len(), 64);
+        assert!(list.server_time > 0);
+        let etag = list.devices[0].sha256.clone();
+
+        // 3. If-None-Match 命中直接返回 304
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/rooms/{room}/devices/pc-concurrent.json.gz"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .header(header::IF_NONE_MATCH, format!("\"{etag}\""))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+        // 4. DELETE 删除旧设备槽位后列举为空
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/rooms/{room}/devices/pc-concurrent.json.gz"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let del: DeleteOkResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(del.deleted);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/rooms/{room}/devices"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after: DeviceListResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(after.devices.is_empty());
     }
 }
