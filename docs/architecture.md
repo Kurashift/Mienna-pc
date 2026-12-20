@@ -238,7 +238,7 @@ flowchart TD
   - **手机端（Mihon Vienna 内置）**：
     1. **内置 `MiennaSource`**（参考 `AndroidSourceManager` 注册内置 `LocalSource` 的方式）：免装外部插件 APK，扫码配对后即可在 Wi-Fi 下直接浏览电脑完整本子库、在线串流看图，或复用 Mihon 原生下载器缓存到手机离线阅读。
     2. **内置 Mienna 双向同步服务**：基于 `sync_uid` + `content_hash` + `updated_at`（软删除走 `deleted_at`），实现手机 ↔ 电脑间的**页级阅读进度、已读状态、收藏、中文译名壳（`translated_title`）与自定义元数据**的增量双向合并。
-  - **未来可选扩展**：若后续需要兼容未改源码的原版 Mihon，可在 PC 端 `Axum` 额外挂载轻量 Komga 兼容路由或提供独立 Extension APK，与内置方案互不冲突。
+  - **对称演进规划**：已敲定「对称双端（PC/手机互为客户端与服务端）+ 全量状态同步 v2 + `.tachibk` 通用备份 + WebDAV/共享目录离线错峰中转 + 精选文件推拉」分阶段路线（A → B → C），详见 [symmetric-sync-architecture.md](symmetric-sync-architecture.md)。
 
 ---
 
