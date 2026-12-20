@@ -212,7 +212,7 @@ export function LibraryToolsView({
 
   const tabItems = (
     [
-      { id: "translations", label: "译名互通", icon: Languages },
+      { id: "translations", label: "导入导出译名", icon: Languages },
       { id: "duplicates", label: "重复项合并", icon: CopyCheck },
       { id: "collections", label: "虚拟合集", icon: FolderPlus },
       { id: "journal", label: "事务日志", icon: History },

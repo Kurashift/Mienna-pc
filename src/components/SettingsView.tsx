@@ -519,22 +519,12 @@ export function SettingsView({
                 {(
                   [
                     {
-                      label: "导入本地作品",
-                      icon: Upload,
-                      onClick: onOpenImport,
-                    },
-                    {
-                      label: "译名互通",
-                      icon: Languages,
-                      onClick: () => setDataSubPage("translations"),
-                    },
-                    {
                       label: "多端同步",
                       icon: Cloud,
                       onClick: () => setDataSubPage("sync"),
                     },
                     {
-                      label: "备份与恢复",
+                      label: "备份与还原",
                       icon: ArchiveRestore,
                       onClick: () => setDataSubPage("backup"),
                     },
@@ -559,6 +549,41 @@ export function SettingsView({
                   </button>
                 ))}
               </section>
+
+              <div className="flex flex-col gap-2">
+                <div className="px-1 text-xs font-medium text-primary">
+                  导入与导出
+                </div>
+                <section className="overflow-hidden rounded-2xl bg-surface-container-low divide-y divide-outline-variant/40">
+                  {(
+                    [
+                      {
+                        label: "导入本地作品",
+                        icon: Upload,
+                        onClick: onOpenImport,
+                      },
+                      {
+                        label: "导入导出译名",
+                        icon: Languages,
+                        onClick: () => setDataSubPage("translations"),
+                      },
+                    ] as const
+                  ).map(({ label, icon: Icon, onClick }) => (
+                    <button
+                      key={label}
+                      type="button"
+                      onClick={onClick}
+                      className="flex w-full cursor-pointer items-center justify-between px-5 py-4 text-left transition-colors hover:bg-surface-container-high/60"
+                    >
+                      <span className="flex items-center gap-3.5 text-sm text-on-surface">
+                        <Icon className="h-4 w-4 text-on-surface-variant" />
+                        {label}
+                      </span>
+                      <ChevronRight className="h-4 w-4 text-on-surface-variant" />
+                    </button>
+                  ))}
+                </section>
+              </div>
             </div>
           )}
 
@@ -577,7 +602,7 @@ export function SettingsView({
                   <ArrowLeft className="h-4 w-4" />
                 </button>
                 <h2 className="text-base font-semibold text-on-surface">
-                  译名互通
+                  导入导出译名
                 </h2>
               </div>
               <LibraryToolsView
@@ -602,7 +627,7 @@ export function SettingsView({
                   <ArrowLeft className="h-4 w-4" />
                 </button>
                 <h2 className="text-base font-semibold text-on-surface">
-                  备份与恢复
+                  备份与还原
                 </h2>
               </div>
 
@@ -635,7 +660,7 @@ export function SettingsView({
                     className="flex cursor-pointer items-center gap-2 rounded-full bg-surface-container-high px-5 py-2 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
                   >
                     <Upload className="h-3.5 w-3.5" />
-                    恢复备份（.tachibk）
+                    还原备份（.tachibk）
                   </button>
                 </div>
 
