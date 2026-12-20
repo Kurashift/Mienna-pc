@@ -1112,4 +1112,31 @@ mod tests {
         assert!(parse_cloud_url_and_pin(&format!("http://69.12.91.97:5015#pin={hex64}")).is_err());
         assert!(parse_cloud_url_and_pin("https://69.12.91.97:5015#pin=short").is_err());
     }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_pinned_tls_relay_probe() {
+        let raw_url = std::env::var("MIENNA_TEST_RELAY_URL")
+            .expect("set MIENNA_TEST_RELAY_URL=https://IP:PORT#pin=...");
+        let (base, pin) = parse_cloud_url_and_pin(&raw_url).unwrap();
+        let pin = pin.expect("expected #pin= fragment");
+
+        // 1. 正确指纹必须通过（并自动走 Windows 系统代理）
+        let ok_client = build_cloud_http_client(Some(pin)).unwrap();
+        let resp = ok_client
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .expect("pinned HTTPS request should succeed");
+        assert!(resp.status().is_success());
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("\"mienna-relay\""));
+
+        // 2. 篡改 1 bit 的错误指纹必须被 TLS 握手直接拦截
+        let mut wrong_pin = pin;
+        wrong_pin[0] ^= 0xFF;
+        let bad_client = build_cloud_http_client(Some(wrong_pin)).unwrap();
+        let bad_res = bad_client.get(format!("{base}/health")).send().await;
+        assert!(bad_res.is_err(), "wrong TLS pin must be rejected");
+    }
 }

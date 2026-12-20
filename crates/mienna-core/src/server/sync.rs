@@ -307,6 +307,7 @@ pub async fn pull_chapter_from_peer_handler(
     };
 
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| CoreError::InvalidInput(format!("创建 HTTP 客户端失败: {e}")))?;
@@ -425,6 +426,7 @@ pub async fn push_chapter_to_peer_handler(
 
     let size_bytes = payload.len();
     let client = reqwest::Client::builder()
+        .no_proxy()
         .timeout(std::time::Duration::from_secs(120))
         .build()
         .map_err(|e| CoreError::InvalidInput(format!("创建 HTTP 客户端失败: {e}")))?;
