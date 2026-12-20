@@ -1196,7 +1196,7 @@ export function LibraryView({
       {creatingCategory && (
         <PromptDialog
           title="新建书架分类"
-          placeholder="例如：最爱画师、蓝档案、纯爱"
+          placeholder="例如：最爱画师、碧蓝档案、纯爱"
           initialValue=""
           confirmLabel="创建"
           onSubmit={(val) => {
