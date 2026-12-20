@@ -107,6 +107,7 @@ impl ThumbnailCache {
         std::fs::create_dir_all(root_dir.join("covers"))?;
         std::fs::create_dir_all(root_dir.join("pages"))?;
         std::fs::create_dir_all(root_dir.join("scaled"))?;
+        std::fs::create_dir_all(root_dir.join("sync_covers"))?;
         Ok(Self {
             root_dir,
             locks: Arc::new(Mutex::new(HashMap::new())),
@@ -125,6 +126,17 @@ impl ThumbnailCache {
         self.root_dir
             .join("covers")
             .join(format!("{cache_key}.webp"))
+    }
+
+    pub fn sync_cover_path(&self, sha256_hex: &str) -> PathBuf {
+        let clean: String = sha256_hex
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(64)
+            .collect();
+        self.root_dir
+            .join("sync_covers")
+            .join(format!("{clean}.webp"))
     }
 
     pub fn page_thumb_cache_path(&self, chapter_id: i64, mtime: i64, page_index: usize) -> PathBuf {

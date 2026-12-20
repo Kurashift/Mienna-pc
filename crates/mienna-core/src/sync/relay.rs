@@ -1,0 +1,721 @@
+use std::{
+    collections::HashSet,
+    io::{Read, Write},
+    path::PathBuf,
+};
+
+use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use reqwest::Method;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    archive::cache::ThumbnailCache,
+    error::{CoreError, CoreResult},
+    new_sync_uid, now_unix_ms,
+    sync::{
+        get_sync_changes, load_sync_cover, merge_sync_changes, store_sync_cover,
+        CollectionItemSyncRecord, CollectionSyncRecord, DurationBucketSyncRecord,
+        IncomingChapterSync, IncomingWorkSync, MarkSyncRecord, SyncMergeRequest, UnmatchedSyncItem,
+    },
+};
+
+const RELAY_SETTINGS_KEY: &str = "sync_relay_config";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayMode {
+    Off,
+    Folder,
+    Webdav,
+}
+
+impl Default for RelayMode {
+    fn default() -> Self {
+        Self::Off
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayConfig {
+    #[serde(default)]
+    pub mode: RelayMode,
+    #[serde(default)]
+    pub folder_path: String,
+    #[serde(default)]
+    pub webdav_url: String,
+    #[serde(default)]
+    pub webdav_username: String,
+    #[serde(default)]
+    pub webdav_password: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub last_sync_at: i64,
+}
+
+impl Default for RelayConfig {
+    fn default() -> Self {
+        Self {
+            mode: RelayMode::Off,
+            folder_path: String::new(),
+            webdav_url: String::new(),
+            webdav_username: String::new(),
+            webdav_password: String::new(),
+            client_id: format!("mienna-pc-{}", new_sync_uid()),
+            device_name: "Mienna PC".to_string(),
+            last_sync_at: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RelayConfigUpdateRequest {
+    pub mode: Option<RelayMode>,
+    pub folder_path: Option<String>,
+    pub webdav_url: Option<String>,
+    pub webdav_username: Option<String>,
+    pub webdav_password: Option<String>,
+    pub device_name: Option<String>,
+}
+
+/// 跨传输层通用离线同步包（JSON + Gzip，局域网共享目录与 WebDAV 完全同构）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncRelayEnvelope {
+    pub schema_version: u32,
+    pub client_id: String,
+    pub device_name: String,
+    pub generated_at: i64,
+    #[serde(default)]
+    pub works: Vec<IncomingWorkSync>,
+    #[serde(default)]
+    pub chapters: Vec<IncomingChapterSync>,
+    #[serde(default)]
+    pub marks: Vec<MarkSyncRecord>,
+    #[serde(default)]
+    pub collections: Vec<CollectionSyncRecord>,
+    #[serde(default)]
+    pub collection_items: Vec<CollectionItemSyncRecord>,
+    #[serde(default)]
+    pub durations: Vec<DurationBucketSyncRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RelaySyncReport {
+    pub mode: RelayMode,
+    pub synced_at: i64,
+    pub peers_merged: usize,
+    pub applied_works: usize,
+    pub applied_chapters: usize,
+    pub applied_marks: usize,
+    pub applied_collections: usize,
+    pub applied_durations: usize,
+    pub uploaded_covers: usize,
+    pub downloaded_covers: usize,
+    pub unmatched_details: Vec<UnmatchedSyncItem>,
+}
+
+pub fn load_relay_config(conn: &Connection) -> CoreResult<RelayConfig> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = ?1",
+            [RELAY_SETTINGS_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut cfg: RelayConfig = match raw {
+        Some(s) => serde_json::from_str(&s).unwrap_or_default(),
+        None => RelayConfig::default(),
+    };
+    if cfg.client_id.trim().is_empty() {
+        cfg.client_id = format!("mienna-pc-{}", new_sync_uid());
+        save_relay_config(conn, &cfg)?;
+    }
+    Ok(cfg)
+}
+
+pub fn save_relay_config(conn: &Connection, cfg: &RelayConfig) -> CoreResult<()> {
+    let now = now_unix_ms();
+    let json = serde_json::to_string(cfg)
+        .map_err(|e| CoreError::InvalidInput(format!("序列化中转配置失败: {e}")))?;
+    conn.execute(
+        "INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
+        params![RELAY_SETTINGS_KEY, json, now],
+    )?;
+    Ok(())
+}
+
+pub fn build_local_envelope(
+    conn: &Connection,
+    client_id: &str,
+    device_name: &str,
+) -> CoreResult<(SyncRelayEnvelope, Vec<String>)> {
+    let snapshot = get_sync_changes(conn, 0)?;
+    let mut cover_hashes = HashSet::new();
+
+    let works: Vec<IncomingWorkSync> = snapshot
+        .works
+        .into_iter()
+        .filter(|w| w.deleted_at.is_none())
+        .map(|w| {
+            if let Some(ref h) = w.custom_cover_hash {
+                if !h.is_empty() {
+                    cover_hashes.insert(h.clone());
+                }
+            }
+            IncomingWorkSync {
+                sync_uid: Some(w.sync_uid),
+                rel_path: Some(w.rel_path),
+                translated_title: w.translated_title,
+                favorite: Some(w.favorite),
+                rating: w.rating,
+                notes: Some(w.notes),
+                reading_mode: Some(w.reading_mode),
+                spread_offset: Some(w.spread_offset),
+                hidden_at: w.hidden_at,
+                hidden_updated_at: Some(w.hidden_updated_at),
+                custom_cover_hash: w.custom_cover_hash,
+                custom_cover_updated_at: Some(w.custom_cover_updated_at),
+                updated_at: w.updated_at,
+            }
+        })
+        .collect();
+
+    let chapters: Vec<IncomingChapterSync> = snapshot
+        .chapters
+        .into_iter()
+        .filter(|c| c.deleted_at.is_none())
+        .map(|c| {
+            if let Some(ref h) = c.custom_cover_hash {
+                if !h.is_empty() {
+                    cover_hashes.insert(h.clone());
+                }
+            }
+            IncomingChapterSync {
+                sync_uid: Some(c.sync_uid),
+                content_hash: c.content_hash,
+                rel_path: Some(c.rel_path),
+                translated_title: c.translated_title,
+                read_page: Some(c.read_page),
+                is_read: Some(c.is_read),
+                bookmark: Some(c.bookmark),
+                bookmark_updated_at: Some(c.bookmark_updated_at),
+                last_read_at: c.last_read_at,
+                marked_read_at: c.marked_read_at,
+                last_opened_at: c.last_opened_at,
+                custom_cover_hash: c.custom_cover_hash,
+                custom_cover_updated_at: Some(c.custom_cover_updated_at),
+                updated_at: c.updated_at,
+            }
+        })
+        .collect();
+
+    let envelope = SyncRelayEnvelope {
+        schema_version: 2,
+        client_id: client_id.to_string(),
+        device_name: device_name.to_string(),
+        generated_at: snapshot.server_time,
+        works,
+        chapters,
+        marks: snapshot.marks,
+        collections: snapshot.collections,
+        collection_items: snapshot.collection_items,
+        durations: snapshot.durations,
+    };
+
+    Ok((envelope, cover_hashes.into_iter().collect()))
+}
+
+pub fn encode_envelope_gzip(envelope: &SyncRelayEnvelope) -> CoreResult<Vec<u8>> {
+    let json_bytes = serde_json::to_vec(envelope)
+        .map_err(|e| CoreError::InvalidInput(format!("编码同步包失败: {e}")))?;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&json_bytes)?;
+    Ok(encoder.finish()?)
+}
+
+pub fn decode_envelope_gzip(raw: &[u8]) -> CoreResult<SyncRelayEnvelope> {
+    let data = if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+        let mut decoder = GzDecoder::new(raw);
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out)?;
+        out
+    } else {
+        raw.to_vec()
+    };
+    serde_json::from_slice(&data)
+        .map_err(|e| CoreError::InvalidInput(format!("解析同步包失败: {e}")))
+}
+
+fn collect_envelope_cover_hashes(env: &SyncRelayEnvelope) -> Vec<String> {
+    let mut set = HashSet::new();
+    for w in &env.works {
+        if let Some(ref h) = w.custom_cover_hash {
+            if h.len() >= 16 {
+                set.insert(h.clone());
+            }
+        }
+    }
+    for c in &env.chapters {
+        if let Some(ref h) = c.custom_cover_hash {
+            if h.len() >= 16 {
+                set.insert(h.clone());
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn apply_peer_envelope(
+    conn: &mut Connection,
+    env: SyncRelayEnvelope,
+    report: &mut RelaySyncReport,
+) -> CoreResult<()> {
+    let req = SyncMergeRequest {
+        client_id: env.client_id.clone(),
+        device_name: env.device_name.clone(),
+        since: i64::MAX, // 中转消费不需要拉取服务端变更列表
+        works: env.works,
+        chapters: env.chapters,
+        marks: env.marks,
+        collections: env.collections,
+        collection_items: env.collection_items,
+        durations: env.durations,
+    };
+    let merged = merge_sync_changes(conn, &req)?;
+    report.peers_merged += 1;
+    report.applied_works += merged.applied_works;
+    report.applied_chapters += merged.applied_chapters;
+    report.applied_marks += merged.applied_marks;
+    report.applied_collections += merged.applied_collections;
+    report.applied_durations += merged.applied_durations;
+    report.unmatched_details.extend(merged.unmatched_details);
+
+    let now = now_unix_ms();
+    conn.execute(
+        "INSERT INTO sync_relay_peers (client_id, device_name, last_consumed_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(client_id) DO UPDATE SET
+            device_name = excluded.device_name,
+            last_consumed_at = MAX(last_consumed_at, excluded.last_consumed_at),
+            updated_at = excluded.updated_at",
+        params![env.client_id, env.device_name, env.generated_at, now],
+    )?;
+    Ok(())
+}
+
+/// 在本地共享同步目录（如 Syncthing / 坚果云目录）执行一次离线错峰同步。
+pub fn run_folder_relay_sync(
+    conn: &mut Connection,
+    thumb_cache: &ThumbnailCache,
+    cfg: &mut RelayConfig,
+) -> CoreResult<RelaySyncReport> {
+    let root = PathBuf::from(cfg.folder_path.trim());
+    if cfg.folder_path.trim().is_empty() {
+        return Err(CoreError::InvalidInput("请先设置共享同步目录路径".to_string()));
+    }
+    let devices_dir = root.join("devices");
+    let covers_dir = root.join("covers");
+    std::fs::create_dir_all(&devices_dir)?;
+    std::fs::create_dir_all(&covers_dir)?;
+
+    let mut report = RelaySyncReport {
+        mode: RelayMode::Folder,
+        synced_at: now_unix_ms(),
+        peers_merged: 0,
+        applied_works: 0,
+        applied_chapters: 0,
+        applied_marks: 0,
+        applied_collections: 0,
+        applied_durations: 0,
+        uploaded_covers: 0,
+        downloaded_covers: 0,
+        unmatched_details: Vec::new(),
+    };
+
+    let self_filename = format!("{}.json.gz", sanitize_filename(&cfg.client_id));
+
+    // 1) 扫描并消费其他设备的增量包
+    if let Ok(entries) = std::fs::read_dir(&devices_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname == self_filename || !fname.ends_with(".json.gz") {
+                continue;
+            }
+            let raw = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let env = match decode_envelope_gzip(&raw) {
+                Ok(e) => e,
+                Err(_) => continue,
+            };
+            if env.client_id == cfg.client_id {
+                continue;
+            }
+
+            // 按需拉取缺失自定义封面
+            for hash in collect_envelope_cover_hashes(&env) {
+                if load_sync_cover(thumb_cache, &hash)?.is_none() {
+                    let remote_cover = covers_dir.join(format!("{hash}.webp"));
+                    if remote_cover.exists() {
+                        if let Ok(bytes) = std::fs::read(&remote_cover) {
+                            let _ = store_sync_cover(thumb_cache, &bytes);
+                            report.downloaded_covers += 1;
+                        }
+                    }
+                }
+            }
+
+            apply_peer_envelope(conn, env, &mut report)?;
+        }
+    }
+
+    // 2) 生成并原子写出本机最新状态包与新封面
+    let (local_env, local_covers) = build_local_envelope(conn, &cfg.client_id, &cfg.device_name)?;
+    for hash in local_covers {
+        let remote_cover = covers_dir.join(format!("{hash}.webp"));
+        if !remote_cover.exists() {
+            if let Some(bytes) = load_sync_cover(thumb_cache, &hash)? {
+                let tmp = covers_dir.join(format!("{hash}.webp.tmp"));
+                std::fs::write(&tmp, &bytes)?;
+                std::fs::rename(&tmp, &remote_cover)?;
+                report.uploaded_covers += 1;
+            }
+        }
+    }
+
+    let payload = encode_envelope_gzip(&local_env)?;
+    let target = devices_dir.join(&self_filename);
+    let tmp = devices_dir.join(format!("{self_filename}.tmp"));
+    std::fs::write(&tmp, &payload)?;
+    std::fs::rename(&tmp, &target)?;
+
+    cfg.last_sync_at = now_unix_ms();
+    report.synced_at = cfg.last_sync_at;
+    save_relay_config(conn, cfg)?;
+    Ok(report)
+}
+
+/// 通过 WebDAV 执行一次离线错峰同步（不要求手机和电脑同时在线）。
+pub async fn run_webdav_relay_sync(
+    db: crate::db::Database,
+    thumb_cache: ThumbnailCache,
+    mut cfg: RelayConfig,
+) -> CoreResult<RelaySyncReport> {
+    let base = cfg.webdav_url.trim().trim_end_matches('/').to_string();
+    if base.is_empty() {
+        return Err(CoreError::InvalidInput("请先配置 WebDAV 地址".to_string()));
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| CoreError::InvalidInput(format!("初始化 HTTP 客户端失败: {e}")))?;
+
+    let mkcol = Method::from_bytes(b"MKCOL").unwrap();
+    let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+
+    // 确保 devices/ 与 covers/ 目录存在（已存在返回 405/301 忽略即可）
+    for sub in ["devices", "covers"] {
+        let url = format!("{base}/{sub}/");
+        let mut req = client.request(mkcol.clone(), &url);
+        if !cfg.webdav_username.is_empty() {
+            req = req.basic_auth(&cfg.webdav_username, Some(&cfg.webdav_password));
+        }
+        let _ = req.send().await;
+    }
+
+    // 1) PROPFIND 列举 devices/ 目录下的 .json.gz 文件
+    let devices_url = format!("{base}/devices/");
+    let mut pf_req = client
+        .request(propfind, &devices_url)
+        .header("Depth", "1");
+    if !cfg.webdav_username.is_empty() {
+        pf_req = pf_req.basic_auth(&cfg.webdav_username, Some(&cfg.webdav_password));
+    }
+    let pf_resp = pf_req
+        .send()
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("连接 WebDAV 失败: {e}")))?;
+    if !pf_resp.status().is_success() && pf_resp.status().as_u16() != 207 {
+        return Err(CoreError::InvalidInput(format!(
+            "WebDAV 列举目录失败: HTTP {}",
+            pf_resp.status()
+        )));
+    }
+    let xml_body = pf_resp.text().await.unwrap_or_default();
+    let peer_files = extract_webdav_json_gz_filenames(&xml_body);
+    let self_filename = format!("{}.json.gz", sanitize_filename(&cfg.client_id));
+
+    let mut peer_envelopes = Vec::new();
+    let mut downloaded_covers = 0usize;
+
+    for fname in peer_files {
+        if fname == self_filename {
+            continue;
+        }
+        let file_url = format!("{base}/devices/{fname}");
+        let mut get_req = client.get(&file_url);
+        if !cfg.webdav_username.is_empty() {
+            get_req = get_req.basic_auth(&cfg.webdav_username, Some(&cfg.webdav_password));
+        }
+        let Ok(resp) = get_req.send().await else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(raw) = resp.bytes().await else {
+            continue;
+        };
+        let Ok(env) = decode_envelope_gzip(&raw) else {
+            continue;
+        };
+        if env.client_id == cfg.client_id {
+            continue;
+        }
+
+        // 按需拉取缺失封面
+        for hash in collect_envelope_cover_hashes(&env) {
+            if load_sync_cover(&thumb_cache, &hash)?.is_none() {
+                let cov_url = format!("{base}/covers/{hash}.webp");
+                let mut creq = client.get(&cov_url);
+                if !cfg.webdav_username.is_empty() {
+                    creq = creq.basic_auth(&cfg.webdav_username, Some(&cfg.webdav_password));
+                }
+                if let Ok(cresp) = creq.send().await {
+                    if cresp.status().is_success() {
+                        if let Ok(bytes) = cresp.bytes().await {
+                            let _ = store_sync_cover(&thumb_cache, &bytes);
+                            downloaded_covers += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        peer_envelopes.push(env);
+    }
+
+    // 2) 在阻塞线程池执行数据库合并并生成本机最新包
+    let db_clone = db.clone();
+    let cfg_clone = cfg.clone();
+    let (mut report, local_payload, local_covers) = tokio::task::spawn_blocking(move || {
+        let mut conn = db_clone.get_conn()?;
+        let mut report = RelaySyncReport {
+            mode: RelayMode::Webdav,
+            synced_at: now_unix_ms(),
+            peers_merged: 0,
+            applied_works: 0,
+            applied_chapters: 0,
+            applied_marks: 0,
+            applied_collections: 0,
+            applied_durations: 0,
+            uploaded_covers: 0,
+            downloaded_covers,
+            unmatched_details: Vec::new(),
+        };
+        for env in peer_envelopes {
+            apply_peer_envelope(&mut conn, env, &mut report)?;
+        }
+        let (local_env, local_covers) =
+            build_local_envelope(&conn, &cfg_clone.client_id, &cfg_clone.device_name)?;
+        let payload = encode_envelope_gzip(&local_env)?;
+        Ok::<_, CoreError>((report, payload, local_covers))
+    })
+    .await??;
+
+    // 3) 上传缺失自定义封面与本机最新状态包
+    for hash in local_covers {
+        let cov_url = format!("{base}/covers/{hash}.webp");
+        let mut head_req = client.head(&cov_url);
+        if !cfg.webdav_username.is_empty() {
+            head_req = head_req.basic_auth(&cfg.webdav_username, Some(&cfg.webdav_password));
+        }
+        let exists = head_req
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if !exists {
+            if let Some(bytes) = load_sync_cover(&thumb_cache, &hash)? {
+                let mut put_req = client
+                    .put(&cov_url)
+                    .header("Content-Type", "image/webp")
+                    .body(bytes);
+                if !cfg.webdav_username.is_empty() {
+                    put_req = put_req.basic_auth(&cfg.webdav_username, Some(&cfg.webdav_password));
+                }
+                if put_req.send().await.map(|r| r.status().is_success()).unwrap_or(false) {
+                    report.uploaded_covers += 1;
+                }
+            }
+        }
+    }
+
+    let put_url = format!("{base}/devices/{self_filename}");
+    let mut put_req = client
+        .put(&put_url)
+        .header("Content-Type", "application/gzip")
+        .body(local_payload);
+    if !cfg.webdav_username.is_empty() {
+        put_req = put_req.basic_auth(&cfg.webdav_username, Some(&cfg.webdav_password));
+    }
+    let put_resp = put_req
+        .send()
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("上传 WebDAV 同步包失败: {e}")))?;
+    if !put_resp.status().is_success() {
+        return Err(CoreError::InvalidInput(format!(
+            "上传 WebDAV 同步包失败: HTTP {}",
+            put_resp.status()
+        )));
+    }
+
+    cfg.last_sync_at = now_unix_ms();
+    report.synced_at = cfg.last_sync_at;
+    let cfg_save = cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        save_relay_config(&conn, &cfg_save)
+    })
+    .await??;
+
+    Ok(report)
+}
+
+fn sanitize_filename(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// 从 WebDAV PROPFIND XML 响应中提取 `.json.gz` 文件名。
+fn extract_webdav_json_gz_filenames(xml: &str) -> Vec<String> {
+    let mut out = HashSet::new();
+    let lower = xml.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find("href>") {
+        let content_start = cursor + rel_start + 5;
+        let Some(rel_end) = lower[content_start..].find("</") else {
+            break;
+        };
+        let href = xml[content_start..content_start + rel_end].trim();
+        let trimmed = href.trim_end_matches('/');
+        if let Some(fname) = trimmed.rsplit('/').next() {
+            if fname.ends_with(".json.gz") && !fname.contains("..") {
+                out.insert(fname.to_string());
+            }
+        }
+        cursor = content_start + rel_end;
+    }
+    out.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use tempfile::tempdir;
+
+    #[test]
+    fn offline_folder_relay_syncs_two_disconnected_peers_symmetrically() {
+        let relay_dir = tempdir().unwrap();
+        let tmp_a = tempdir().unwrap();
+        let tmp_b = tempdir().unwrap();
+
+        let db_a = Database::open(tmp_a.path().join("a.db")).unwrap();
+        let db_b = Database::open(tmp_b.path().join("b.db")).unwrap();
+        let cache_a = ThumbnailCache::new(tmp_a.path().join("cache")).unwrap();
+        let cache_b = ThumbnailCache::new(tmp_b.path().join("cache")).unwrap();
+
+        let t0 = 1_700_000_000_000i64;
+        for db in [&db_a, &db_b] {
+            let conn = db.get_conn().unwrap();
+            conn.execute(
+                "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at) VALUES ('D:/M', 'M', 1, ?1, ?1)",
+                [t0],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, favorite, created_at, updated_at)
+                 VALUES (?1, ?2, 'Author/Book.cbz', 1, 'Book', 0, ?3, ?3)",
+                params![new_sync_uid(), rid, t0],
+            )
+            .unwrap();
+            let wid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, created_at, updated_at)
+                 VALUES (?1, ?2, 'Author/Book.cbz', 'zip', 'Book', 20, 0, 0, ?3, ?3)",
+                params![new_sync_uid(), wid, t0],
+            )
+            .unwrap();
+        }
+
+        // 仅设备 A 在线时修改译名并标好本子，推送到共享中转目录
+        {
+            let mut conn_a = db_a.get_conn().unwrap();
+            conn_a
+                .execute(
+                    "UPDATE chapters SET translated_title = '离线译名', read_page = 12, last_read_at = ?1, updated_at = ?1",
+                    [t0 + 5000],
+                )
+                .unwrap();
+            conn_a
+                .execute(
+                    "INSERT INTO good_doujins (chapter_id, work_id, marked_at, updated_at) VALUES (1, 1, ?1, ?1)",
+                    [t0 + 5000],
+                )
+                .unwrap();
+            let mut cfg_a = RelayConfig {
+                mode: RelayMode::Folder,
+                folder_path: relay_dir.path().display().to_string(),
+                client_id: "peer-pc-a".to_string(),
+                device_name: "PC-A".to_string(),
+                ..Default::default()
+            };
+            run_folder_relay_sync(&mut conn_a, &cache_a, &mut cfg_a).unwrap();
+        }
+
+        // 设备 A 下线后，设备 B 上线从中转目录同步
+        {
+            let mut conn_b = db_b.get_conn().unwrap();
+            let mut cfg_b = RelayConfig {
+                mode: RelayMode::Folder,
+                folder_path: relay_dir.path().display().to_string(),
+                client_id: "peer-phone-b".to_string(),
+                device_name: "Phone-B".to_string(),
+                ..Default::default()
+            };
+            let report_b = run_folder_relay_sync(&mut conn_b, &cache_b, &mut cfg_b).unwrap();
+            assert_eq!(report_b.peers_merged, 1);
+            assert_eq!(report_b.applied_chapters, 1);
+            assert_eq!(report_b.applied_marks, 1);
+
+            let (trans, rp): (Option<String>, i64) = conn_b
+                .query_row(
+                    "SELECT translated_title, read_page FROM chapters WHERE id = 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(trans.as_deref(), Some("离线译名"));
+            assert_eq!(rp, 12);
+        }
+    }
+}

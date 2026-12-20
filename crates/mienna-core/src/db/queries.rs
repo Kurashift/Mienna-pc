@@ -557,13 +557,13 @@ fn work_scope_cte_and_params(
             MarkFilterMode::None => {}
             MarkFilterMode::GoodDoujin => {
                 clauses.push(
-                    "EXISTS (SELECT 1 FROM good_doujins gd JOIN chapters c_gd ON c_gd.id = gd.chapter_id WHERE gd.work_id = w.id AND c_gd.deleted_at IS NULL)"
+                    "EXISTS (SELECT 1 FROM good_doujins gd JOIN chapters c_gd ON c_gd.id = gd.chapter_id WHERE gd.work_id = w.id AND gd.deleted_at IS NULL AND c_gd.deleted_at IS NULL)"
                         .to_string(),
                 );
             }
             MarkFilterMode::Flagged => {
                 clauses.push(
-                    "EXISTS (SELECT 1 FROM chapter_flags cf JOIN chapters c_cf ON c_cf.id = cf.chapter_id WHERE cf.work_id = w.id AND c_cf.deleted_at IS NULL)"
+                    "EXISTS (SELECT 1 FROM chapter_flags cf JOIN chapters c_cf ON c_cf.id = cf.chapter_id WHERE cf.work_id = w.id AND cf.deleted_at IS NULL AND c_cf.deleted_at IS NULL)"
                         .to_string(),
                 );
             }
@@ -586,7 +586,7 @@ fn work_scope_cte_and_params(
     }
     if let Some(collection_id) = query.collection_id {
         clauses.push(
-            "EXISTS (SELECT 1 FROM collection_items ci JOIN collections col ON col.id = ci.collection_id WHERE ci.work_id = w.id AND ci.collection_id = ? AND col.deleted_at IS NULL)"
+            "EXISTS (SELECT 1 FROM collection_items ci JOIN collections col ON col.id = ci.collection_id WHERE ci.work_id = w.id AND ci.collection_id = ? AND ci.deleted_at IS NULL AND col.deleted_at IS NULL)"
                 .to_string(),
         );
         bind_values.push(Value::Integer(collection_id));
@@ -667,8 +667,8 @@ fn work_scope_cte_and_params(
                 ) AS resume_chapter_id
             FROM works w
             JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
-            LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
-            LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+            LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+            LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
             WHERE {where_sql}
             GROUP BY w.id
         ),
@@ -911,8 +911,8 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
             ) AS resume_chapter_id
         FROM works w
         JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
-        LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
-        LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+        LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+        LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
         WHERE w.id = ?1 AND w.deleted_at IS NULL
         GROUP BY w.id
     )
@@ -954,8 +954,8 @@ pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec
         "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
-         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
-         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
          WHERE c.work_id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -999,8 +999,8 @@ pub fn get_chapter_item(conn: &Connection, chapter_id: i64) -> CoreResult<Chapte
         "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
-         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
-         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
          WHERE c.id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL"
     );
     conn.query_row(&sql, [chapter_id], map_chapter_row)
@@ -1045,7 +1045,7 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
     }
     if let Some(collection_id) = query.collection_id {
         clauses.push(
-            "EXISTS (SELECT 1 FROM collection_items ci JOIN collections col ON col.id = ci.collection_id WHERE ci.work_id = w.id AND ci.collection_id = ? AND col.deleted_at IS NULL)"
+            "EXISTS (SELECT 1 FROM collection_items ci JOIN collections col ON col.id = ci.collection_id WHERE ci.work_id = w.id AND ci.collection_id = ? AND ci.deleted_at IS NULL AND col.deleted_at IS NULL)"
                 .to_string(),
         );
         params_vec.push(Value::Integer(collection_id));
@@ -1080,8 +1080,8 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
                    END AS read_status
             FROM chapters c
             JOIN works w ON w.id = c.work_id
-            LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
-            LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+            LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+            LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
             WHERE {where_sql}
         )"
     );
@@ -1217,8 +1217,8 @@ pub fn list_history(conn: &Connection, limit: usize) -> CoreResult<Vec<ChapterIt
         "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
-         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
-         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
          WHERE c.deleted_at IS NULL AND w.deleted_at IS NULL AND w.hidden_at IS NULL
            AND COALESCE(c.last_opened_at, c.last_read_at) IS NOT NULL
          ORDER BY COALESCE(c.last_opened_at, c.last_read_at) DESC
@@ -1251,8 +1251,8 @@ pub fn browse_directory_tree(
         "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
-         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
-         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
          WHERE w.root_id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL AND w.hidden_at IS NULL"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -1584,7 +1584,7 @@ pub fn list_collections(conn: &Connection) -> CoreResult<Vec<CollectionItem>> {
         "SELECT c.id, c.sync_uid, c.name, c.sort_order,
                 COUNT(DISTINCT w.id) AS work_count
          FROM collections c
-         LEFT JOIN collection_items ci ON ci.collection_id = c.id
+         LEFT JOIN collection_items ci ON ci.collection_id = c.id AND ci.deleted_at IS NULL
          LEFT JOIN works w ON w.id = ci.work_id AND w.deleted_at IS NULL AND w.hidden_at IS NULL
          WHERE c.deleted_at IS NULL
          GROUP BY c.id
@@ -1609,7 +1609,7 @@ pub fn list_collection_ids_for_work(conn: &Connection, work_id: i64) -> CoreResu
         "SELECT ci.collection_id
          FROM collection_items ci
          JOIN collections c ON c.id = ci.collection_id
-         WHERE ci.work_id = ?1 AND c.deleted_at IS NULL
+         WHERE ci.work_id = ?1 AND ci.deleted_at IS NULL AND c.deleted_at IS NULL
          ORDER BY c.sort_order ASC, c.id ASC",
     )?;
     let rows = stmt
@@ -1705,8 +1705,12 @@ pub fn add_work_to_collection(
 ) -> CoreResult<()> {
     let now = now_unix_ms();
     conn.execute(
-        "INSERT OR IGNORE INTO collection_items (collection_id, work_id, sort_order, added_at)
-         VALUES (?1, ?2, 0, ?3)",
+        "INSERT INTO collection_items (collection_id, work_id, sort_order, added_at, updated_at, deleted_at)
+         VALUES (?1, ?2, 0, ?3, ?3, NULL)
+         ON CONFLICT(collection_id, work_id) DO UPDATE SET
+            deleted_at = NULL,
+            added_at = excluded.added_at,
+            updated_at = excluded.updated_at",
         params![collection_id, work_id, now],
     )?;
     Ok(())
@@ -1717,9 +1721,10 @@ pub fn remove_work_from_collection(
     collection_id: i64,
     work_id: i64,
 ) -> CoreResult<()> {
+    let now = now_unix_ms();
     conn.execute(
-        "DELETE FROM collection_items WHERE collection_id = ?1 AND work_id = ?2",
-        params![collection_id, work_id],
+        "UPDATE collection_items SET deleted_at = ?3, updated_at = ?3 WHERE collection_id = ?1 AND work_id = ?2 AND deleted_at IS NULL",
+        params![collection_id, work_id, now],
     )?;
     Ok(())
 }
@@ -1743,11 +1748,17 @@ pub fn set_work_collections(
 
     let now = now_unix_ms();
     let tx = conn.transaction()?;
-    tx.execute("DELETE FROM collection_items WHERE work_id = ?1", [work_id])?;
+    tx.execute(
+        "UPDATE collection_items SET deleted_at = ?2, updated_at = ?2 WHERE work_id = ?1 AND deleted_at IS NULL",
+        params![work_id, now],
+    )?;
     for &cid in collection_ids {
         tx.execute(
-            "INSERT OR IGNORE INTO collection_items (collection_id, work_id, sort_order, added_at)
-             SELECT id, ?2, 0, ?3 FROM collections WHERE id = ?1 AND deleted_at IS NULL",
+            "INSERT INTO collection_items (collection_id, work_id, sort_order, added_at, updated_at, deleted_at)
+             SELECT id, ?2, 0, ?3, ?3, NULL FROM collections WHERE id = ?1 AND deleted_at IS NULL
+             ON CONFLICT(collection_id, work_id) DO UPDATE SET
+                deleted_at = NULL,
+                updated_at = excluded.updated_at",
             params![cid, work_id, now],
         )?;
     }
@@ -2063,13 +2074,20 @@ pub fn set_chapter_good_doujin(
     let now = now_unix_ms();
     if active {
         conn.execute(
-            "INSERT INTO good_doujins (chapter_id, work_id, marked_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(chapter_id) DO UPDATE SET work_id = excluded.work_id, marked_at = excluded.marked_at",
+            "INSERT INTO good_doujins (chapter_id, work_id, marked_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?3, NULL)
+             ON CONFLICT(chapter_id) DO UPDATE SET
+                work_id = excluded.work_id,
+                marked_at = excluded.marked_at,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL",
             params![chapter_id, work_id, now],
         )?;
     } else {
-        conn.execute("DELETE FROM good_doujins WHERE chapter_id = ?1", [chapter_id])?;
+        conn.execute(
+            "UPDATE good_doujins SET deleted_at = ?2, updated_at = ?2 WHERE chapter_id = ?1 AND deleted_at IS NULL",
+            params![chapter_id, now],
+        )?;
     }
     get_chapter_item(conn, chapter_id)
 }
@@ -2091,13 +2109,20 @@ pub fn set_chapter_flag(
     let now = now_unix_ms();
     if active {
         conn.execute(
-            "INSERT INTO chapter_flags (chapter_id, work_id, marked_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(chapter_id) DO UPDATE SET work_id = excluded.work_id, marked_at = excluded.marked_at",
+            "INSERT INTO chapter_flags (chapter_id, work_id, marked_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?3, NULL)
+             ON CONFLICT(chapter_id) DO UPDATE SET
+                work_id = excluded.work_id,
+                marked_at = excluded.marked_at,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL",
             params![chapter_id, work_id, now],
         )?;
     } else {
-        conn.execute("DELETE FROM chapter_flags WHERE chapter_id = ?1", [chapter_id])?;
+        conn.execute(
+            "UPDATE chapter_flags SET deleted_at = ?2, updated_at = ?2 WHERE chapter_id = ?1 AND deleted_at IS NULL",
+            params![chapter_id, now],
+        )?;
     }
     get_chapter_item(conn, chapter_id)
 }
@@ -2119,13 +2144,20 @@ pub fn set_work_good_doujin(
             .find(|c| !c.is_read)
             .unwrap_or(&chapters[0]);
         conn.execute(
-            "INSERT INTO good_doujins (chapter_id, work_id, marked_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(chapter_id) DO UPDATE SET work_id = excluded.work_id, marked_at = excluded.marked_at",
+            "INSERT INTO good_doujins (chapter_id, work_id, marked_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?3, NULL)
+             ON CONFLICT(chapter_id) DO UPDATE SET
+                work_id = excluded.work_id,
+                marked_at = excluded.marked_at,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL",
             params![target.id, work_id, now],
         )?;
     } else {
-        conn.execute("DELETE FROM good_doujins WHERE work_id = ?1", [work_id])?;
+        conn.execute(
+            "UPDATE good_doujins SET deleted_at = ?2, updated_at = ?2 WHERE work_id = ?1 AND deleted_at IS NULL",
+            params![work_id, now],
+        )?;
     }
     get_work_detail(conn, work_id)
 }
@@ -2146,13 +2178,20 @@ pub fn set_work_flag(
             .find(|c| !c.is_read)
             .unwrap_or(&chapters[0]);
         conn.execute(
-            "INSERT INTO chapter_flags (chapter_id, work_id, marked_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(chapter_id) DO UPDATE SET work_id = excluded.work_id, marked_at = excluded.marked_at",
+            "INSERT INTO chapter_flags (chapter_id, work_id, marked_at, updated_at, deleted_at)
+             VALUES (?1, ?2, ?3, ?3, NULL)
+             ON CONFLICT(chapter_id) DO UPDATE SET
+                work_id = excluded.work_id,
+                marked_at = excluded.marked_at,
+                updated_at = excluded.updated_at,
+                deleted_at = NULL",
             params![target.id, work_id, now],
         )?;
     } else {
-        conn.execute("DELETE FROM chapter_flags WHERE work_id = ?1", [work_id])?;
+        conn.execute(
+            "UPDATE chapter_flags SET deleted_at = ?2, updated_at = ?2 WHERE work_id = ?1 AND deleted_at IS NULL",
+            params![work_id, now],
+        )?;
     }
     get_work_detail(conn, work_id)
 }
@@ -2161,7 +2200,7 @@ pub fn set_work_hidden(conn: &Connection, work_id: i64, hidden: bool) -> CoreRes
     let now = now_unix_ms();
     let hidden_val = if hidden { Some(now) } else { None };
     let affected = conn.execute(
-        "UPDATE works SET hidden_at = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
+        "UPDATE works SET hidden_at = ?1, hidden_updated_at = ?2, updated_at = ?2 WHERE id = ?3 AND deleted_at IS NULL",
         params![hidden_val, now, work_id],
     )?;
     if affected == 0 {
@@ -2294,7 +2333,7 @@ fn query_good_doujin_candidates(
          FROM good_doujins gd
          JOIN chapters c ON c.id = gd.chapter_id AND c.deleted_at IS NULL
          JOIN works w ON w.id = c.work_id AND w.deleted_at IS NULL AND w.hidden_at IS NULL
-         WHERE 1 = 1 {where_root}"
+         WHERE gd.deleted_at IS NULL {where_root}"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt
@@ -2352,8 +2391,8 @@ fn query_filtered_candidates(
                 c.read_page, c.page_count, c.is_read
          FROM classified cl
          JOIN chapters c ON c.work_id = cl.id AND c.deleted_at IS NULL
-         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id
-         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id
+         LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+         LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
          WHERE 1 = 1 {status_clause} {chapter_mark_clause}"
     );
     let mut stmt = conn.prepare(&sql)?;

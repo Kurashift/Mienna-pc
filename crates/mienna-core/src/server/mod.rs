@@ -16,6 +16,7 @@ use std::{
 };
 
 use axum::{
+    extract::DefaultBodyLimit,
     http::{header, HeaderValue, Method},
     middleware,
     routing::{delete, get, patch, post},
@@ -178,6 +179,10 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
         .route("/lan/pair/verify", post(lan::verify_pair_handler))
         .route("/sync/changes", get(sync::get_sync_changes_handler))
         .route("/sync/merge", post(sync::merge_sync_handler))
+        .route(
+            "/sync/covers/{hash}",
+            get(sync::get_sync_cover_handler).put(sync::put_sync_cover_handler),
+        )
 }
 
 /// 仅供本机环回（`127.0.0.1`）访问的完整桌面路由（包含根目录配置、磁盘事务与局域网开关管理）。
@@ -258,6 +263,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/lan/settings",
             get(lan::get_lan_status_handler).patch(lan::update_lan_settings_handler),
         )
+        // 对称同步阶段 A：Mihon .tachibk 通用备份与离线错峰中转（共享目录 / WebDAV）
+        .route(
+            "/backup/tachibk/import",
+            post(sync::import_tachibk_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
+        .route("/backup/tachibk/export", get(sync::export_tachibk_handler))
+        .route(
+            "/sync/relay/config",
+            get(sync::get_relay_config_handler).put(sync::update_relay_config_handler),
+        )
+        .route("/sync/relay/run", post(sync::run_relay_sync_handler))
         .route("/lan/clients", get(lan::list_sync_clients_handler));
 
     Router::new()
@@ -440,7 +456,7 @@ mod tests {
         assert_eq!(json["database"]["connected"], true);
         assert_eq!(json["database"]["journal_mode"], "wal");
         assert_eq!(json["database"]["foreign_keys"], true);
-        assert_eq!(json["database"]["schema_version"], 3);
+        assert_eq!(json["database"]["schema_version"], 4);
     }
 
     #[tokio::test]

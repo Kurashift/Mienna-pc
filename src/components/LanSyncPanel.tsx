@@ -1,21 +1,37 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  ArchiveRestore,
   Check,
+  Cloud,
   Copy,
+  Download,
   Eye,
   EyeOff,
+  FolderOpen,
   KeyRound,
   RefreshCw,
   Smartphone,
+  Upload,
   Wifi,
   WifiOff,
 } from "lucide-react";
 import {
+  exportTachibkDownload,
   fetchLanStatus,
+  fetchRelayConfig,
   fetchSyncClients,
+  importTachibkFile,
+  pickFolderDialog,
+  runRelaySync,
   updateLanSettings,
+  updateRelayConfig,
   type LanStatusResponse,
+  type RelayConfig,
+  type RelayMode,
+  type RelaySyncReport,
   type SyncClientItem,
+  type TachibkImportReport,
 } from "../api/client";
 
 export function LanSyncPanel() {
@@ -28,16 +44,42 @@ export function LanSyncPanel() {
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // .tachibk 备份导入/导出状态
+  const tachibkInputRef = useRef<HTMLInputElement | null>(null);
+  const [backupBusy, setBackupBusy] = useState(false);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [backupReport, setBackupReport] = useState<TachibkImportReport | null>(
+    null,
+  );
+
+  // 离线错峰中转（共享目录 / WebDAV）状态
+  const [relay, setRelay] = useState<RelayConfig | null>(null);
+  const [relayMode, setRelayMode] = useState<RelayMode>("off");
+  const [relayFolder, setRelayFolder] = useState("");
+  const [relayDavUrl, setRelayDavUrl] = useState("");
+  const [relayDavUser, setRelayDavUser] = useState("");
+  const [relayDavPass, setRelayDavPass] = useState("");
+  const [relayBusy, setRelayBusy] = useState(false);
+  const [relayError, setRelayError] = useState<string | null>(null);
+  const [relayReport, setRelayReport] = useState<RelaySyncReport | null>(null);
+
   const load = useCallback(async () => {
     try {
-      const [lan, syncList] = await Promise.all([
+      const [lan, syncList, relayCfg] = await Promise.all([
         fetchLanStatus(),
         fetchSyncClients(),
+        fetchRelayConfig(),
       ]);
       setStatus(lan);
       setPortDraft(String(lan.port));
       setNameDraft(lan.device_name);
       setClients(syncList);
+      setRelay(relayCfg);
+      setRelayMode(relayCfg.mode);
+      setRelayFolder(relayCfg.folder_path);
+      setRelayDavUrl(relayCfg.webdav_url);
+      setRelayDavUser(relayCfg.webdav_username);
+      setRelayDavPass(relayCfg.webdav_password);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -92,7 +134,83 @@ export function LanSyncPanel() {
     });
   };
 
+  const handleImportTachibk = async (file: File) => {
+    setBackupBusy(true);
+    setBackupError(null);
+    setBackupReport(null);
+    try {
+      const rep = await importTachibkFile(file);
+      setBackupReport(rep);
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleExportTachibk = async () => {
+    setBackupBusy(true);
+    setBackupError(null);
+    try {
+      await exportTachibkDownload();
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBackupBusy(false);
+    }
+  };
+
+  const handleSaveRelay = async () => {
+    setRelayBusy(true);
+    setRelayError(null);
+    try {
+      const next = await updateRelayConfig({
+        mode: relayMode,
+        folder_path: relayFolder,
+        webdav_url: relayDavUrl,
+        webdav_username: relayDavUser,
+        webdav_password: relayDavPass,
+      });
+      setRelay(next);
+    } catch (err) {
+      setRelayError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleRunRelay = async () => {
+    setRelayBusy(true);
+    setRelayError(null);
+    setRelayReport(null);
+    try {
+      await updateRelayConfig({
+        mode: relayMode,
+        folder_path: relayFolder,
+        webdav_url: relayDavUrl,
+        webdav_username: relayDavUser,
+        webdav_password: relayDavPass,
+      });
+      const rep = await runRelaySync();
+      setRelayReport(rep);
+      const next = await fetchRelayConfig();
+      setRelay(next);
+    } catch (err) {
+      setRelayError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handlePickRelayFolder = async () => {
+    const picked = await pickFolderDialog("选择离线同步共享目录");
+    if (picked) {
+      setRelayFolder(picked);
+    }
+  };
+
   return (
+    <div className="flex flex-col gap-5">
     <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
       <div className="mb-4 flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
@@ -333,5 +451,238 @@ export function LanSyncPanel() {
         </div>
       )}
     </section>
+
+    {/* Mihon .tachibk 通用备份互通 */}
+    <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <ArchiveRestore className="h-4 w-4 text-primary" />
+          <h2 className="text-sm font-medium text-on-surface">
+            Mihon .tachibk 通用备份
+          </h2>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <input
+            ref={tachibkInputRef}
+            type="file"
+            accept=".tachibk,.proto.gz,.gz"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleImportTachibk(f);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            disabled={backupBusy}
+            onClick={() => tachibkInputRef.current?.click()}
+            className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3.5 py-1.5 text-xs font-medium text-on-primary transition-opacity disabled:opacity-50"
+          >
+            <Upload className="h-3.5 w-3.5" />
+            导入 .tachibk
+          </button>
+          <button
+            type="button"
+            disabled={backupBusy}
+            onClick={() => void handleExportTachibk()}
+            className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
+          >
+            <Download className="h-3.5 w-3.5" />
+            导出 .tachibk
+          </button>
+        </div>
+      </div>
+
+      {backupError && (
+        <div className="mb-3 rounded-xl bg-error-container/60 px-4 py-2.5 text-xs text-on-error-container">
+          {backupError}
+        </div>
+      )}
+
+      {backupReport && (
+        <div className="flex flex-col gap-2.5 rounded-xl bg-surface-container p-3.5 text-xs">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-on-surface">
+            <span>匹配作品 {backupReport.matched_works}/{backupReport.local_works_in_backup}</span>
+            <span>篇目进度 {backupReport.updated_chapters}</span>
+            <span>译名 {backupReport.updated_translations}</span>
+            <span>好本子/标记 {backupReport.imported_marks}</span>
+            <span>分类 {backupReport.imported_categories}</span>
+            <span>时长 {backupReport.imported_durations}</span>
+            {backupReport.imported_covers > 0 && (
+              <span>自定义封面 {backupReport.imported_covers}</span>
+            )}
+          </div>
+          {backupReport.unmatched.length > 0 && (
+            <div className="rounded-lg border border-outline-variant/50 bg-surface-container-low p-2.5">
+              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium text-error">
+                <span className="flex items-center gap-1">
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  未匹配路径（{backupReport.unmatched.length}）
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(
+                      "backup-unmatched",
+                      backupReport.unmatched
+                        .map((u) => `[${u.kind}] ${u.rel_path} (${u.reason})`)
+                        .join("\n"),
+                    )
+                  }
+                  className="cursor-pointer text-primary hover:underline"
+                >
+                  {copiedField === "backup-unmatched" ? "已复制" : "复制清单"}
+                </button>
+              </div>
+              <div className="max-h-36 overflow-y-auto font-mono text-[11px] text-on-surface-variant">
+                {backupReport.unmatched.slice(0, 50).map((item, idx) => (
+                  <div key={`${item.rel_path}-${idx}`} className="truncate py-0.5">
+                    [{item.kind}] {item.rel_path} — {item.reason}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+
+    {/* 离线错峰中转同步（共享同步目录 / WebDAV） */}
+    <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2.5">
+          <Cloud className="h-4 w-4 text-primary" />
+          <h2 className="text-sm font-medium text-on-surface">
+            离线错峰中转同步
+          </h2>
+          {relay && relay.last_sync_at > 0 && (
+            <span className="text-[11px] text-on-surface-variant">
+              上次：{new Date(relay.last_sync_at).toLocaleString("zh-CN")}
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1 rounded-full bg-surface-container-high p-0.5 text-xs">
+          {(
+            [
+              ["off", "关闭"],
+              ["folder", "共享目录"],
+              ["webdav", "WebDAV"],
+            ] as const
+          ).map(([mode, label]) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => setRelayMode(mode)}
+              className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                relayMode === mode
+                  ? "bg-primary text-on-primary"
+                  : "text-on-surface-variant hover:text-on-surface"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {relayError && (
+        <div className="mb-3 rounded-xl bg-error-container/60 px-4 py-2.5 text-xs text-on-error-container">
+          {relayError}
+        </div>
+      )}
+
+      {relayMode === "folder" && (
+        <div className="mb-3 flex gap-2">
+          <input
+            type="text"
+            value={relayFolder}
+            onChange={(e) => setRelayFolder(e.target.value)}
+            placeholder="例如 Syncthing / 坚果云同步目录下的 MiennaSync 文件夹"
+            className="h-9 flex-1 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => void handlePickRelayFolder()}
+            className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-surface-container-high px-3 text-xs text-on-surface hover:bg-surface-container-highest"
+          >
+            <FolderOpen className="h-3.5 w-3.5" />
+            选择目录
+          </button>
+        </div>
+      )}
+
+      {relayMode === "webdav" && (
+        <div className="mb-3 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          <input
+            type="text"
+            value={relayDavUrl}
+            onChange={(e) => setRelayDavUrl(e.target.value)}
+            placeholder="WebDAV 目录 URL（如 https://dav.jianguoyun.com/dav/MiennaSync）"
+            className="h-9 rounded-xl bg-surface-container-high px-3 font-mono text-xs text-on-surface focus:outline-none sm:col-span-2"
+          />
+          <input
+            type="text"
+            value={relayDavUser}
+            onChange={(e) => setRelayDavUser(e.target.value)}
+            placeholder="用户名"
+            className="h-9 rounded-xl bg-surface-container-high px-3 text-xs text-on-surface focus:outline-none"
+          />
+          <input
+            type="password"
+            value={relayDavPass}
+            onChange={(e) => setRelayDavPass(e.target.value)}
+            placeholder="应用密码"
+            className="h-9 rounded-xl bg-surface-container-high px-3 text-xs text-on-surface focus:outline-none"
+          />
+        </div>
+      )}
+
+      <div className="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          disabled={relayBusy}
+          onClick={() => void handleSaveRelay()}
+          className="cursor-pointer rounded-xl bg-surface-container-high px-3.5 py-1.5 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"
+        >
+          保存配置
+        </button>
+        <button
+          type="button"
+          disabled={relayBusy || relayMode === "off"}
+          onClick={() => void handleRunRelay()}
+          className="flex cursor-pointer items-center gap-1.5 rounded-xl bg-primary px-3.5 py-1.5 text-xs font-medium text-on-primary disabled:opacity-50"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${relayBusy ? "animate-spin" : ""}`} />
+          立即同步中转
+        </button>
+      </div>
+
+      {relayReport && (
+        <div className="mt-3 flex flex-col gap-2 rounded-xl bg-surface-container p-3.5 text-xs">
+          <div className="flex flex-wrap gap-x-4 gap-y-1 text-on-surface">
+            <span>合并对端 {relayReport.peers_merged} 台</span>
+            <span>作品 {relayReport.applied_works}</span>
+            <span>篇目 {relayReport.applied_chapters}</span>
+            <span>好本子/标记 {relayReport.applied_marks}</span>
+            <span>分类 {relayReport.applied_collections}</span>
+            <span>时长 {relayReport.applied_durations}</span>
+            <span>封面 ↑{relayReport.uploaded_covers}/↓{relayReport.downloaded_covers}</span>
+          </div>
+          {relayReport.unmatched_details.length > 0 && (
+            <div className="max-h-32 overflow-y-auto rounded-lg border border-outline-variant/50 bg-surface-container-low p-2 font-mono text-[11px] text-on-surface-variant">
+              {relayReport.unmatched_details.slice(0, 40).map((u, i) => (
+                <div key={i} className="truncate py-0.5">
+                  [{u.kind}] {u.rel_path ?? u.sync_uid ?? "-"} — {u.reason}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+    </div>
   );
 }

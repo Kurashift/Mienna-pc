@@ -324,15 +324,22 @@ pub async fn set_cover_handler(
                 let key = format!("ch_{chapter_id}_custom");
                 let path = st.thumb_cache.cover_cache_path(&key);
                 std::fs::write(&path, &webp)?;
+                let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
                 let now = now_unix_ms();
                 let conn = st.db.get_conn()?;
                 conn.execute(
-                    "UPDATE chapters SET updated_at = ?1 WHERE id = ?2",
-                    rusqlite::params![now, chapter_id],
+                    "UPDATE chapters
+                     SET custom_cover_path = ?1,
+                         custom_cover_hash = ?2,
+                         custom_cover_updated_at = ?3,
+                         updated_at = ?3
+                     WHERE id = ?4",
+                    rusqlite::params![path.display().to_string(), hash, now, chapter_id],
                 )?;
                 Ok::<_, CoreError>(serde_json::json!({
                     "target": "chapter",
                     "chapter_id": chapter_id,
+                    "cover_hash": hash,
                     "updated_at": now
                 }))
             }
@@ -341,11 +348,21 @@ pub async fn set_cover_handler(
                 let key = format!("work_{}_{}", loc.work_id, ts);
                 let path = st.thumb_cache.cover_cache_path(&key);
                 std::fs::write(&path, &webp)?;
+                let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
                 let conn = st.db.get_conn()?;
                 queries::set_work_custom_cover(&conn, loc.work_id, &path.display().to_string())?;
+                conn.execute(
+                    "UPDATE works
+                     SET custom_cover_hash = ?1,
+                         custom_cover_updated_at = ?2,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    rusqlite::params![hash, ts, loc.work_id],
+                )?;
                 Ok::<_, CoreError>(serde_json::json!({
                     "target": "work",
                     "work_id": loc.work_id,
+                    "cover_hash": hash,
                     "updated_at": ts
                 }))
             }

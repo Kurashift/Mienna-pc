@@ -27,6 +27,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0003_mihon_parity",
         sql: include_str!("../../migrations/0003_mihon_parity.sql"),
     },
+    Migration {
+        version: 4,
+        name: "0004_sync_v2_and_backup",
+        sql: include_str!("../../migrations/0004_sync_v2_and_backup.sql"),
+    },
 ];
 
 fn now_unix_ms() -> i64 {

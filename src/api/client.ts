@@ -1112,3 +1112,129 @@ export async function exitApp(): Promise<void> {
     await invoke("exit_app");
   }
 }
+
+// ============================================================
+// 对称同步阶段 A：Mihon .tachibk 通用备份与离线错峰中转
+// ============================================================
+
+export interface TachibkUnmatchedItem {
+  kind: string;
+  rel_path: string;
+  title: string;
+  reason: string;
+}
+
+export interface TachibkImportReport {
+  local_works_in_backup: number;
+  skipped_online_works: number;
+  matched_works: number;
+  updated_chapters: number;
+  updated_translations: number;
+  imported_marks: number;
+  imported_categories: number;
+  imported_durations: number;
+  imported_covers: number;
+  imported_ledger_records: number;
+  unmatched: TachibkUnmatchedItem[];
+}
+
+export type RelayMode = "off" | "folder" | "webdav";
+
+export interface RelayConfig {
+  mode: RelayMode;
+  folder_path: string;
+  webdav_url: string;
+  webdav_username: string;
+  webdav_password: string;
+  client_id: string;
+  device_name: string;
+  last_sync_at: number;
+}
+
+export interface UnmatchedSyncItem {
+  kind: string;
+  rel_path: string | null;
+  sync_uid: string | null;
+  reason: string;
+}
+
+export interface RelaySyncReport {
+  mode: RelayMode;
+  synced_at: number;
+  peers_merged: number;
+  applied_works: number;
+  applied_chapters: number;
+  applied_marks: number;
+  applied_collections: number;
+  applied_durations: number;
+  uploaded_covers: number;
+  downloaded_covers: number;
+  unmatched_details: UnmatchedSyncItem[];
+}
+
+export async function importTachibkFile(
+  file: File,
+): Promise<TachibkImportReport> {
+  const endpoint = await resolveApiEndpoint();
+  const buf = await file.arrayBuffer();
+  const res = await fetch(`${endpoint.baseUrl}/api/v1/backup/tachibk/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body: buf,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const err = (await res.json()) as { message?: string };
+      if (err.message) msg = err.message;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as TachibkImportReport;
+}
+
+export async function exportTachibkDownload(): Promise<void> {
+  const endpoint = await resolveApiEndpoint();
+  const res = await fetch(`${endpoint.baseUrl}/api/v1/backup/tachibk/export`, {
+    method: "GET",
+  });
+  if (!res.ok) {
+    throw new Error(`导出 .tachibk 失败 (HTTP ${res.status})`);
+  }
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const ts = new Date().toISOString().slice(0, 10);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = `mienna-pc-${ts}.tachibk`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objUrl);
+}
+
+export function fetchRelayConfig(): Promise<RelayConfig> {
+  return apiRequest<RelayConfig>("/api/v1/sync/relay/config");
+}
+
+export function updateRelayConfig(payload: {
+  mode?: RelayMode;
+  folder_path?: string;
+  webdav_url?: string;
+  webdav_username?: string;
+  webdav_password?: string;
+  device_name?: string;
+}): Promise<RelayConfig> {
+  return apiRequest<RelayConfig>("/api/v1/sync/relay/config", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function runRelaySync(): Promise<RelaySyncReport> {
+  return apiRequest<RelaySyncReport>("/api/v1/sync/relay/run", {
+    method: "POST",
+  });
+}
