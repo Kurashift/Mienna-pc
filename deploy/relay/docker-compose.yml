@@ -1,0 +1,18 @@
+services:
+  mienna-relay:
+    build:
+      context: ../..
+      dockerfile: deploy/relay/Dockerfile
+    image: mienna-relay:latest
+    container_name: mienna-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      MIENNA_RELAY_BIND: "0.0.0.0:8787"
+      MIENNA_RELAY_DATA_DIR: "/data"
+      MIENNA_RELAY_MAX_ROOM_MB: "200"
+      MIENNA_RELAY_MAX_TOTAL_MB: "2048"
+      MIENNA_RELAY_MAX_ROOMS: "500"
+    volumes:
+      - ./data:/data

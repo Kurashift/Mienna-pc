@@ -263,6 +263,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/lan/settings",
             get(lan::get_lan_status_handler).patch(lan::update_lan_settings_handler),
         )
+        .route("/lan/qr", get(lan::render_qr_handler))
         // 对称同步阶段 A：Mihon .tachibk 通用备份与离线错峰中转（共享目录 / WebDAV）
         .route(
             "/backup/tachibk/import",

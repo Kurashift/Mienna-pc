@@ -4,8 +4,8 @@ use std::{
 };
 
 use axum::{
-    extract::{ConnectInfo, Request, State},
-    http::{header, StatusCode},
+    extract::{ConnectInfo, Query, Request, State},
+    http::{header, HeaderValue, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -36,6 +36,26 @@ pub struct PairVerifyResponse {
     pub service: &'static str,
     pub version: &'static str,
     pub device_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct QrQuery {
+    pub text: String,
+}
+
+/// 仅本机可用：将任意短链接/配对码渲染为 SVG 二维码（用于下载引导或云同步口令分享）。
+pub async fn render_qr_handler(Query(query): Query<QrQuery>) -> CoreResult<Response> {
+    let trimmed = query.text.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err(CoreError::InvalidInput("二维码内容长度需在 1 - 1024 之间".to_string()));
+    }
+    let svg = lan::render_qr_svg(trimmed);
+    let mut resp = Response::new(axum::body::Body::from(svg));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    Ok(resp)
 }
 
 pub async fn get_lan_status_handler(

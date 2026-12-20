@@ -1287,6 +1287,14 @@ export async function revealInExplorer(path: string): Promise<void> {
   await invoke("reveal_in_explorer", { path });
 }
 
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauri()) {
+    await invoke("open_external_url", { url });
+    return;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
 export async function toggleAppFullscreen(): Promise<boolean> {
   if (isTauri()) {
     return invoke<boolean>("toggle_fullscreen");
@@ -1336,10 +1344,18 @@ export interface TachibkImportReport {
   unmatched: TachibkUnmatchedItem[];
 }
 
-export type RelayMode = "off" | "folder" | "webdav";
+export const COMPANION_LINKS = {
+  mihonViennaReleases: "https://github.com/Kurashift/mihon-vienna/releases",
+  miennaPcReleases: "https://github.com/Kurashift/Mienna-pc/releases",
+  relayDeployGuide: "https://github.com/Kurashift/Mienna-pc/tree/main/deploy/relay",
+} as const;
+
+export type RelayMode = "off" | "cloud" | "folder" | "webdav";
 
 export interface RelayConfig {
   mode: RelayMode;
+  cloud_url: string;
+  cloud_passphrase: string;
   folder_path: string;
   webdav_url: string;
   webdav_username: string;
@@ -1419,6 +1435,8 @@ export function fetchRelayConfig(): Promise<RelayConfig> {
 
 export function updateRelayConfig(payload: {
   mode?: RelayMode;
+  cloud_url?: string;
+  cloud_passphrase?: string;
   folder_path?: string;
   webdav_url?: string;
   webdav_username?: string;
@@ -1435,6 +1453,48 @@ export function runRelaySync(): Promise<RelaySyncReport> {
   return apiRequest<RelaySyncReport>("/api/v1/sync/relay/run", {
     method: "POST",
   });
+}
+
+export function localQrSvgUrl(text: string): string {
+  return `${getCachedBaseUrl()}/api/v1/lan/qr?text=${encodeURIComponent(text)}`;
+}
+
+export function buildCloudSyncShareUri(url: string, passphrase: string): string {
+  const params = new URLSearchParams();
+  params.set("url", url.trim().replace(/\/+$/, ""));
+  params.set("pass", passphrase.trim());
+  return `mienna-cloud://sync?${params.toString()}`;
+}
+
+let silentRelaySyncInFlight = false;
+let lastSilentRelaySyncAt = 0;
+
+/**
+ * 关键时机（启动 / 退出阅读器）静默触发一次云同步或离线中转同步；
+ * 若未启用或网络不可达则静默忽略，绝不弹出打扰提示。
+ */
+export async function triggerSilentRelaySync(minIntervalMs = 10_000): Promise<boolean> {
+  const now = Date.now();
+  if (silentRelaySyncInFlight || now - lastSilentRelaySyncAt < minIntervalMs) {
+    return false;
+  }
+  silentRelaySyncInFlight = true;
+  try {
+    const cfg = await fetchRelayConfig();
+    if (cfg.mode === "off") return false;
+    if (cfg.mode === "cloud" && (!cfg.cloud_url.trim() || cfg.cloud_passphrase.trim().length < 4)) {
+      return false;
+    }
+    if (cfg.mode === "folder" && !cfg.folder_path.trim()) return false;
+    if (cfg.mode === "webdav" && !cfg.webdav_url.trim()) return false;
+    await runRelaySync();
+    lastSilentRelaySyncAt = Date.now();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    silentRelaySyncInFlight = false;
+  }
 }
 
 // ============================================================

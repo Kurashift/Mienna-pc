@@ -8,6 +8,7 @@ use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use reqwest::Method;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     archive::cache::ThumbnailCache,
@@ -26,6 +27,7 @@ const RELAY_SETTINGS_KEY: &str = "sync_relay_config";
 #[serde(rename_all = "snake_case")]
 pub enum RelayMode {
     Off,
+    Cloud,
     Folder,
     Webdav,
 }
@@ -40,6 +42,10 @@ impl Default for RelayMode {
 pub struct RelayConfig {
     #[serde(default)]
     pub mode: RelayMode,
+    #[serde(default)]
+    pub cloud_url: String,
+    #[serde(default)]
+    pub cloud_passphrase: String,
     #[serde(default)]
     pub folder_path: String,
     #[serde(default)]
@@ -60,6 +66,8 @@ impl Default for RelayConfig {
     fn default() -> Self {
         Self {
             mode: RelayMode::Off,
+            cloud_url: String::new(),
+            cloud_passphrase: String::new(),
             folder_path: String::new(),
             webdav_url: String::new(),
             webdav_username: String::new(),
@@ -74,6 +82,8 @@ impl Default for RelayConfig {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RelayConfigUpdateRequest {
     pub mode: Option<RelayMode>,
+    pub cloud_url: Option<String>,
+    pub cloud_passphrase: Option<String>,
     pub folder_path: Option<String>,
     pub webdav_url: Option<String>,
     pub webdav_username: Option<String>,
@@ -592,6 +602,225 @@ pub async fn run_webdav_relay_sync(
     Ok(report)
 }
 
+fn sha256_hex(input: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// 从用户自定口令在本地派生免注册云中继房间号与认证令牌（与手机端算法完全一致）。
+pub fn derive_cloud_room_and_token(passphrase: &str) -> (String, String) {
+    let p = passphrase.trim();
+    let room_full = sha256_hex(format!("mienna-relay:v1:room:{p}").as_bytes());
+    let room_id = room_full[..24].to_string();
+    let auth_token = sha256_hex(format!("mienna-relay:v1:auth:{p}").as_bytes());
+    (room_id, auth_token)
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudDeviceItem {
+    filename: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudDeviceListResp {
+    devices: Vec<CloudDeviceItem>,
+}
+
+/// 通过免注册轻量云中继（`mienna-relay`）执行跨公网/错峰对称同步。
+pub async fn run_cloud_relay_sync(
+    db: crate::db::Database,
+    thumb_cache: ThumbnailCache,
+    mut cfg: RelayConfig,
+) -> CoreResult<RelaySyncReport> {
+    let base = cfg.cloud_url.trim().trim_end_matches('/').to_string();
+    if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
+        return Err(CoreError::InvalidInput(
+            "请填写有效的云同步服务器地址（以 https:// 或 http:// 开头）".to_string(),
+        ));
+    }
+    if cfg.cloud_passphrase.trim().len() < 4 {
+        return Err(CoreError::InvalidInput(
+            "同步口令至少需要 4 个字符".to_string(),
+        ));
+    }
+
+    let (room_id, auth_token) = derive_cloud_room_and_token(&cfg.cloud_passphrase);
+    let auth_header = format!("Bearer {auth_token}");
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| CoreError::InvalidInput(format!("初始化 HTTP 客户端失败: {e}")))?;
+
+    // 1) 列举同一口令房间下其他设备的状态包
+    let list_url = format!("{base}/v1/rooms/{room_id}/devices");
+    let list_resp = client
+        .get(&list_url)
+        .header("Authorization", &auth_header)
+        .send()
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("连接云同步服务器失败: {e}")))?;
+
+    if list_resp.status().as_u16() == 401 {
+        return Err(CoreError::InvalidInput(
+            "同步口令验证未通过，请确认两端填写了完全一致的口令".to_string(),
+        ));
+    }
+    if !list_resp.status().is_success() {
+        return Err(CoreError::InvalidInput(format!(
+            "云同步服务器返回异常: HTTP {}",
+            list_resp.status()
+        )));
+    }
+    let list_body: CloudDeviceListResp = list_resp
+        .json()
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("解析云同步设备列表失败: {e}")))?;
+
+    let self_filename = format!("{}.json.gz", sanitize_filename(&cfg.client_id));
+    let mut peer_envelopes = Vec::new();
+    let mut downloaded_covers = 0usize;
+
+    for dev in list_body.devices {
+        if dev.filename == self_filename || !dev.filename.ends_with(".json.gz") {
+            continue;
+        }
+        let get_url = format!("{base}/v1/rooms/{room_id}/devices/{}", dev.filename);
+        let Ok(resp) = client
+            .get(&get_url)
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(raw) = resp.bytes().await else {
+            continue;
+        };
+        let Ok(env) = decode_envelope_gzip(&raw) else {
+            continue;
+        };
+        if env.client_id == cfg.client_id {
+            continue;
+        }
+
+        for hash in collect_envelope_cover_hashes(&env) {
+            if load_sync_cover(&thumb_cache, &hash)?.is_none() {
+                let cov_url = format!("{base}/v1/rooms/{room_id}/covers/{hash}.webp");
+                if let Ok(cresp) = client
+                    .get(&cov_url)
+                    .header("Authorization", &auth_header)
+                    .send()
+                    .await
+                {
+                    if cresp.status().is_success() {
+                        if let Ok(bytes) = cresp.bytes().await {
+                            let _ = store_sync_cover(&thumb_cache, &bytes);
+                            downloaded_covers += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        peer_envelopes.push(env);
+    }
+
+    // 2) 合并远端变更并打包本机最新状态
+    let db_clone = db.clone();
+    let cfg_clone = cfg.clone();
+    let (mut report, local_payload, local_covers) = tokio::task::spawn_blocking(move || {
+        let mut conn = db_clone.get_conn()?;
+        let mut report = RelaySyncReport {
+            mode: RelayMode::Cloud,
+            synced_at: now_unix_ms(),
+            peers_merged: 0,
+            applied_works: 0,
+            applied_chapters: 0,
+            applied_marks: 0,
+            applied_collections: 0,
+            applied_durations: 0,
+            uploaded_covers: 0,
+            downloaded_covers,
+            unmatched_details: Vec::new(),
+        };
+        for env in peer_envelopes {
+            apply_peer_envelope(&mut conn, env, &mut report)?;
+        }
+        let (local_env, local_covers) =
+            build_local_envelope(&conn, &cfg_clone.client_id, &cfg_clone.device_name)?;
+        let payload = encode_envelope_gzip(&local_env)?;
+        Ok::<_, CoreError>((report, payload, local_covers))
+    })
+    .await??;
+
+    // 3) 上传缺失自定义封面与本机状态包
+    for hash in local_covers {
+        let cov_url = format!("{base}/v1/rooms/{room_id}/covers/{hash}.webp");
+        let exists = client
+            .head(&cov_url)
+            .header("Authorization", &auth_header)
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if !exists {
+            if let Some(bytes) = load_sync_cover(&thumb_cache, &hash)? {
+                if client
+                    .put(&cov_url)
+                    .header("Authorization", &auth_header)
+                    .header("Content-Type", "image/webp")
+                    .body(bytes)
+                    .send()
+                    .await
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false)
+                {
+                    report.uploaded_covers += 1;
+                }
+            }
+        }
+    }
+
+    let put_url = format!("{base}/v1/rooms/{room_id}/devices/{self_filename}");
+    let put_resp = client
+        .put(&put_url)
+        .header("Authorization", &auth_header)
+        .header("Content-Type", "application/gzip")
+        .body(local_payload)
+        .send()
+        .await
+        .map_err(|e| CoreError::InvalidInput(format!("上传云同步状态失败: {e}")))?;
+
+    if !put_resp.status().is_success() {
+        return Err(CoreError::InvalidInput(format!(
+            "上传云同步状态失败: HTTP {}",
+            put_resp.status()
+        )));
+    }
+
+    cfg.last_sync_at = now_unix_ms();
+    report.synced_at = cfg.last_sync_at;
+    let cfg_save = cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        save_relay_config(&conn, &cfg_save)
+    })
+    .await??;
+
+    Ok(report)
+}
+
 fn sanitize_filename(raw: &str) -> String {
     raw.chars()
         .map(|c| {
@@ -717,5 +946,20 @@ mod tests {
             assert_eq!(trans.as_deref(), Some("离线译名"));
             assert_eq!(rp, 12);
         }
+    }
+
+    #[test]
+    fn cloud_passphrase_derivation_is_deterministic_and_well_formed() {
+        let (room1, tok1) = derive_cloud_room_and_token("  my-secret-pass  ");
+        let (room2, tok2) = derive_cloud_room_and_token("my-secret-pass");
+        let (room3, tok3) = derive_cloud_room_and_token("other-pass");
+        assert_eq!(room1, room2);
+        assert_eq!(tok1, tok2);
+        assert_ne!(room1, room3);
+        assert_ne!(tok1, tok3);
+        assert_eq!(room1.len(), 24);
+        assert_eq!(tok1.len(), 64);
+        assert!(room1.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
+        assert!(tok1.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')));
     }
 }

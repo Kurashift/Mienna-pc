@@ -18,6 +18,7 @@ import {
   subscribeLibrarySource,
   toggleAppFullscreen,
   triggerScan,
+  triggerSilentRelaySync,
   type LibraryRootItem,
   type LibrarySourceMode,
   type MarkFilterMode,
@@ -239,9 +240,15 @@ export function App() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void checkHealth(controller.signal).then(() => loadRoots());
+    void checkHealth(controller.signal).then(() => {
+      void loadRoots();
+      // 启动后在后台静默同步一次（未配置或离线时自动跳过，不打扰阅读）
+      void triggerSilentRelaySync(0).then((synced) => {
+        if (synced) bumpRefresh();
+      });
+    });
     return () => controller.abort();
-  }, [checkHealth, loadRoots]);
+  }, [checkHealth, loadRoots, bumpRefresh]);
 
   // 监听 Tauri 原生窗口拖放事件，支持拖放压缩包/文件夹直接导入
   useEffect(() => {
@@ -426,6 +433,8 @@ export function App() {
     setReaderSession(null);
     setRandomStack([]);
     bumpRefresh();
+    // 退出阅读器后在后台静默推送最新阅读进度（仅在启用云同步/离线中转时生效）
+    void triggerSilentRelaySync(3_000);
   }, [bumpRefresh]);
 
   const handleSelectTab = (tab: NavTab) => {

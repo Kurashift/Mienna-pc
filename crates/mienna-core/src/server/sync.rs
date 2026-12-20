@@ -23,8 +23,8 @@ use crate::{
     sync::{
         self,
         relay::{
-            load_relay_config, run_folder_relay_sync, run_webdav_relay_sync, save_relay_config,
-            RelayConfig, RelayConfigUpdateRequest, RelayMode, RelaySyncReport,
+            load_relay_config, run_cloud_relay_sync, run_folder_relay_sync, run_webdav_relay_sync,
+            save_relay_config, RelayConfig, RelayConfigUpdateRequest, RelayMode, RelaySyncReport,
         },
         SyncChangesResponse, SyncMergeRequest, SyncMergeResponse,
     },
@@ -165,6 +165,12 @@ pub async fn update_relay_config_handler(
         if let Some(mode) = req.mode {
             cfg.mode = mode;
         }
+        if let Some(url) = req.cloud_url {
+            cfg.cloud_url = url.trim().to_string();
+        }
+        if let Some(pass) = req.cloud_passphrase {
+            cfg.cloud_passphrase = pass;
+        }
         if let Some(fp) = req.folder_path {
             cfg.folder_path = fp.trim().to_string();
         }
@@ -202,8 +208,13 @@ pub async fn run_relay_sync_handler(
 
     match cfg.mode {
         RelayMode::Off => Err(CoreError::InvalidInput(
-            "离线错峰中转当前处于关闭状态，请先选择共享目录或 WebDAV 模式".to_string(),
+            "云同步与离线中转当前处于关闭状态".to_string(),
         )),
+        RelayMode::Cloud => {
+            let report =
+                run_cloud_relay_sync(state.db.clone(), state.thumb_cache.clone(), cfg).await?;
+            Ok(Json(report))
+        }
         RelayMode::Folder => {
             let db = state.db.clone();
             let cache = state.thumb_cache.clone();

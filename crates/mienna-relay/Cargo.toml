@@ -1,0 +1,26 @@
+[package]
+name = "mienna-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight zero-registration WAN sync relay for Mienna PC and Mihon Vienna"
+
+[[bin]]
+name = "mienna-relay"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
