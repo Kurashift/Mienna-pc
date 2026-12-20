@@ -682,7 +682,10 @@ export function SettingsView({
           )}
 
           {category === "data" && dataSubPage === "sync" && (
-            <LanSyncPanel onBack={() => setDataSubPage("index")} />
+            <LanSyncPanel
+              onBack={() => setDataSubPage("index")}
+              onSynced={onRootsChanged}
+            />
           )}
 
           {category === "data" && dataSubPage === "translations" && (

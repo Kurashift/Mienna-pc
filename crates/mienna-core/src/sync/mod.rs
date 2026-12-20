@@ -140,6 +140,7 @@ pub struct MarkSyncRecord {
 pub struct CollectionSyncRecord {
     pub sync_uid: Option<String>,
     pub name: String,
+    #[serde(default)]
     pub sort_order: i64,
     #[serde(default)]
     pub deleted_at: Option<i64>,
@@ -195,6 +196,10 @@ fn default_list_icon() -> String {
     "flag".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 自定义个人清单条目（同时支持作品级 `chapter_* == None` 与篇目级 + 备注 + 删除墓碑）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersonalListItemSyncRecord {
@@ -207,6 +212,7 @@ pub struct PersonalListItemSyncRecord {
     pub chapter_rel_path: Option<String>,
     #[serde(default)]
     pub note: String,
+    #[serde(default)]
     pub added_at: i64,
     #[serde(default)]
     pub deleted_at: Option<i64>,
@@ -228,7 +234,7 @@ pub struct ReadingLedgerSyncRecord {
     pub read_at: i64,
     #[serde(default)]
     pub read_duration: i64,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub has_read_activity: bool,
     #[serde(default)]
     pub completed: bool,
@@ -240,6 +246,7 @@ pub struct ReadingLedgerSyncRecord {
     pub hidden: bool,
     #[serde(default)]
     pub visibility_updated_at: i64,
+    #[serde(default)]
     pub updated_at: i64,
 }
 
@@ -1259,7 +1266,7 @@ pub fn merge_sync_changes(
                     work_id,
                     mark.marked_at.max(1),
                     mark.deleted_at,
-                    mark.updated_at.max(now),
+                    mark.updated_at.max(1),
                 ],
             )?;
             if mark.list_type == "flag" {
@@ -1268,7 +1275,7 @@ pub fn merge_sync_changes(
                     chapter_id,
                     work_id,
                     mark.deleted_at.is_none(),
-                    mark.updated_at.max(now),
+                    mark.updated_at.max(1),
                 );
             }
             applied_marks += 1;
@@ -1336,7 +1343,7 @@ pub fn merge_sync_changes(
             tx.execute(
                 "INSERT INTO collections (sync_uid, name, sort_order, created_at, updated_at, deleted_at)
                  VALUES (?1, ?2, ?3, ?4, ?4, NULL)",
-                params![uid, clean_name, col.sort_order, col.updated_at.max(now)],
+                params![uid, clean_name, col.sort_order, col.updated_at.max(1)],
             )?;
             let new_id = tx.last_insert_rowid();
             col_id_by_uid.insert(uid, new_id);
@@ -1388,7 +1395,7 @@ pub fn merge_sync_changes(
                  ON CONFLICT(collection_id, work_id) DO UPDATE SET
                     updated_at = excluded.updated_at,
                     deleted_at = excluded.deleted_at",
-                params![cid, work_id, ci.updated_at.max(now), ci.deleted_at],
+                params![cid, work_id, ci.updated_at.max(1), ci.deleted_at],
             )?;
             applied_collections += 1;
         }
@@ -1423,7 +1430,7 @@ pub fn merge_sync_changes(
                  ON CONFLICT(chapter_id, client_id) DO UPDATE SET
                     duration_ms = MAX(duration_ms, excluded.duration_ms),
                     updated_at = MAX(updated_at, excluded.updated_at)",
-                params![chapter_id, client, bucket.duration_ms, bucket.updated_at.max(now)],
+                params![chapter_id, client, bucket.duration_ms, bucket.updated_at.max(1)],
             )?;
             applied_durations += 1;
         }
@@ -1621,7 +1628,7 @@ pub fn merge_sync_changes(
                     chapter_key,
                     item.note.trim(),
                     item.added_at.max(1),
-                    item.updated_at.max(now),
+                    item.updated_at.max(1),
                     item.deleted_at,
                 ],
             )?;
@@ -1632,7 +1639,7 @@ pub fn merge_sync_changes(
                     cid,
                     work_id,
                     item.deleted_at.is_none(),
-                    item.updated_at.max(now),
+                    item.updated_at.max(1),
                 );
             }
             applied_personal_lists += 1;

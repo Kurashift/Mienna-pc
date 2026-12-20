@@ -51,6 +51,7 @@ type SyncTab = "cloud" | "lan";
 
 interface LanSyncPanelProps {
   onBack?: () => void;
+  onSynced?: () => void;
 }
 
 function formatRelativeTime(ts: number): string {
@@ -92,7 +93,7 @@ function LiveStatusDot({
   );
 }
 
-export function LanSyncPanel({ onBack }: LanSyncPanelProps) {
+export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
   const [activeTab, setActiveTab] = useState<SyncTab>("cloud");
   const [tabInitialized, setTabInitialized] = useState(false);
 
@@ -303,6 +304,7 @@ export function LanSyncPanel({ onBack }: LanSyncPanelProps) {
       const rep = await runRelaySync();
       setRelayReport(rep);
       setRelay(await fetchRelayConfig());
+      onSynced?.();
     } catch (err) {
       setRelayError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -337,6 +339,7 @@ export function LanSyncPanel({ onBack }: LanSyncPanelProps) {
       const rep = await runRelaySync();
       setRelayReport(rep);
       setRelay(await fetchRelayConfig());
+      onSynced?.();
     } catch (err) {
       setRelayError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -478,7 +481,10 @@ export function LanSyncPanel({ onBack }: LanSyncPanelProps) {
                   合并设备 {relayReport.peers_merged} · 更新{" "}
                   {relayReport.applied_chapters +
                     relayReport.applied_works +
-                    relayReport.applied_marks}
+                    relayReport.applied_marks +
+                    relayReport.applied_collections +
+                    (relayReport.applied_personal_lists ?? 0) +
+                    (relayReport.applied_ledger_records ?? 0)}
                 </span>
                 {relayReport.unmatched_details.length > 0 && (
                   <button

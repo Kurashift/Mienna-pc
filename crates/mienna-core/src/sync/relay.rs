@@ -101,9 +101,14 @@ pub struct RelayConfigUpdateRequest {
     pub device_name: Option<String>,
 }
 
+fn default_envelope_schema_version() -> u32 {
+    2
+}
+
 /// 跨传输层通用离线同步包（JSON + Gzip，局域网共享目录与 WebDAV 完全同构）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncRelayEnvelope {
+    #[serde(default = "default_envelope_schema_version")]
     pub schema_version: u32,
     pub client_id: String,
     pub device_name: String,
@@ -402,7 +407,10 @@ pub fn run_folder_relay_sync(
             };
             let env = match decode_envelope_gzip(&raw) {
                 Ok(e) => e,
-                Err(_) => continue,
+                Err(err) => {
+                    tracing::warn!(file = %fname, error = %err, "解析共享目录对端同步包失败，已跳过");
+                    continue;
+                }
             };
             if env.client_id == cfg.client_id {
                 continue;
@@ -523,8 +531,12 @@ pub async fn run_webdav_relay_sync(
         let Ok(raw) = resp.bytes().await else {
             continue;
         };
-        let Ok(env) = decode_envelope_gzip(&raw) else {
-            continue;
+        let env = match decode_envelope_gzip(&raw) {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(file = %fname, error = %err, "解析 WebDAV 对端同步包失败，已跳过");
+                continue;
+            }
         };
         if env.client_id == cfg.client_id {
             continue;
@@ -879,8 +891,12 @@ pub async fn run_cloud_relay_sync(
         let Ok(raw) = resp.bytes().await else {
             continue;
         };
-        let Ok(env) = decode_envelope_gzip(&raw) else {
-            continue;
+        let env = match decode_envelope_gzip(&raw) {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::warn!(file = %dev.filename, error = %err, "解析云同步对端包失败，已跳过");
+                continue;
+            }
         };
         if env.client_id == cfg.client_id {
             continue;
@@ -1146,6 +1162,99 @@ mod tests {
         assert!(p2.is_none());
         assert!(parse_cloud_url_and_pin(&format!("http://69.12.91.97:5015#pin={hex64}")).is_err());
         assert!(parse_cloud_url_and_pin("https://69.12.91.97:5015#pin=short").is_err());
+    }
+
+    #[test]
+    fn decodes_kotlin_omitted_defaults_and_merges_personal_lists_cleanly() {
+        // 模拟 Kotlin Json(encodeDefaults = false) 省略 schema_version / has_read_activity / note 等默认值时的同步包
+        let raw_json = r#"{
+            "client_id": "mihon-vienna-test",
+            "device_name": "Xiaomi Test",
+            "generated_at": 1797786980650,
+            "personal_lists": [
+                {"sync_uid":"preset:default_marks","slug":"default_marks","name":"标记清单","created_at":1797783529312,"updated_at":1797783529312},
+                {"sync_uid":"preset:preset_dropped","slug":"preset_dropped","name":"已放弃","color_key":"coral","icon_key":"block","sort_order":1,"created_at":1797783529312,"updated_at":1797783529312},
+                {"sync_uid":"preset:preset_authors","slug":"preset_authors","name":"关注作者","color_key":"teal","icon_key":"person","sort_order":2,"created_at":1797783529312,"updated_at":1797783529312}
+            ],
+            "personal_list_items": [
+                {"list_sync_uid":"preset:preset_dropped","list_slug":"preset_dropped","list_name":"已放弃","work_rel_path":"Author","chapter_rel_path":"Author/Book.cbz","added_at":1797738754262,"updated_at":1797738754262},
+                {"list_sync_uid":"preset:preset_authors","list_slug":"preset_authors","list_name":"关注作者","work_rel_path":"Author","added_at":1797786662195,"updated_at":1797786662195}
+            ],
+            "ledger_records": [
+                {"record_key":"record:abc","work_key":"work:0:1:Author","manga_url":"Author","manga_title":"Author","chapter_url":"Author/Book.cbz","chapter_name":"Book","read_at":1797685407000}
+            ]
+        }"#;
+
+        let env = decode_envelope_gzip(raw_json.as_bytes()).expect("must decode omitted defaults");
+        assert_eq!(env.schema_version, 2);
+        assert_eq!(env.personal_lists.len(), 3);
+        assert_eq!(env.personal_list_items.len(), 2);
+        assert_eq!(env.ledger_records.len(), 1);
+        assert!(env.ledger_records[0].has_read_activity);
+
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("m.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let t0 = 1_700_000_000_000i64;
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at) VALUES ('D:/M', 'M', 1, ?1, ?1)",
+            [t0],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, favorite, created_at, updated_at)
+             VALUES (?1, ?2, 'Author', 0, 'Author', 0, ?3, ?3)",
+            params![new_sync_uid(), rid, t0],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, created_at, updated_at)
+             VALUES (?1, ?2, 'Author/Book.cbz', 'zip', 'Book', 20, 0, 0, ?3, ?3)",
+            params![new_sync_uid(), wid, t0],
+        )
+        .unwrap();
+
+        let mut report = RelaySyncReport {
+            mode: RelayMode::Cloud,
+            synced_at: now_unix_ms(),
+            peers_merged: 0,
+            applied_works: 0,
+            applied_chapters: 0,
+            applied_marks: 0,
+            applied_collections: 0,
+            applied_durations: 0,
+            applied_personal_lists: 0,
+            applied_ledger_records: 0,
+            applied_cooldowns: 0,
+            uploaded_covers: 0,
+            downloaded_covers: 0,
+            unmatched_details: Vec::new(),
+        };
+        apply_peer_envelope(&mut conn, env, &mut report).unwrap();
+        assert_eq!(report.peers_merged, 1);
+
+        let dropped_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM personal_list_items pli
+                 JOIN personal_lists pl ON pl.id = pli.list_id
+                 WHERE pl.slug = 'preset_dropped' AND pli.deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let authors_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM personal_list_items pli
+                 JOIN personal_lists pl ON pl.id = pli.list_id
+                 WHERE pl.slug = 'preset_authors' AND pli.deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dropped_cnt, 1);
+        assert_eq!(authors_cnt, 1);
     }
 
     #[tokio::test]
