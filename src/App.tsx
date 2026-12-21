@@ -173,6 +173,8 @@ export function App() {
   const [importModalPaths, setImportModalPaths] = useState<string[] | null>(
     null,
   );
+  const importModalOpenRef = useRef(false);
+  importModalOpenRef.current = importModalPaths !== null;
 
   // 极简留白关闭弹窗（点击即执行，不再二次确认）
   const [closeModalOpen, setCloseModalOpen] = useState(false);
@@ -474,18 +476,32 @@ export function App() {
     return () => controller.abort();
   }, [checkHealth, loadRoots, refreshSyncIndicator, bumpRefresh]);
 
-  // 监听 Tauri 原生窗口拖放事件：拖放图片到封面区直接换封面，其余拖放压缩包/文件夹直接导入
+  // 监听 Tauri 原生窗口拖放事件：
+  // 1) 若「导入到本地书库」弹窗已打开，直接把路径追加进弹窗（绝不覆盖弹窗或丢弃新拖入项）
+  // 2) 拖放图片到封面区直接换封面
+  // 3) 拖放 JSON/CSV/TXT 到「导入译名」投放区直接导入译名
+  // 4) 其余拖放归档/文件夹直接打开导入弹窗
   useEffect(() => {
     if (!isTauri()) return;
     let unlisten: (() => void) | undefined;
     const isImageFile = (p: string) =>
       /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(p.trim());
-    const findCoverDropTarget = (pos?: { x: number; y: number }) => {
+    const isTranslationFile = (p: string) =>
+      /\.(json|csv|txt)$/i.test(p.trim());
+    const findHit = (pos: { x: number; y: number } | undefined, selector: string) => {
       if (!pos) return null;
       const dpr = window.devicePixelRatio || 1;
-      const hit = document
-        .elementFromPoint(pos.x / dpr, pos.y / dpr)
-        ?.closest<HTMLElement>("[data-cover-drop-work], [data-cover-drop-chapter]");
+      return (
+        document
+          .elementFromPoint(pos.x / dpr, pos.y / dpr)
+          ?.closest<HTMLElement>(selector) ?? null
+      );
+    };
+    const findCoverDropTarget = (pos?: { x: number; y: number }) => {
+      const hit = findHit(
+        pos,
+        "[data-cover-drop-work], [data-cover-drop-chapter]",
+      );
       if (!hit) return null;
       if (hit.dataset.coverDropWork) {
         return { kind: "work" as const, id: Number(hit.dataset.coverDropWork) };
@@ -502,37 +518,101 @@ export function App() {
     void getCurrentWebview()
       .onDragDropEvent((event) => {
         if (event.payload.type === "over" || event.payload.type === "enter") {
+          if (importModalOpenRef.current) {
+            window.dispatchEvent(
+              new CustomEvent("mienna:cover-drag-hover", { detail: null }),
+            );
+            window.dispatchEvent(
+              new CustomEvent("mienna:translation-drag-hover", { detail: false }),
+            );
+            window.dispatchEvent(
+              new CustomEvent("mienna:import-drag-hover", { detail: true }),
+            );
+            setDragHovering(false);
+            return;
+          }
           const coverHit = findCoverDropTarget(event.payload.position);
+          const transHit = coverHit
+            ? null
+            : findHit(event.payload.position, "[data-translation-drop-zone]");
           window.dispatchEvent(
             new CustomEvent("mienna:cover-drag-hover", { detail: coverHit }),
           );
-          setDragHovering(!coverHit);
+          window.dispatchEvent(
+            new CustomEvent("mienna:translation-drag-hover", {
+              detail: Boolean(transHit),
+            }),
+          );
+          window.dispatchEvent(
+            new CustomEvent("mienna:import-drag-hover", { detail: false }),
+          );
+          setDragHovering(!coverHit && !transHit);
         } else if (event.payload.type === "leave") {
           window.dispatchEvent(
             new CustomEvent("mienna:cover-drag-hover", { detail: null }),
+          );
+          window.dispatchEvent(
+            new CustomEvent("mienna:translation-drag-hover", { detail: false }),
+          );
+          window.dispatchEvent(
+            new CustomEvent("mienna:import-drag-hover", { detail: false }),
           );
           setDragHovering(false);
         } else if (event.payload.type === "drop") {
           window.dispatchEvent(
             new CustomEvent("mienna:cover-drag-hover", { detail: null }),
           );
+          window.dispatchEvent(
+            new CustomEvent("mienna:translation-drag-hover", { detail: false }),
+          );
+          window.dispatchEvent(
+            new CustomEvent("mienna:import-drag-hover", { detail: false }),
+          );
           setDragHovering(false);
-          const coverHit = findCoverDropTarget(event.payload.position);
-          if (
-            coverHit &&
-            event.payload.paths.length === 1 &&
-            isImageFile(event.payload.paths[0])
-          ) {
+
+          const droppedPaths = event.payload.paths ?? [];
+          if (droppedPaths.length === 0) return;
+
+          if (importModalOpenRef.current) {
             window.dispatchEvent(
-              new CustomEvent("mienna:cover-drop-file", {
-                detail: { ...coverHit, filePath: event.payload.paths[0] },
+              new CustomEvent("mienna:import-drop-paths", {
+                detail: droppedPaths,
               }),
             );
             return;
           }
-          if (event.payload.paths.length > 0) {
-            setImportModalPaths(event.payload.paths);
+
+          const coverHit = findCoverDropTarget(event.payload.position);
+          if (
+            coverHit &&
+            droppedPaths.length === 1 &&
+            isImageFile(droppedPaths[0])
+          ) {
+            window.dispatchEvent(
+              new CustomEvent("mienna:cover-drop-file", {
+                detail: { ...coverHit, filePath: droppedPaths[0] },
+              }),
+            );
+            return;
           }
+
+          const transHit = findHit(
+            event.payload.position,
+            "[data-translation-drop-zone]",
+          );
+          if (transHit) {
+            const matched = droppedPaths.filter(isTranslationFile);
+            if (matched.length > 0) {
+              window.dispatchEvent(
+                new CustomEvent("mienna:translation-drop-files", {
+                  detail: matched,
+                }),
+              );
+              return;
+            }
+          }
+
+          setImportModalPaths(droppedPaths);
         }
       })
       .then((fn) => {

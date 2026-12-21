@@ -21,6 +21,7 @@ import {
   importTranslationsText,
   mergeDuplicates,
   openTextFileWithDialog,
+  readTextFileByPath,
   saveTextWithDialog,
   type CollectionItem,
   type DuplicateGroup,
@@ -73,6 +74,7 @@ export function LibraryToolsView({
   const [importReport, setImportReport] =
     useState<TranslationImportReport | null>(null);
   const [transBusy, setTransBusy] = useState(false);
+  const [transDragActive, setTransDragActive] = useState(false);
 
   // 重复项状态
   const [duplicates, setDuplicates] = useState<DuplicateGroup[]>([]);
@@ -135,40 +137,109 @@ export function LibraryToolsView({
     }
   };
 
+  const runTranslationImport = useCallback(
+    async (content: string, clearPaste = false) => {
+      if (!content.trim()) return;
+      setTransBusy(true);
+      try {
+        const report = await importTranslationsText(content, "auto");
+        setImportReport(report);
+        if (clearPaste) setImportText("");
+        onDataChanged();
+        onNotify(
+          `导入完成：更新 ${report.matched_works} 作品、${report.matched_chapters} 篇目`,
+        );
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "导入失败");
+      } finally {
+        setTransBusy(false);
+      }
+    },
+    [onDataChanged, onNotify],
+  );
+
+  // 监听来自 App.tsx 的 Tauri 原生拖放译名文件事件（支持直接把 JSON/CSV/TXT 拖进此卡片导入）
+  useEffect(() => {
+    if (tab !== "translations") return;
+    const onHover = (ev: Event) => {
+      setTransDragActive(Boolean((ev as CustomEvent<boolean>).detail));
+    };
+    const onDropFiles = (ev: Event) => {
+      const filePaths = (ev as CustomEvent<string[]>).detail;
+      setTransDragActive(false);
+      if (!Array.isArray(filePaths) || filePaths.length === 0) return;
+      void (async () => {
+        setTransBusy(true);
+        let totalRows = 0;
+        let mergedWorks = 0;
+        let mergedChapters = 0;
+        let skippedEmpty = 0;
+        let skippedRef = 0;
+        let unmatched = 0;
+        try {
+          for (const fp of filePaths) {
+            const text = await readTextFileByPath(fp);
+            const rep = await importTranslationsText(text, "auto");
+            totalRows += rep.total_rows;
+            mergedWorks += rep.matched_works;
+            mergedChapters += rep.matched_chapters;
+            skippedEmpty += rep.skipped_empty;
+            skippedRef += rep.skipped_reference;
+            unmatched += rep.unmatched;
+          }
+          setImportReport({
+            total_rows: totalRows,
+            matched_works: mergedWorks,
+            matched_chapters: mergedChapters,
+            skipped_empty: skippedEmpty,
+            skipped_reference: skippedRef,
+            unmatched,
+          });
+          onDataChanged();
+          onNotify(
+            `已拖入导入 ${filePaths.length} 个文件：更新 ${mergedWorks} 作品、${mergedChapters} 篇目`,
+          );
+        } catch (err) {
+          onNotify(err instanceof Error ? err.message : "拖入导入译名失败");
+        } finally {
+          setTransBusy(false);
+        }
+      })();
+    };
+    window.addEventListener("mienna:translation-drag-hover", onHover);
+    window.addEventListener("mienna:translation-drop-files", onDropFiles);
+    return () => {
+      window.removeEventListener("mienna:translation-drag-hover", onHover);
+      window.removeEventListener("mienna:translation-drop-files", onDropFiles);
+      setTransDragActive(false);
+    };
+  }, [tab, onDataChanged, onNotify]);
+
   const handleImportFromFile = async () => {
     const content = await openTextFileWithDialog();
     if (!content) return;
-    setTransBusy(true);
-    try {
-      const report = await importTranslationsText(content, "auto");
-      setImportReport(report);
-      onDataChanged();
-      onNotify(
-        `导入完成：更新 ${report.matched_works} 作品、${report.matched_chapters} 篇目`,
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "导入失败");
-    } finally {
-      setTransBusy(false);
-    }
+    await runTranslationImport(content);
   };
 
   const handleImportFromPaste = async () => {
     if (!importText.trim()) return;
-    setTransBusy(true);
-    try {
-      const report = await importTranslationsText(importText, "auto");
-      setImportReport(report);
-      setImportText("");
-      onDataChanged();
-      onNotify(
-        `导入完成：更新 ${report.matched_works} 作品、${report.matched_chapters} 篇目`,
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "导入失败");
-    } finally {
-      setTransBusy(false);
-    }
+    await runTranslationImport(importText, true);
+  };
+
+  const handleTranslationHtmlDrop = (e: React.DragEvent) => {
+    const files = Array.from(e.dataTransfer?.files ?? []).filter((f) =>
+      /\.(json|csv|txt)$/i.test(f.name),
+    );
+    if (files.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    setTransDragActive(false);
+    void (async () => {
+      for (const f of files) {
+        const text = await f.text();
+        await runTranslationImport(text);
+      }
+    })();
   };
 
   const handleMergeGroup = async (group: DuplicateGroup) => {
@@ -311,10 +382,27 @@ export function LibraryToolsView({
                 </div>
               </section>
 
-              <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
-                <div className="mb-3 flex items-center justify-between">
+              <section
+                data-translation-drop-zone="true"
+                onDragOver={(e) => {
+                  if (e.dataTransfer?.types?.includes("Files")) {
+                    e.preventDefault();
+                    setTransDragActive(true);
+                  }
+                }}
+                onDragLeave={() => setTransDragActive(false)}
+                onDrop={handleTranslationHtmlDrop}
+                className={`rounded-2xl border p-5 transition-colors ${
+                  transDragActive
+                    ? "border-dashed border-primary bg-primary/8 ring-2 ring-primary/30"
+                    : "border-outline-variant/60 bg-surface-container-low"
+                }`}
+              >
+                <div className="mb-3 flex items-center justify-between gap-2">
                   <h2 className="text-sm font-medium text-on-surface">
-                    导入译名（空值与参考行绝不覆盖已有译名）
+                    {transDragActive
+                      ? "松开即可导入 JSON / CSV 译名文件"
+                      : "导入译名（空值与参考行绝不覆盖已有译名）"}
                   </h2>
                   <button
                     type="button"
@@ -331,8 +419,8 @@ export function LibraryToolsView({
                   value={importText}
                   onChange={(e) => setImportText(e.target.value)}
                   rows={6}
-                  placeholder="也可直接粘贴 JSON 或 UTF-8 CSV 文本后点击下方导入…"
-                  className="w-full rounded-xl bg-surface-container p-3 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+                  placeholder="可直接将 JSON / CSV / TXT 文件拖入此卡片导入，或粘贴文本后点击下方导入…"
+                  className="w-full rounded-xl border border-dashed border-outline-variant/45 bg-surface-container p-3 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:border-primary/60 focus:outline-none"
                 />
 
                 <div className="mt-3 flex items-center justify-between gap-4">

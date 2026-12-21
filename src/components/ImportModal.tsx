@@ -1,5 +1,12 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, ChevronDown, FileArchive, FolderPlus, Upload, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Check,
+  ChevronDown,
+  FileArchive,
+  FolderPlus,
+  Upload,
+  X,
+} from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import {
   importLocalPaths,
@@ -31,6 +38,7 @@ export function ImportModal({
   const [deleteSource, setDeleteSource] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [dragActive, setDragActive] = useState(false);
 
   useEffect(() => {
     if (!rootMenuOpen) return;
@@ -42,7 +50,7 @@ export function ImportModal({
     return () => window.removeEventListener("mousedown", onDown);
   }, [rootMenuOpen]);
 
-  const appendPaths = (incoming: string[]) => {
+  const appendPaths = useCallback((incoming: string[]) => {
     setPaths((prev) => {
       const set = new Set(prev);
       for (const p of incoming) {
@@ -51,7 +59,27 @@ export function ImportModal({
       }
       return Array.from(set);
     });
-  };
+  }, []);
+
+  // 监听窗口级 Tauri 原生拖放追加事件：弹窗已打开时继续拖入文件/文件夹也会实时追加
+  useEffect(() => {
+    const onHover = (ev: Event) => {
+      setDragActive(Boolean((ev as CustomEvent<boolean>).detail));
+    };
+    const onDropPaths = (ev: Event) => {
+      const dropped = (ev as CustomEvent<string[]>).detail;
+      if (Array.isArray(dropped) && dropped.length > 0) {
+        appendPaths(dropped);
+      }
+      setDragActive(false);
+    };
+    window.addEventListener("mienna:import-drag-hover", onHover);
+    window.addEventListener("mienna:import-drop-paths", onDropPaths);
+    return () => {
+      window.removeEventListener("mienna:import-drag-hover", onHover);
+      window.removeEventListener("mienna:import-drop-paths", onDropPaths);
+    };
+  }, [appendPaths]);
 
   const handlePick = async (directory: boolean) => {
     const selected = await pickImportSourcesDialog(directory);
@@ -98,7 +126,11 @@ export function ImportModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex w-full max-w-xl flex-col gap-4 rounded-2xl border border-outline-variant/60 bg-surface-container-high p-5 shadow-2xl"
+        className={`flex w-full max-w-xl flex-col gap-4 rounded-2xl border bg-surface-container-high p-5 shadow-2xl transition-colors ${
+          dragActive
+            ? "border-primary ring-2 ring-primary/40"
+            : "border-outline-variant/60"
+        }`}
       >
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -138,28 +170,55 @@ export function ImportModal({
           )}
         </div>
 
-        {/* 待导入列表 */}
-        {paths.length > 0 ? (
-          <div className="max-h-36 overflow-y-auto rounded-xl bg-surface-container p-2">
-            {paths.map((p) => (
-              <div
-                key={p}
-                className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-xs hover:bg-surface-container-high"
-              >
-                <span className="truncate font-mono text-on-surface" title={p}>
-                  {p}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setPaths((prev) => prev.filter((item) => item !== p))}
-                  className="shrink-0 cursor-pointer text-on-surface-variant hover:text-error"
+        {/* 弹窗内显式拖拽投放区 + 待导入列表 */}
+        <div
+          className={`flex flex-col gap-2 rounded-xl border border-dashed p-3 transition-colors ${
+            dragActive
+              ? "border-primary bg-primary/10"
+              : "border-outline-variant/60 bg-surface-container/60"
+          }`}
+        >
+          {paths.length > 0 ? (
+            <div className="max-h-36 overflow-y-auto rounded-lg bg-surface-container p-1.5">
+              {paths.map((p) => (
+                <div
+                  key={p}
+                  className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-xs hover:bg-surface-container-high"
                 >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
-        ) : (
+                  <span className="truncate font-mono text-on-surface" title={p}>
+                    {p}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPaths((prev) => prev.filter((item) => item !== p))}
+                    className="shrink-0 cursor-pointer text-on-surface-variant hover:text-error"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="flex flex-col items-center justify-center gap-1 py-4 text-center text-xs text-on-surface-variant">
+              <Upload
+                className={`h-5 w-5 transition-colors ${
+                  dragActive ? "text-primary" : "text-on-surface-variant/75"
+                }`}
+              />
+              <span className={dragActive ? "font-medium text-primary" : ""}>
+                {dragActive
+                  ? "松开即可加入待导入列表"
+                  : "将文件夹、CBZ/ZIP/RAR/7Z/PDF/EPUB 拖到这里"}
+              </span>
+            </div>
+          )}
+
+          {paths.length > 0 && dragActive && (
+            <div className="text-center text-[11px] font-medium text-primary">
+              松开以继续追加到列表
+            </div>
+          )}
+
           <div className="flex gap-2">
             <input
               type="text"
@@ -171,8 +230,8 @@ export function ImportModal({
                   handleAddManual();
                 }
               }}
-              placeholder="拖放文件/文件夹到窗口，或粘贴绝对路径后回车"
-              className="h-9 flex-1 rounded-full bg-surface-container px-3.5 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:outline-none"
+              placeholder="或粘贴本地绝对路径后回车"
+              className="h-8 flex-1 rounded-full bg-surface-container px-3.5 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/65 focus:bg-surface-container-highest focus:outline-none"
             />
             <button
               type="button"
@@ -182,7 +241,7 @@ export function ImportModal({
               加入
             </button>
           </div>
-        )}
+        </div>
 
         {/* 目标书库与策略 */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">

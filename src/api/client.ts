@@ -1445,6 +1445,13 @@ export async function saveTextWithDialog(
   return true;
 }
 
+export async function readTextFileByPath(filePath: string): Promise<string> {
+  if (!isTauri()) {
+    throw new Error("当前运行环境不支持直接读取本地文件路径");
+  }
+  return invoke<string>("read_text_file", { path: filePath });
+}
+
 export async function openTextFileWithDialog(): Promise<string | null> {
   if (isTauri()) {
     const { open } = await import("@tauri-apps/plugin-dialog");
