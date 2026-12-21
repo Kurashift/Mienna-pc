@@ -1929,22 +1929,6 @@ export function PersonalListsView({
                     {pl.item_count}
                   </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    openEditListModal(pl);
-                  }}
-                  title={`编辑「${pl.name}」`}
-                  aria-label={`编辑「${pl.name}」`}
-                  className={`-ml-1.5 mr-1 mb-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-on-surface-variant/70 transition-all hover:bg-surface-container-high hover:text-on-surface ${
-                    active
-                      ? "opacity-0 group-hover:opacity-100"
-                      : "w-0 overflow-hidden opacity-0 group-hover:w-5 group-hover:opacity-100"
-                  }`}
-                >
-                  <Edit3 className="h-3 w-3" />
-                </button>
                 {active && (
                   <span className="pointer-events-none absolute right-2.5 bottom-0 left-2.5 h-0.5 rounded-full bg-primary" />
                 )}
