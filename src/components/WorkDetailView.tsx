@@ -234,6 +234,7 @@ export function WorkDetailView({
   const prefsPopoverRef = useRef<HTMLDivElement>(null);
   const flipRectsRef = useRef<Map<number, DOMRect>>(new Map());
   const prevOrderSigRef = useRef<string>("");
+  const flipCleanupRef = useRef<Map<HTMLElement, () => void>>(new Map());
 
   useEffect(() => {
     setScopeFilter(initialScopeFromMark(initialMarkFilter));
@@ -469,10 +470,15 @@ export function WorkDetailView({
     [chapterView, renderedChapters],
   );
 
-  // FLIP 卡片位移动效：拖拽换位/松手时让周围篇目卡片顺滑滑开让位，告别生硬瞬移
+  // FLIP 卡片位移动效：拖拽换位/松手时让周围篇目卡片顺滑滑开让位，并清理被中断的 transitionend 防闪跳
   useLayoutEffect(() => {
     const container = chapterScrollRef.current;
     if (!container) return;
+    const cleanups = flipCleanupRef.current;
+    // 先统一解绑上次未完成的 transitionend，防止连换时旧回调清空正在进行的新动画
+    cleanups.forEach((fn) => fn());
+    cleanups.clear();
+
     const nodes = container.querySelectorAll<HTMLElement>("[data-chapter-card-id]");
     const nextRects = new Map<number, DOMRect>();
     const prevRects = flipRectsRef.current;
@@ -485,7 +491,7 @@ export function WorkDetailView({
     nodes.forEach((node) => {
       const cid = Number(node.dataset.chapterCardId);
       if (!Number.isFinite(cid)) return;
-      // 读取纯布局位置（先暂时移除正在进行的 FLIP transform 以免叠加误差）
+      // 读取纯布局位置（先移除正在进行的 FLIP transform 以免叠加误差）
       const hadTransform = node.style.transform;
       if (hadTransform) {
         node.style.transition = "none";
@@ -518,15 +524,20 @@ export function WorkDetailView({
         for (const el of animatedNodes) {
           el.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
           el.style.transform = "translate3d(0, 0, 0)";
-          const onEnd = () => {
+          const onEnd = (ev: TransitionEvent) => {
+            if (ev.target !== el || ev.propertyName !== "transform") return;
             el.style.transition = "";
             el.style.transform = "";
             el.removeEventListener("transitionend", onEnd);
+            cleanups.delete(el);
           };
           el.addEventListener("transitionend", onEnd);
+          cleanups.set(el, () => el.removeEventListener("transitionend", onEnd));
         }
       });
-      return () => window.cancelAnimationFrame(raf);
+      return () => {
+        window.cancelAnimationFrame(raf);
+      };
     }
   }, [renderedOrderSig, gestures.reorderState?.draggedId]);
 

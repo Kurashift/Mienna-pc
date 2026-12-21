@@ -825,23 +825,25 @@ export function LibraryView({
                   <ChevronDown className="h-3 w-3 opacity-70" />
                 </button>
                 {openMenu === "root" && (
-                  <div className="absolute top-10 left-0 z-40 min-w-44 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                  <div className="absolute top-10 left-0 z-40 w-max min-w-[132px] max-w-64 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
                     <button
                       type="button"
                       onClick={() => {
                         setSelectedRootId(undefined);
                         setOpenMenu(null);
                       }}
-                      className={`flex w-full cursor-pointer items-center justify-between px-3.5 py-2 text-left text-xs transition-colors ${
+                      className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                         selectedRootId === undefined
                           ? "bg-secondary-container font-medium text-on-secondary-container"
                           : "text-on-surface hover:bg-surface-container-highest"
                       }`}
                     >
                       <span>全部根目录</span>
-                      {selectedRootId === undefined && (
-                        <Check className="h-3.5 w-3.5" />
-                      )}
+                      <Check
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          selectedRootId === undefined ? "" : "invisible"
+                        }`}
+                      />
                     </button>
                     {roots.map((r) => {
                       const active = selectedRootId === r.id;
@@ -853,14 +855,18 @@ export function LibraryView({
                             setSelectedRootId(r.id);
                             setOpenMenu(null);
                           }}
-                          className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                          className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                             active
                               ? "bg-secondary-container font-medium text-on-secondary-container"
                               : "text-on-surface hover:bg-surface-container-highest"
                           }`}
                         >
                           <span className="truncate">{r.name}</span>
-                          {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                          <Check
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              active ? "" : "invisible"
+                            }`}
+                          />
                         </button>
                       );
                     })}
@@ -891,7 +897,7 @@ export function LibraryView({
               </button>
 
               {openMenu === "status" && (
-                <div className="absolute top-10 left-0 z-40 min-w-36 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                <div className="absolute top-10 left-0 z-40 w-max min-w-[128px] overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
                   {STATUS_TABS.map((tab) => {
                     const active = statusFilter === tab.id;
                     return (
@@ -902,16 +908,22 @@ export function LibraryView({
                           setStatusFilter(tab.id);
                           setOpenMenu(null);
                         }}
-                        className={`flex w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition-colors ${
+                        className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                           active
                             ? "bg-secondary-container font-medium text-on-secondary-container"
                             : "text-on-surface hover:bg-surface-container-highest"
                         }`}
                       >
                         <span>{tab.label}</span>
-                        <span className="flex items-center gap-1.5 font-mono text-[11px] opacity-80">
-                          {counts[tab.id]}
-                          {active && <Check className="h-3.5 w-3.5" />}
+                        <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums opacity-80">
+                          <span className="min-w-[3ch] text-right">
+                            {counts[tab.id]}
+                          </span>
+                          <Check
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              active ? "" : "invisible"
+                            }`}
+                          />
                         </span>
                       </button>
                     );
@@ -997,14 +1009,14 @@ export function LibraryView({
                 })()}
 
                 {openMenu === "personal_list" && (
-                  <div className="absolute top-9 left-0 z-40 min-w-48 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                  <div className="absolute top-9 left-0 z-40 w-max min-w-[160px] max-w-64 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
                     <button
                       type="button"
                       onClick={() => {
                         applyMarkSelection("none", undefined);
                         setOpenMenu(null);
                       }}
-                      className={`flex w-full cursor-pointer items-center justify-between px-3.5 py-2 text-left text-xs transition-colors ${
+                      className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                         markMode !== "flagged" &&
                         selectedPersonalListId === undefined
                           ? "bg-secondary-container font-medium text-on-secondary-container"
@@ -1012,10 +1024,14 @@ export function LibraryView({
                       }`}
                     >
                       <span>全部（不限清单）</span>
-                      {markMode !== "flagged" &&
-                        selectedPersonalListId === undefined && (
-                          <Check className="h-3.5 w-3.5" />
-                        )}
+                      <Check
+                        className={`h-3.5 w-3.5 shrink-0 ${
+                          markMode !== "flagged" &&
+                          selectedPersonalListId === undefined
+                            ? ""
+                            : "invisible"
+                        }`}
+                      />
                     </button>
 
                     {personalLists.length > 0 && (
@@ -1037,7 +1053,7 @@ export function LibraryView({
                             );
                             setOpenMenu(null);
                           }}
-                          className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                          className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                             active
                               ? "bg-secondary-container font-medium text-on-secondary-container"
                               : "text-on-surface hover:bg-surface-container-highest"
@@ -1049,9 +1065,15 @@ export function LibraryView({
                             />
                             <span className="truncate">{pl.name}</span>
                           </span>
-                          <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] opacity-75">
-                            {pl.item_count}
-                            {active && <Check className="h-3.5 w-3.5" />}
+                          <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] tabular-nums opacity-75">
+                            <span className="min-w-[2ch] text-right">
+                              {pl.item_count}
+                            </span>
+                            <Check
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                active ? "" : "invisible"
+                              }`}
+                            />
                           </span>
                         </button>
                       );
@@ -1096,73 +1118,81 @@ export function LibraryView({
               </div>
 
               {openMenu === "sort" && (
-                <div className="absolute top-10 left-0 z-40 min-w-44 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                <div className="absolute top-10 left-0 z-40 w-max min-w-[126px] overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
                   {sortMenuSubpage === "root" ? (
                     <>
                       <button
                         type="button"
                         onClick={() => handleSelectSort("title")}
-                        className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                        className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                           sort === "title"
                             ? "bg-secondary-container font-medium text-on-secondary-container"
                             : "text-on-surface hover:bg-surface-container-highest"
                         }`}
                       >
                         <span className="flex items-center gap-2">
-                          <ArrowDownAZ className="h-3.5 w-3.5" />
+                          <ArrowDownAZ className="h-3.5 w-3.5 shrink-0" />
                           标题
                         </span>
-                        {sort === "title" && <Check className="h-3.5 w-3.5" />}
+                        <Check
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            sort === "title" ? "" : "invisible"
+                          }`}
+                        />
                       </button>
 
                       <button
                         type="button"
                         onClick={() => handleSelectSort("chapters")}
-                        className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                        className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                           sort === "chapters"
                             ? "bg-secondary-container font-medium text-on-secondary-container"
                             : "text-on-surface hover:bg-surface-container-highest"
                         }`}
                       >
                         <span className="flex items-center gap-2">
-                          <Hash className="h-3.5 w-3.5" />
+                          <Hash className="h-3.5 w-3.5 shrink-0" />
                           篇数
                         </span>
-                        {sort === "chapters" && (
-                          <Check className="h-3.5 w-3.5" />
-                        )}
+                        <Check
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            sort === "chapters" ? "" : "invisible"
+                          }`}
+                        />
                       </button>
 
                       {availableDateAxes.length <= 1 ? (
                         <button
                           type="button"
                           onClick={() => handleSelectSort("updated")}
-                          className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                          className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                             isDateSort(sort)
                               ? "bg-secondary-container font-medium text-on-secondary-container"
                               : "text-on-surface hover:bg-surface-container-highest"
                           }`}
                         >
                           <span className="flex items-center gap-2">
-                            <Calendar className="h-3.5 w-3.5" />
+                            <Calendar className="h-3.5 w-3.5 shrink-0" />
                             导入日期
                           </span>
-                          {isDateSort(sort) && (
-                            <Check className="h-3.5 w-3.5" />
-                          )}
+                          <Check
+                            className={`h-3.5 w-3.5 shrink-0 ${
+                              isDateSort(sort) ? "" : "invisible"
+                            }`}
+                          />
                         </button>
                       ) : (
                         <button
                           type="button"
                           onClick={() => setSortMenuSubpage("dates")}
-                          className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                          className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                             isDateSort(sort)
                               ? "bg-secondary-container font-medium text-on-secondary-container"
                               : "text-on-surface hover:bg-surface-container-highest"
                           }`}
                         >
                           <span className="flex items-center gap-2">
-                            <Calendar className="h-3.5 w-3.5" />
+                            <Calendar className="h-3.5 w-3.5 shrink-0" />
                             日期
                             {isDateSort(sort) && (
                               <span className="text-[10px] opacity-75">
@@ -1170,7 +1200,7 @@ export function LibraryView({
                               </span>
                             )}
                           </span>
-                          <ChevronRight className="h-3.5 w-3.5 opacity-70" />
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70" />
                         </button>
                       )}
                     </>
@@ -1179,9 +1209,9 @@ export function LibraryView({
                       <button
                         type="button"
                         onClick={() => setSortMenuSubpage("root")}
-                        className="flex w-full cursor-pointer items-center gap-1.5 border-b border-outline-variant/40 px-3 py-2 text-left text-xs font-medium text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                        className="flex w-full cursor-pointer items-center gap-1.5 whitespace-nowrap border-b border-outline-variant/40 px-3 py-1.5 text-left text-xs font-medium text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
                       >
-                        <ChevronLeft className="h-3.5 w-3.5" />
+                        <ChevronLeft className="h-3.5 w-3.5 shrink-0" />
                         <span>按日期排序</span>
                       </button>
                       {availableDateAxes.map((axis) => {
@@ -1192,7 +1222,7 @@ export function LibraryView({
                             key={axis}
                             type="button"
                             onClick={() => handleSelectSort(axis)}
-                            className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                            className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                               active
                                 ? "bg-secondary-container font-medium text-on-secondary-container"
                                 : "text-on-surface hover:bg-surface-container-highest"
@@ -1202,7 +1232,11 @@ export function LibraryView({
                               <DateAxisGlyph axis={axis} />
                               {dateAxisFullLabel(axis)}
                             </span>
-                            {active && <Check className="h-3.5 w-3.5" />}
+                            <Check
+                              className={`h-3.5 w-3.5 shrink-0 ${
+                                active ? "" : "invisible"
+                              }`}
+                            />
                           </button>
                         );
                       })}
@@ -1265,7 +1299,7 @@ export function LibraryView({
                 <ActiveViewIcon className="h-3.5 w-3.5" />
               </button>
               {openMenu === "view" && (
-                <div className="absolute top-10 right-0 z-40 min-w-36 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                <div className="absolute top-10 right-0 z-40 w-max min-w-[126px] overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
                   {(
                     [
                       { id: "compact", icon: LayoutGrid, label: "紧凑网格" },
@@ -1282,17 +1316,21 @@ export function LibraryView({
                           updateDisplayMode(id);
                           setOpenMenu(null);
                         }}
-                        className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                        className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
                           active
                             ? "bg-secondary-container font-medium text-on-secondary-container"
                             : "text-on-surface hover:bg-surface-container-highest"
                         }`}
                       >
                         <span className="flex items-center gap-2">
-                          <Icon className="h-3.5 w-3.5" />
+                          <Icon className="h-3.5 w-3.5 shrink-0" />
                           {label}
                         </span>
-                        {active && <Check className="h-3.5 w-3.5" />}
+                        <Check
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            active ? "" : "invisible"
+                          }`}
+                        />
                       </button>
                     );
                   })}

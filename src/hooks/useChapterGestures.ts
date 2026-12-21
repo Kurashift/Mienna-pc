@@ -111,6 +111,66 @@ export function useChapterGestures({
       let liveOrder = [...initialOrder];
       let hoveringWorkCover = false;
       let scrollRafId: number | null = null;
+      // 拖拽开始时按容器内容坐标快照静止槽位矩形，彻底斩断「FLIP 动画改变 DOMRect -> 误命中反换」的震荡死循环
+      type StaticSlotRect = {
+        left: number;
+        top: number;
+        right: number;
+        bottom: number;
+        width: number;
+        height: number;
+        cx: number;
+        cy: number;
+      };
+      let slotRects: Array<StaticSlotRect | null> = [];
+
+      const snapshotSlotRects = () => {
+        const container = containerRef.current;
+        if (!container) {
+          slotRects = [];
+          return;
+        }
+        const cr = container.getBoundingClientRect();
+        const rects = new Array<StaticSlotRect | null>(initialOrder.length).fill(
+          null,
+        );
+        const nodes = container.querySelectorAll<HTMLElement>(
+          "[data-chapter-card-id]",
+        );
+        nodes.forEach((node) => {
+          const cid = Number(node.dataset.chapterCardId);
+          if (!Number.isFinite(cid)) return;
+          const slotIdx = initialOrder.indexOf(cid);
+          if (slotIdx < 0) return;
+          const r = node.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) return;
+          let tx = 0;
+          let ty = 0;
+          const computedTransform = window.getComputedStyle(node).transform;
+          if (computedTransform && computedTransform !== "none") {
+            try {
+              const matrix = new DOMMatrixReadOnly(computedTransform);
+              tx = matrix.m41;
+              ty = matrix.m42;
+            } catch {
+              // 忽略非标准 transform
+            }
+          }
+          const left = r.left - tx - cr.left + container.scrollLeft;
+          const top = r.top - ty - cr.top + container.scrollTop;
+          rects[slotIdx] = {
+            left,
+            top,
+            right: left + r.width,
+            bottom: top + r.height,
+            width: r.width,
+            height: r.height,
+            cx: left + r.width / 2,
+            cy: top + r.height / 2,
+          };
+        });
+        slotRects = rects;
+      };
 
       const isOverWorkCover = (clientX: number, clientY: number): boolean => {
         if (!coverDropEnabled) return false;
@@ -130,38 +190,79 @@ export function useChapterGestures({
 
       const findTargetIndex = (clientX: number, clientY: number): number => {
         const container = containerRef.current;
-        if (!container) return -1;
-        const nodes = container.querySelectorAll<HTMLElement>("[data-chapter-card-id]");
-        let bestId: number | null = null;
-        let bestDist = Infinity;
+        if (!container || slotRects.length === 0) return -1;
+        const cr = container.getBoundingClientRect();
+        const px = clientX - cr.left + container.scrollLeft;
+        const py = clientY - cr.top + container.scrollTop;
+        const currentIdx = liveOrder.indexOf(chapterId);
 
-        nodes.forEach((node) => {
-          const cid = Number(node.dataset.chapterCardId);
-          if (!Number.isFinite(cid)) return;
-          const r = node.getBoundingClientRect();
-          if (r.width === 0 || r.height === 0) return;
+        // 1) 滞回锁定：指针仍在当前占位槽位内时绝不换位
+        if (currentIdx >= 0) {
+          const cur = slotRects[currentIdx];
           if (
-            clientX >= r.left &&
-            clientX <= r.right &&
-            clientY >= r.top &&
-            clientY <= r.bottom
+            cur &&
+            px >= cur.left &&
+            px <= cur.right &&
+            py >= cur.top &&
+            py <= cur.bottom
           ) {
-            bestId = cid;
-            bestDist = -1;
-            return;
+            return currentIdx;
           }
-          if (bestDist < 0) return;
-          const cx = r.left + r.width / 2;
-          const cy = r.top + r.height / 2;
-          const dist = Math.hypot(clientX - cx, clientY - cy);
-          if (dist < bestDist) {
-            bestDist = dist;
-            bestId = cid;
-          }
-        });
+        }
 
-        if (bestId === null) return -1;
-        return liveOrder.indexOf(bestId);
+        // 2) 目标槽位使用内缩热区（边缘 14%，上限 14px），杜绝停在两卡交界线上来回微抖
+        let boundsLeft = Infinity;
+        let boundsTop = Infinity;
+        let boundsRight = -Infinity;
+        let boundsBottom = -Infinity;
+
+        for (let i = 0; i < slotRects.length; i++) {
+          const s = slotRects[i];
+          if (!s) continue;
+          if (s.left < boundsLeft) boundsLeft = s.left;
+          if (s.top < boundsTop) boundsTop = s.top;
+          if (s.right > boundsRight) boundsRight = s.right;
+          if (s.bottom > boundsBottom) boundsBottom = s.bottom;
+
+          if (i === currentIdx) continue;
+          const insetX = Math.min(s.width * 0.14, 14);
+          const insetY = Math.min(s.height * 0.14, 14);
+          if (
+            px >= s.left + insetX &&
+            px <= s.right - insetX &&
+            py >= s.top + insetY &&
+            py <= s.bottom - insetY
+          ) {
+            return i;
+          }
+        }
+
+        // 3) 指针完全拖出网格外边界时，吸着到最近槽位（并带 16px 中心滞回偏置）
+        if (
+          px < boundsLeft ||
+          px > boundsRight ||
+          py < boundsTop ||
+          py > boundsBottom
+        ) {
+          let bestIdx = -1;
+          let bestDist = Infinity;
+          let curDist = Infinity;
+          for (let i = 0; i < slotRects.length; i++) {
+            const s = slotRects[i];
+            if (!s) continue;
+            const d = Math.hypot(px - s.cx, py - s.cy);
+            if (i === currentIdx) curDist = d;
+            if (d < bestDist) {
+              bestDist = d;
+              bestIdx = i;
+            }
+          }
+          if (bestIdx >= 0 && bestIdx !== currentIdx && bestDist < curDist - 16) {
+            return bestIdx;
+          }
+        }
+
+        return currentIdx;
       };
 
       const updateReorderPreview = () => {
@@ -216,6 +317,7 @@ export function useChapterGestures({
         if (!canDrag) return;
         window.clearTimeout(holdTimer);
         phase = "reordering";
+        snapshotSlotRects();
         setSwipeState(null);
         document.body.style.userSelect = "none";
         document.body.style.cursor = "grabbing";
