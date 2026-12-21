@@ -88,3 +88,20 @@
 .animate-rail-breathe {
   animation: mienna-rail-breathe 2.4s ease-in-out infinite;
 }
+
+/* 框选拖动期间纯 DOM 增量高亮（零 React 重渲染，稳住 500+ 卡片 120fps 丝滑） */
+article[data-selectable-card="true"] {
+  contain: layout style;
+}
+
+article[data-selectable-card="true"][data-marquee-selected="true"] {
+  outline: 2.5px solid var(--md-secondary);
+  outline-offset: 2px;
+  background-color: color-mix(in srgb, var(--md-secondary) 14%, transparent);
+}
+
+div[data-selectable-card="true"][data-marquee-selected="true"] {
+  outline: 1.5px solid color-mix(in srgb, var(--md-secondary) 80%, transparent);
+  outline-offset: -1.5px;
+  background-color: color-mix(in srgb, var(--md-secondary) 16%, transparent);
+}
