@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownAZ,
+  ArrowLeft,
+  ArrowRight,
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Circle,
   Clock,
@@ -35,6 +38,7 @@ import {
   folderCoverUrl,
   movePersonalListItems,
   removePersonalListItems,
+  reorderPersonalLists,
   restoreChaptersSnapshot,
   restorePersonalListItems,
   setChapterGoodDoujin,
@@ -297,6 +301,18 @@ export function PersonalListsView({
     y: number;
     entry: PersonalListEntry;
   } | null>(null);
+  const [listTabMenu, setListTabMenu] = useState<{
+    x: number;
+    y: number;
+    list: PersonalListSummary;
+  } | null>(null);
+  const [openToolbarMenu, setOpenToolbarMenu] = useState<
+    "granularity" | "sort" | null
+  >(null);
+  const [draggedListId, setDraggedListId] = useState<number | null>(null);
+  const [dragOverListId, setDragOverListId] = useState<number | null>(null);
+  const granularityMenuRef = useRef<HTMLDivElement>(null);
+  const sortMenuRef = useRef<HTMLDivElement>(null);
   const [chapterMenu, setChapterMenu] = useState<{
     x: number;
     y: number;
@@ -341,7 +357,31 @@ export function PersonalListsView({
   useEffect(() => {
     setViewMode(loadViewMode(activeTab.kind));
     setSortMode(loadSortMode(activeTab.kind));
+    setOpenToolbarMenu(null);
   }, [activeTab.kind]);
+
+  useEffect(() => {
+    if (!openToolbarMenu) return;
+    const onPointerDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (
+        granularityMenuRef.current?.contains(target) ||
+        sortMenuRef.current?.contains(target)
+      ) {
+        return;
+      }
+      setOpenToolbarMenu(null);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpenToolbarMenu(null);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openToolbarMenu]);
 
   const updateViewMode = (next: ListsViewMode) => {
     setViewMode(next);
@@ -644,10 +684,88 @@ export function PersonalListsView({
     marquee.clearSelection();
   }, [activeTab]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const currentList =
-    activeTab.kind === "list"
-      ? (lists.find((l) => l.id === activeTab.listId) ?? null)
-      : null;
+  const openEditListModal = useCallback((pl: PersonalListSummary) => {
+    setEditor({
+      mode: "edit",
+      listId: pl.id,
+      name: pl.name,
+      colorKey: pl.color_key,
+      iconKey: pl.icon_key,
+    });
+  }, []);
+
+  const commitListReorder = useCallback(
+    async (ordered: PersonalListSummary[]) => {
+      setLists(ordered);
+      try {
+        await reorderPersonalLists(ordered.map((l) => l.id));
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "保存清单排序失败");
+        void loadLists();
+      }
+    },
+    [loadLists, onNotify],
+  );
+
+  const moveListByOffset = useCallback(
+    (listId: number, delta: -1 | 1) => {
+      const idx = lists.findIndex((l) => l.id === listId);
+      const targetIdx = idx + delta;
+      if (idx < 0 || targetIdx < 0 || targetIdx >= lists.length) return;
+      const next = [...lists];
+      const [moved] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, moved);
+      void commitListReorder(next);
+    },
+    [lists, commitListReorder],
+  );
+
+  const buildListTabMenu = (pl: PersonalListSummary): ContextMenuEntry[] => {
+    const idx = lists.findIndex((l) => l.id === pl.id);
+    return [
+      {
+        type: "item",
+        id: "edit_list",
+        label: "编辑名称与外观…",
+        icon: Edit3,
+        onSelect: () => openEditListModal(pl),
+      },
+      ...(lists.length > 1
+        ? [
+            { type: "divider" as const, id: "d_order" },
+            {
+              type: "item" as const,
+              id: "move_left",
+              label: "向左移动",
+              icon: ArrowLeft,
+              disabled: idx <= 0,
+              onSelect: () => moveListByOffset(pl.id, -1),
+            },
+            {
+              type: "item" as const,
+              id: "move_right",
+              label: "向右移动",
+              icon: ArrowRight,
+              disabled: idx < 0 || idx >= lists.length - 1,
+              onSelect: () => moveListByOffset(pl.id, 1),
+            },
+          ]
+        : []),
+      ...(pl.slug !== "default_marks"
+        ? [
+            { type: "divider" as const, id: "d_del" },
+            {
+              type: "item" as const,
+              id: "delete_list",
+              label: "删除清单…",
+              icon: Trash2,
+              danger: true,
+              onSelect: () => setDeletingList(pl),
+            },
+          ]
+        : []),
+    ];
+  };
 
   const handleSaveEditor = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1705,45 +1823,144 @@ export function PersonalListsView({
     );
   };
 
+  const sortOptions = [
+    { id: "recent" as const, label: "最近添加", icon: Clock },
+    { id: "title" as const, label: "按名称", icon: ArrowDownAZ },
+    { id: "group_by_work" as const, label: "按作品分组", icon: Layers },
+  ];
+  const activeSortOption =
+    sortOptions.find((o) => o.id === sortMode) ?? sortOptions[0];
+  const ActiveSortIcon = activeSortOption.icon;
+
+  const granularityOptions = [
+    { id: "all" as const, label: "全部", count: granularityCounts.all },
+    { id: "work" as const, label: "仅作品", count: granularityCounts.work },
+    { id: "chapter" as const, label: "仅篇目", count: granularityCounts.chapter },
+  ];
+  const activeGranularityOption =
+    granularityOptions.find((g) => g.id === granularity) ??
+    granularityOptions[0];
+
+  const editingListSummary =
+    editor?.mode === "edit" && editor.listId !== undefined
+      ? (lists.find((l) => l.id === editor.listId) ?? null)
+      : null;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <header className="flex shrink-0 flex-col border-b border-outline-variant/50 bg-surface-container-lowest/80">
-        {/* 第一行：清单胶囊条 + 新建 */}
-        <div className="flex items-center gap-1.5 overflow-x-auto px-5 py-3">
+      <header className="flex shrink-0 flex-col border-b border-outline-variant/50 bg-surface-container-lowest/85">
+        {/* 第一行：通透的下划线清单 Tab 导航（支持右键菜单、双击编辑、悬停铅笔与拖拽排序） */}
+        <div className="flex items-center gap-1 overflow-x-auto border-b border-outline-variant/35 px-5 pt-2">
           {lists.map((pl) => {
             const active =
               activeTab.kind === "list" && activeTab.listId === pl.id;
             const color = getPersonalListColor(pl.color_key);
             const Icon = getPersonalListIcon(pl.icon_key);
+            const isDragOver =
+              draggedListId !== null &&
+              draggedListId !== pl.id &&
+              dragOverListId === pl.id;
             return (
-              <button
+              <div
                 key={pl.id}
-                type="button"
-                onClick={() => setActiveTab({ kind: "list", listId: pl.id })}
-                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
-                  active
-                    ? "bg-secondary-container text-on-secondary-container"
-                    : "bg-surface-container text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                draggable={lists.length > 1}
+                onDragStart={(e) => {
+                  setDraggedListId(pl.id);
+                  e.dataTransfer.effectAllowed = "move";
+                  e.dataTransfer.setData("text/plain", String(pl.id));
+                }}
+                onDragOver={(e) => {
+                  if (draggedListId === null || draggedListId === pl.id) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  if (dragOverListId !== pl.id) setDragOverListId(pl.id);
+                }}
+                onDragLeave={() => {
+                  if (dragOverListId === pl.id) setDragOverListId(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const fromId = draggedListId;
+                  setDraggedListId(null);
+                  setDragOverListId(null);
+                  if (fromId === null || fromId === pl.id) return;
+                  const fromIdx = lists.findIndex((l) => l.id === fromId);
+                  const toIdx = lists.findIndex((l) => l.id === pl.id);
+                  if (fromIdx < 0 || toIdx < 0) return;
+                  const next = [...lists];
+                  const [moved] = next.splice(fromIdx, 1);
+                  next.splice(toIdx, 0, moved);
+                  void commitListReorder(next);
+                }}
+                onDragEnd={() => {
+                  setDraggedListId(null);
+                  setDragOverListId(null);
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setListTabMenu({ x: e.clientX, y: e.clientY, list: pl });
+                }}
+                onDoubleClick={() => openEditListModal(pl)}
+                className={`group relative flex shrink-0 items-center transition-opacity ${
+                  draggedListId === pl.id ? "opacity-45" : ""
+                } ${
+                  isDragOver
+                    ? "before:absolute before:top-1.5 before:bottom-2 before:-left-0.5 before:w-0.5 before:rounded-full before:bg-secondary"
+                    : ""
                 }`}
               >
-                <Icon className={`h-3.5 w-3.5 ${color.textClass}`} />
-                <span>{pl.name}</span>
-                <span className="font-mono text-[11px] opacity-70">
-                  {pl.item_count}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab({ kind: "list", listId: pl.id })}
+                  title={`${pl.name}（右键管理 / 双击编辑 / 拖拽排序）`}
+                  className={`flex cursor-pointer items-center gap-1.5 rounded-t-lg px-3 pt-1.5 pb-2.5 text-xs font-medium transition-colors ${
+                    active
+                      ? "text-on-surface"
+                      : "text-on-surface-variant hover:text-on-surface"
+                  }`}
+                >
+                  <Icon className={`h-3.5 w-3.5 shrink-0 ${color.textClass}`} />
+                  <span>{pl.name}</span>
+                  <span
+                    className={`font-mono text-[11px] ${
+                      active ? "text-on-surface-variant" : "opacity-60"
+                    }`}
+                  >
+                    {pl.item_count}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    openEditListModal(pl);
+                  }}
+                  title={`编辑「${pl.name}」`}
+                  aria-label={`编辑「${pl.name}」`}
+                  className={`-ml-1.5 mr-1 mb-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-on-surface-variant/70 transition-all hover:bg-surface-container-high hover:text-on-surface ${
+                    active
+                      ? "opacity-0 group-hover:opacity-100"
+                      : "w-0 overflow-hidden opacity-0 group-hover:w-5 group-hover:opacity-100"
+                  }`}
+                >
+                  <Edit3 className="h-3 w-3" />
+                </button>
+                {active && (
+                  <span className="pointer-events-none absolute right-2.5 bottom-0 left-2.5 h-0.5 rounded-full bg-primary" />
+                )}
+              </div>
             );
           })}
 
-          <div className="mx-1 h-4 w-px shrink-0 bg-outline-variant/50" />
+          <div className="mx-1.5 mb-1.5 h-3.5 w-px shrink-0 bg-outline-variant/50" />
 
           <button
             type="button"
             onClick={() => setActiveTab({ kind: "good_doujin" })}
-            className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 rounded-t-lg px-3 pt-1.5 pb-2.5 text-xs font-medium transition-colors ${
               activeTab.kind === "good_doujin"
-                ? "bg-secondary-container text-on-secondary-container"
-                : "bg-surface-container text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                ? "text-on-surface"
+                : "text-on-surface-variant hover:text-on-surface"
             }`}
           >
             <Heart
@@ -1751,19 +1968,25 @@ export function PersonalListsView({
               fill="currentColor"
             />
             <span>珍藏</span>
+            {activeTab.kind === "good_doujin" && (
+              <span className="pointer-events-none absolute right-2.5 bottom-0 left-2.5 h-0.5 rounded-full bg-primary" />
+            )}
           </button>
 
           <button
             type="button"
             onClick={() => setActiveTab({ kind: "read_review" })}
-            className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 rounded-t-lg px-3 pt-1.5 pb-2.5 text-xs font-medium transition-colors ${
               activeTab.kind === "read_review"
-                ? "bg-secondary-container text-on-secondary-container"
-                : "bg-surface-container text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                ? "text-on-surface"
+                : "text-on-surface-variant hover:text-on-surface"
             }`}
           >
             <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />
             <span>已读完</span>
+            {activeTab.kind === "read_review" && (
+              <span className="pointer-events-none absolute right-2.5 bottom-0 left-2.5 h-0.5 rounded-full bg-primary" />
+            )}
           </button>
 
           <button
@@ -1777,16 +2000,17 @@ export function PersonalListsView({
               })
             }
             title="新建清单"
-            className="ml-1 flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-surface-container text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+            aria-label="新建清单"
+            className="mb-1 ml-1 flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        {/* 第二行：搜索 + 粒度筛选 + 排序/分组 + 封面网格/列表切换 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-container-low/70 px-5 py-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="relative w-60 max-w-full">
+        {/* 第二行：极简工具条（严格对齐藏库页的间距与收拢节奏） */}
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <div className="relative w-56 max-w-full xl:w-64">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
               <input
                 type="text"
@@ -1799,157 +2023,152 @@ export function PersonalListsView({
                 <button
                   type="button"
                   onClick={() => setQueryText("")}
-                  className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer text-on-surface-variant hover:text-on-surface"
+                  className="absolute top-1/2 right-2.5 -translate-y-1/2 cursor-pointer text-on-surface-variant hover:text-on-surface"
                 >
-                  <X className="h-3 w-3" />
+                  <X className="h-3.5 w-3.5" />
                 </button>
               )}
             </div>
 
+            {/* 粒度筛选下拉胶囊（与藏库页「全部/剩余」下拉胶囊视觉 1:1 对称） */}
             {activeTab.kind === "list" && (
-              <div className="flex items-center gap-0.5 rounded-full bg-surface-container p-0.5">
-                {(
-                  [
-                    { id: "all", label: "全部", count: granularityCounts.all },
-                    {
-                      id: "work",
-                      label: "作品",
-                      count: granularityCounts.work,
-                    },
-                    {
-                      id: "chapter",
-                      label: "篇目",
-                      count: granularityCounts.chapter,
-                    },
-                  ] as const
-                ).map((g) => (
-                  <button
-                    key={g.id}
-                    type="button"
-                    onClick={() => setGranularity(g.id)}
-                    className={`flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                      granularity === g.id
-                        ? "bg-secondary-container text-on-secondary-container"
-                        : "text-on-surface-variant hover:text-on-surface"
-                    }`}
-                  >
-                    <span>{g.label}</span>
-                    <span className="font-mono text-[11px] opacity-75">
-                      {g.count}
-                    </span>
-                  </button>
-                ))}
+              <div ref={granularityMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpenToolbarMenu((m) =>
+                      m === "granularity" ? null : "granularity",
+                    )
+                  }
+                  className={`flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
+                    granularity !== "all"
+                      ? "bg-secondary-container text-on-secondary-container"
+                      : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                  }`}
+                >
+                  <span>{activeGranularityOption.label}</span>
+                  <span className="font-mono text-[11px] opacity-75">
+                    {activeGranularityOption.count}
+                  </span>
+                  <ChevronDown className="h-3 w-3 opacity-70" />
+                </button>
+                {openToolbarMenu === "granularity" && (
+                  <div className="absolute top-10 left-0 z-40 w-max min-w-[132px] overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                    {granularityOptions.map((g) => {
+                      const active = granularity === g.id;
+                      return (
+                        <button
+                          key={g.id}
+                          type="button"
+                          onClick={() => {
+                            setGranularity(g.id);
+                            setOpenToolbarMenu(null);
+                          }}
+                          className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
+                            active
+                              ? "bg-secondary-container font-medium text-on-secondary-container"
+                              : "text-on-surface hover:bg-surface-container-highest"
+                          }`}
+                        >
+                          <span>{g.label}</span>
+                          <span className="font-mono text-[11px] opacity-75">
+                            {g.count}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
-            {/* 排序 / 按作品分组切换 */}
-            <div className="flex items-center gap-0.5 rounded-full bg-surface-container p-0.5 text-[11px]">
-              {(
-                [
-                  { id: "recent", label: "最近", icon: Clock },
-                  { id: "title", label: "标题", icon: ArrowDownAZ },
-                  { id: "group_by_work", label: "按作品分组", icon: Layers },
-                ] as const
-              ).map((opt) => {
-                const Icon = opt.icon;
-                const active = sortMode === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => updateSortMode(opt.id)}
-                    className={`flex h-6 cursor-pointer items-center gap-1 rounded-full px-2.5 font-medium transition-colors ${
-                      active
-                        ? "bg-secondary-container text-on-secondary-container"
-                        : "text-on-surface-variant hover:text-on-surface"
-                    }`}
-                  >
-                    <Icon className="h-3 w-3" />
-                    <span>{opt.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* 封面网格 ↔ 列表切换 */}
-            <div className="flex items-center rounded-full bg-surface-container p-0.5">
-              <button
-                type="button"
-                onClick={() => updateViewMode("grid")}
-                title="高密度封面网格"
-                className={`flex h-6 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                  viewMode === "grid"
-                    ? "bg-secondary-container text-on-secondary-container"
-                    : "text-on-surface-variant hover:text-on-surface"
-                }`}
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => updateViewMode("list")}
-                title="列表视图"
-                className={`flex h-6 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                  viewMode === "list"
-                    ? "bg-secondary-container text-on-secondary-container"
-                    : "text-on-surface-variant hover:text-on-surface"
-                }`}
-              >
-                <List className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
+          <div className="flex shrink-0 items-center gap-1.5">
             {activeTab.kind === "good_doujin" && onRandomPick && (
               <button
                 type="button"
                 onClick={() => onRandomPick({ pool: "good_doujin" })}
                 title="从珍藏中随机打开"
-                className="flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 text-xs font-medium text-good-doujin transition-colors hover:bg-surface-container-highest"
+                className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 text-xs font-medium text-good-doujin transition-colors hover:bg-surface-container-highest"
               >
                 <DiceHeartIcon className="h-4 w-4" />
                 <span>随机珍藏</span>
               </button>
             )}
 
-            {currentList && (
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setEditor({
-                      mode: "edit",
-                      listId: currentList.id,
-                      name: currentList.name,
-                      colorKey: currentList.color_key,
-                      iconKey: currentList.icon_key,
-                    })
-                  }
-                  title="编辑当前清单"
-                  className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-surface-container-high px-3 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-                >
-                  <Edit3 className="h-3 w-3" />
-                  编辑
-                </button>
-                {currentList.slug !== "default_marks" && (
-                  <button
-                    type="button"
-                    onClick={() => setDeletingList(currentList)}
-                    title="删除清单"
-                    className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-error-container hover:text-on-error-container"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-            )}
+            {/* 单枚排序/分组下拉胶囊（收起平铺三连按钮） */}
+            <div ref={sortMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenToolbarMenu((m) => (m === "sort" ? null : "sort"))
+                }
+                title="排序与分组方式"
+                className={`flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
+                  openToolbarMenu === "sort"
+                    ? "bg-secondary-container text-on-secondary-container"
+                    : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                }`}
+              >
+                <ActiveSortIcon className="h-3.5 w-3.5 text-on-surface-variant" />
+                <span>{activeSortOption.label}</span>
+                <ChevronDown className="h-3 w-3 opacity-70" />
+              </button>
+              {openToolbarMenu === "sort" && (
+                <div className="absolute top-10 right-0 z-40 w-max min-w-[140px] overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                  {sortOptions.map((opt) => {
+                    const Icon = opt.icon;
+                    const active = sortMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          updateSortMode(opt.id);
+                          setOpenToolbarMenu(null);
+                        }}
+                        className={`flex w-full cursor-pointer items-center justify-between gap-4 whitespace-nowrap px-3 py-1.5 text-left text-xs transition-colors ${
+                          active
+                            ? "bg-secondary-container font-medium text-on-secondary-container"
+                            : "text-on-surface hover:bg-surface-container-highest"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <Icon className="h-3.5 w-3.5" />
+                          {opt.label}
+                        </span>
+                        <Check
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            active ? "" : "invisible"
+                          }`}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
-            <span className="pl-1 font-mono text-xs text-on-surface-variant">
-              {activeTab.kind === "list"
-                ? visibleListItems.length
-                : sortedChapterItems.length}
-            </span>
+            {/* 单枚视图切换圆钮（一步切换封面网格 ↔ 列表视图） */}
+            <button
+              type="button"
+              onClick={() =>
+                updateViewMode(viewMode === "grid" ? "list" : "grid")
+              }
+              title={
+                viewMode === "grid"
+                  ? "当前为封面网格，点击切换列表视图"
+                  : "当前为列表视图，点击切换封面网格"
+              }
+              aria-label="切换视图模式"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
+            >
+              {viewMode === "grid" ? (
+                <LayoutGrid className="h-3.5 w-3.5" />
+              ) : (
+                <List className="h-3.5 w-3.5" />
+              )}
+            </button>
           </div>
         </div>
       </header>
@@ -2477,21 +2696,40 @@ export function PersonalListsView({
               </div>
             </div>
 
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setEditor(null)}
-                className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant"
-              >
-                取消
-              </button>
-              <button
-                type="submit"
-                disabled={!editor.name.trim()}
-                className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary disabled:opacity-50"
-              >
-                保存
-              </button>
+            <div className="flex items-center justify-between gap-2 pt-1">
+              {editingListSummary &&
+              editingListSummary.slug !== "default_marks" ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = editingListSummary;
+                    setEditor(null);
+                    setDeletingList(target);
+                  }}
+                  className="flex cursor-pointer items-center gap-1 rounded-full px-3 py-1.5 text-xs text-error transition-colors hover:bg-error-container hover:text-on-error-container"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  删除清单
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditor(null)}
+                  className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant"
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  disabled={!editor.name.trim()}
+                  className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary disabled:opacity-50"
+                >
+                  保存
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -2594,6 +2832,16 @@ export function PersonalListsView({
             void loadContent();
           }}
           onClose={() => setPickerTarget(null)}
+        />
+      )}
+
+      {listTabMenu && (
+        <ContextMenu
+          x={listTabMenu.x}
+          y={listTabMenu.y}
+          header={listTabMenu.list.name}
+          entries={buildListTabMenu(listTabMenu.list)}
+          onClose={() => setListTabMenu(null)}
         />
       )}
 
