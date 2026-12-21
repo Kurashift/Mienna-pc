@@ -2503,7 +2503,7 @@ dependencies = [
 
 [[package]]
 name = "mienna"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "mienna-core",
  "serde",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "mienna-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "axum",
  "blake3",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "mienna-relay"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "axum",
  "http-body-util",
