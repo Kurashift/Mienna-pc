@@ -35,24 +35,24 @@ export type ShortcutMap = Record<ShortcutAction, string[]>;
 export const MAX_SHORTCUT_SLOTS = 3;
 
 export const SHORTCUT_GROUPS: Array<{ id: ShortcutGroup; label: string }> = [
-  { id: "navigation", label: "导航与切集" },
+  { id: "navigation", label: "导航" },
   { id: "random", label: "随机与收藏" },
-  { id: "reader", label: "阅读工具" },
+  { id: "reader", label: "阅读" },
 ];
 
 export const SHORTCUT_DEFS: ShortcutDef[] = [
-  // 1. 导航与切集（左手 / 右手主区 / 右手小键盘三态同构）
+  // 1. 导航（左手 / 右手 / 小键盘或备用）
   {
     action: "goBack",
-    label: "高频返回 / 关闭浮层",
-    hint: "Esc 始终保留为全局兜底",
+    label: "返回 / 关闭",
+    hint: "逐层关闭菜单、浮层、全屏或退出阅读器（Esc 始终兜底）",
     scope: "global",
     group: "navigation",
     defaultKeys: ["Tab", "Backspace", "Numpad0"],
   },
   {
     action: "confirm",
-    label: "确认打开 / 阅读器选集",
+    label: "确认 / 选集",
     hint: "列表确认进入；阅读正文开关选集抽屉",
     scope: "global",
     group: "navigation",
@@ -60,30 +60,31 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   },
   {
     action: "prevEpisode",
-    label: "上一集（全模式）",
-    hint: "双页、单页、条漫与放大态统一生效",
+    label: "上一集",
+    hint: "双页、单页、条漫与放大态通用",
     scope: "reader",
     group: "navigation",
     defaultKeys: ["Q", "[", "Numpad7"],
   },
   {
     action: "nextEpisode",
-    label: "下一集（全模式）",
-    hint: "双页、单页、条漫与放大态统一生效",
+    label: "下一集",
+    hint: "双页、单页、条漫与放大态通用",
     scope: "reader",
     group: "navigation",
     defaultKeys: ["E", "]", "Numpad9"],
   },
   {
     action: "toggleFullscreen",
-    label: "切换全屏",
+    label: "全屏",
+    hint: "小键盘 Num* 同步支持",
     scope: "global",
     group: "navigation",
     defaultKeys: ["F", "\\", "F11"],
   },
   {
     action: "focusSearch",
-    label: "聚焦搜索框",
+    label: "搜索",
     scope: "shelf",
     group: "navigation",
     defaultKeys: ["Ctrl+F"],
@@ -92,72 +93,72 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   // 2. 随机与收藏（底排同向三连 Z X C ↔ , . /）
   {
     action: "randomFiltered",
-    label: "普通筛选池随机",
+    label: "普通随机",
     scope: "global",
     group: "random",
     defaultKeys: ["Z", ",", "Numpad1"],
   },
   {
     action: "randomGoodDoujin",
-    label: "珍藏随机池",
+    label: "珍藏随机",
     scope: "global",
     group: "random",
     defaultKeys: ["X", ".", "Numpad3"],
   },
   {
     action: "randomBack",
-    label: "退回上一随机",
+    label: "上一随机",
     scope: "reader",
     group: "random",
     defaultKeys: ["C", "/", "NumpadDecimal"],
   },
   {
     action: "randomInWork",
-    label: "同作者 / 合集内随机",
+    label: "同作者随机",
     scope: "reader",
     group: "random",
     defaultKeys: ["Shift+Z", "Shift+,"],
   },
   {
     action: "toggleGoodDoujin",
-    label: "标为 / 移出珍藏",
+    label: "珍藏",
     scope: "reader",
     group: "random",
     defaultKeys: ["R", "'"],
   },
   {
     action: "toggleFlag",
-    label: "打开标记清单",
+    label: "加入清单",
     scope: "reader",
     group: "random",
     defaultKeys: ["G", ";"],
   },
 
-  // 3. 阅读工具
+  // 3. 阅读
   {
     action: "toggleOverview",
-    label: "打开 / 关闭缩略页",
+    label: "缩略页",
     scope: "reader",
     group: "reader",
     defaultKeys: ["V", "P"],
   },
   {
     action: "toggleHud",
-    label: "隐藏 / 显示工具栏",
+    label: "工具栏",
     scope: "reader",
     group: "reader",
     defaultKeys: ["H"],
   },
   {
     action: "cycleMode",
-    label: "切换阅读模式",
+    label: "阅读模式",
     scope: "reader",
     group: "reader",
     defaultKeys: ["M"],
   },
   {
     action: "toggleOffset",
-    label: "切换双页封面偏移",
+    label: "封面偏移",
     scope: "reader",
     group: "reader",
     defaultKeys: ["O"],
