@@ -58,6 +58,7 @@ import {
   reorderFolderChapters,
   reorderWorkChapters,
   reorderWorkTopEntries,
+  resetFolderCover,
   resetWorkChapterOrder,
   resetWorkCover,
   revealInExplorer,
@@ -284,8 +285,14 @@ export function WorkDetailView({
     | null
   >(null);
   const workCoverInputRef = useRef<HTMLInputElement>(null);
+  const folderCoverInputRef = useRef<HTMLInputElement>(null);
 
+  const outerScrollRef = useRef<HTMLDivElement>(null);
   const chapterScrollRef = useRef<HTMLDivElement>(null);
+  const savedTopScrollRef = useRef<{ outer: number; inner: number } | null>(
+    null,
+  );
+  const prevFolderRelRef = useRef<string | null>(null);
   const prefsPopoverRef = useRef<HTMLDivElement>(null);
   const flipRectsRef = useRef<Map<number, { left: number; top: number }>>(
     new Map(),
@@ -296,10 +303,43 @@ export function WorkDetailView({
   useEffect(() => {
     setScopeFilter(initialScopeFromMark(initialMarkFilter));
     setReadFilter("all");
+    savedTopScrollRef.current = null;
+    prevFolderRelRef.current = null;
     setActiveFolderRelPath(null);
     setOptimisticOrder(null);
     setPendingFolderSwipe(null);
   }, [initialMarkFilter, workId]);
+
+  const openFolder = useCallback((relPath: string) => {
+    savedTopScrollRef.current = {
+      outer: outerScrollRef.current?.scrollTop ?? 0,
+      inner: chapterScrollRef.current?.scrollTop ?? 0,
+    };
+    setActiveFolderRelPath(relPath);
+  }, []);
+
+  // 进出合集时记住并恢复作者顶层滚动条位置（兼容宽屏右侧容器与窄屏整页滚动）
+  useLayoutEffect(() => {
+    const prev = prevFolderRelRef.current;
+    prevFolderRelRef.current = activeFolderRelPath;
+    if (prev === activeFolderRelPath) return;
+
+    if (prev !== null && activeFolderRelPath === null) {
+      const saved = savedTopScrollRef.current;
+      savedTopScrollRef.current = null;
+      if (saved) {
+        if (outerScrollRef.current) {
+          outerScrollRef.current.scrollTop = saved.outer;
+        }
+        if (chapterScrollRef.current) {
+          chapterScrollRef.current.scrollTop = saved.inner;
+        }
+      }
+    } else if (prev === null && activeFolderRelPath !== null) {
+      if (chapterScrollRef.current) chapterScrollRef.current.scrollTop = 0;
+      if (outerScrollRef.current) outerScrollRef.current.scrollTop = 0;
+    }
+  }, [activeFolderRelPath]);
 
   useEffect(() => {
     return () => {
@@ -835,17 +875,25 @@ export function WorkDetailView({
     (folderId: number, chapterId: number) => {
       void setFolderCoverFromChapter(folderId, chapterId)
         .then(() => {
-          onNotify("已设为作品文件夹封面");
+          onNotify("已设为合集封面");
           void load();
         })
         .catch((err) =>
-          onNotify(err instanceof Error ? err.message : "设置文件夹封面失败"),
+          onNotify(err instanceof Error ? err.message : "设置合集封面失败"),
         );
     },
     [load, onNotify],
   );
 
-  // 共享能力：篇目/文件夹卡片三态零冲突指针状态机（短按打开 / 左右横滑快捷标记 / 拖拽换位或拖至主封面替换）
+  const handleDropOnActiveFolderCover = useCallback(
+    (gid: number) => {
+      if (!activeFolder || gid <= 0) return;
+      handleSetFolderCoverFromChapter(activeFolder.id, gid);
+    },
+    [activeFolder, handleSetFolderCoverFromChapter],
+  );
+
+  // 共享能力：篇目/文件夹卡片三态零冲突指针状态机（短按打开 / 左右横滑快捷标记 / 拖拽换位或拖至主封面/合集封面替换）
   const gestures = useChapterGestures({
     containerRef: chapterScrollRef,
     orderedIds: visibleGestureIds,
@@ -856,6 +904,7 @@ export function WorkDetailView({
     onSwipeLeft: handleSwipeToggleGoodDoujin,
     onCommitOrder: handleCommitChapterOrder,
     onDropOnWorkCover: handleSetWorkCoverFromChapter,
+    onDropOnFolderCover: handleDropOnActiveFolderCover,
   });
 
   // 拖拽重排时的实时预览列表（优先拖拽态 → 松手乐观锁定态 → 后端序）
@@ -1526,18 +1575,6 @@ export function WorkDetailView({
         onSelect: () =>
           setPromptAction({ kind: "translate_chapter", chapter: ch }),
       },
-      ...(ch.folder_id
-        ? [
-            {
-              type: "item" as const,
-              id: "set_folder_cover",
-              label: "设为合集封面",
-              icon: ImageIcon,
-              onSelect: () =>
-                handleSetFolderCoverFromChapter(ch.folder_id!, ch.id),
-            },
-          ]
-        : []),
       {
         type: "item",
         id: "move",
@@ -1902,7 +1939,7 @@ export function WorkDetailView({
         onClick={(e) => {
           if (gestures.shouldSuppressClick()) return;
           if (marquee.handleItemClick(e, gid)) return;
-          setActiveFolderRelPath(folder.rel_path);
+          openFolder(folder.rel_path);
         }}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -2288,7 +2325,7 @@ export function WorkDetailView({
         onClick={(e) => {
           if (gestures.shouldSuppressClick()) return;
           if (marquee.handleItemClick(e, gid)) return;
-          setActiveFolderRelPath(folder.rel_path);
+          openFolder(folder.rel_path);
         }}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -2420,9 +2457,18 @@ export function WorkDetailView({
   const isChapterHoveringWorkCover = Boolean(
     gestures.reorderState?.hoveringWorkCover,
   );
+  const isChapterHoveringFolderCover = Boolean(
+    gestures.reorderState?.hoveringFolderCover,
+  );
   const isWorkCoverHover =
     (coverHoverTarget?.kind === "work" && coverHoverTarget.id === work.id) ||
     isChapterHoveringWorkCover;
+  const isActiveFolderCoverHover =
+    Boolean(
+      activeFolder &&
+        coverHoverTarget?.kind === "folder" &&
+        coverHoverTarget.id === activeFolder.id,
+    ) || isChapterHoveringFolderCover;
   const readProgressPercent =
     work.chapter_count > 0
       ? Math.round((work.read_chapter_count / work.chapter_count) * 100)
@@ -2434,7 +2480,7 @@ export function WorkDetailView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* 隐藏文件选择器：主封面替换 */}
+      {/* 隐藏文件选择器：主封面与合集封面替换 */}
       <input
         ref={workCoverInputRef}
         type="file"
@@ -2444,6 +2490,19 @@ export function WorkDetailView({
           const f = e.target.files?.[0];
           e.target.value = "";
           if (f) void handleUploadWorkCoverFile(f);
+        }}
+      />
+      <input
+        ref={folderCoverInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          if (f && activeFolder) {
+            void handleUploadFolderCoverFile(activeFolder.id, f);
+          }
         }}
       />
 
@@ -2804,7 +2863,10 @@ export function WorkDetailView({
       </header>
 
       {/* 主体区：宽屏 ≥1024px 左信息栏 + 右独立滚动篇目画廊；窄屏自然纵向堆叠 */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
+      <div
+        ref={outerScrollRef}
+        className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden"
+      >
         {/* 左侧信息栏 */}
         <aside className="relative shrink-0 lg:w-[272px] lg:overflow-y-auto lg:border-r lg:border-outline-variant/40 xl:w-[288px]">
           {/* 模糊封面氛围底图 */}
@@ -3088,6 +3150,90 @@ export function WorkDetailView({
                 </div>
               </div>
             </div>
+
+            {/* 钻入合集时在左侧栏下方展示合集封面卡（支持分话卡片拖拽或拖本地图片直换合集封面） */}
+            {activeFolder && (
+              <div className="border-t border-outline-variant/35 pt-4">
+                <div
+                  data-cover-drop-folder={activeFolder.id}
+                  data-cover-drop-folder-panel={activeFolder.id}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setCoverHoverTarget({ kind: "folder", id: activeFolder.id });
+                  }}
+                  onDragLeave={() => setCoverHoverTarget(null)}
+                  onDrop={(e) =>
+                    handleHtmlCoverDrop(e, {
+                      kind: "folder",
+                      id: activeFolder.id,
+                    })
+                  }
+                  className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl shadow-lg ring-1 ring-outline-variant/30 transition-all lg:mx-auto lg:w-full lg:max-w-[204px] ${
+                    isActiveFolderCoverHover
+                      ? "scale-[1.02] ring-2 ring-primary ring-offset-2 ring-offset-background"
+                      : isChapterDragging
+                        ? "ring-2 ring-primary/55 ring-offset-2 ring-offset-background"
+                        : ""
+                  }`}
+                >
+                  <CoverImage
+                    src={folderCoverUrl(
+                      activeFolder.id,
+                      activeFolder.cover_version,
+                    )}
+                    alt={activeFolder.display_title}
+                    eager
+                    className="h-full w-full"
+                  />
+
+                  <span className="pointer-events-none absolute top-1.5 left-1.5 rounded bg-cover-badge-bg/90 px-1.5 py-0.5 text-[10px] font-medium text-cover-badge-fg">
+                    合集封面
+                  </span>
+
+                  {isActiveFolderCoverHover ? (
+                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-surface-container-lowest/82 px-3 text-center text-xs font-semibold text-primary backdrop-blur-xs">
+                      <ImageIcon className="h-5 w-5" />
+                      <span>
+                        {isChapterHoveringFolderCover
+                          ? "松手设为合集封面"
+                          : "松手替换合集封面"}
+                      </span>
+                    </div>
+                  ) : isChapterDragging ? (
+                    <div className="pointer-events-none absolute inset-x-2 bottom-2 flex items-center justify-center gap-1 rounded-lg bg-cover-badge-bg/92 px-2 py-1.5 text-[11px] font-medium text-primary backdrop-blur-xs">
+                      <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+                      <span>拖到此处设为合集封面</span>
+                    </div>
+                  ) : (
+                    <div className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1 bg-cover-badge-bg/90 px-1.5 py-1.5 opacity-0 backdrop-blur-xs transition-opacity group-hover:opacity-100">
+                      <button
+                        type="button"
+                        onClick={() => folderCoverInputRef.current?.click()}
+                        className="flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-cover-badge-fg hover:bg-surface-container-high/40"
+                      >
+                        <ImageIcon className="h-3 w-3" />
+                        换封面
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void resetFolderCover(activeFolder.id)
+                            .then(() => {
+                              onNotify("已还原合集默认封面");
+                              void load();
+                            })
+                            .catch(() => {});
+                        }}
+                        title="还原合集默认封面"
+                        className="flex cursor-pointer items-center justify-center rounded p-1 text-cover-badge-fg/80 hover:bg-surface-container-high/40 hover:text-cover-badge-fg"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </aside>
 
@@ -3196,9 +3342,12 @@ export function WorkDetailView({
                   ? draggedFolder.display_title
                   : draggedChapter!.display_title}
               </div>
-              {gestures.reorderState.hoveringWorkCover && (
+              {(gestures.reorderState.hoveringWorkCover ||
+                gestures.reorderState.hoveringFolderCover) && (
                 <div className="mt-0.5 text-[11px] font-medium text-primary">
-                  松手设为作品主封面
+                  {gestures.reorderState.hoveringFolderCover
+                    ? "松手设为合集封面"
+                    : "松手设为作品主封面"}
                 </div>
               )}
             </div>
@@ -3207,7 +3356,8 @@ export function WorkDetailView({
           <div
             aria-hidden="true"
             className={`pointer-events-none fixed z-50 overflow-hidden rounded-xl bg-surface-container-high/96 p-1.5 shadow-2xl ring-2 backdrop-blur-sm transition-transform duration-150 ease-out ${
-              gestures.reorderState.hoveringWorkCover
+              gestures.reorderState.hoveringWorkCover ||
+              gestures.reorderState.hoveringFolderCover
                 ? "scale-[0.76] ring-primary"
                 : "scale-[1.04] rotate-[1.2deg] ring-primary/80"
             }`}
@@ -3238,9 +3388,12 @@ export function WorkDetailView({
                 eager
                 className="h-full w-full"
               />
-              {gestures.reorderState.hoveringWorkCover && (
+              {(gestures.reorderState.hoveringWorkCover ||
+                gestures.reorderState.hoveringFolderCover) && (
                 <div className="absolute inset-x-0 bottom-0 bg-primary px-1.5 py-1 text-center text-[11px] font-semibold text-on-primary">
-                  松手设为主封面
+                  {gestures.reorderState.hoveringFolderCover
+                    ? "松手设为合集封面"
+                    : "松手设为主封面"}
                 </div>
               )}
             </div>

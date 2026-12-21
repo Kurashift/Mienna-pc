@@ -23,6 +23,7 @@ export interface ReorderDragState {
   cardWidth: number;
   cardHeight: number;
   hoveringWorkCover: boolean;
+  hoveringFolderCover: boolean;
 }
 
 interface UseChapterGesturesOptions {
@@ -35,6 +36,7 @@ interface UseChapterGesturesOptions {
   onSwipeLeft: (chapterId: number) => void;
   onCommitOrder: (newOrderedIds: number[]) => void;
   onDropOnWorkCover?: (chapterId: number) => void;
+  onDropOnFolderCover?: (chapterId: number) => void;
 }
 
 const HOLD_MS = 200;
@@ -60,6 +62,7 @@ export function useChapterGestures({
   onSwipeLeft,
   onCommitOrder,
   onDropOnWorkCover,
+  onDropOnFolderCover,
 }: UseChapterGesturesOptions) {
   const [swipeState, setSwipeState] = useState<SwipePreviewState | null>(null);
   const [reorderState, setReorderState] = useState<ReorderDragState | null>(null);
@@ -73,12 +76,14 @@ export function useChapterGestures({
     onSwipeLeft,
     onCommitOrder,
     onDropOnWorkCover,
+    onDropOnFolderCover,
   });
   callbacksRef.current = {
     onSwipeRight,
     onSwipeLeft,
     onCommitOrder,
     onDropOnWorkCover,
+    onDropOnFolderCover,
   };
 
   const shouldSuppressClick = useCallback(() => {
@@ -110,6 +115,7 @@ export function useChapterGestures({
       const initialOrder = [...orderedIdsRef.current];
       let liveOrder = [...initialOrder];
       let hoveringWorkCover = false;
+      let hoveringFolderCover = false;
       let scrollRafId: number | null = null;
       // 拖拽开始时按容器内容坐标快照静止槽位矩形，彻底斩断「FLIP 动画改变 DOMRect -> 误命中反换」的震荡死循环
       type StaticSlotRect = {
@@ -172,9 +178,13 @@ export function useChapterGestures({
         slotRects = rects;
       };
 
-      const isOverWorkCover = (clientX: number, clientY: number): boolean => {
+      const isOverSelector = (
+        selector: string,
+        clientX: number,
+        clientY: number,
+      ): boolean => {
         if (!coverDropEnabled) return false;
-        const coverEl = document.querySelector<HTMLElement>("[data-cover-drop-work]");
+        const coverEl = document.querySelector<HTMLElement>(selector);
         if (!coverEl) return false;
         const r = coverEl.getBoundingClientRect();
         if (r.width === 0 || r.height === 0) return false;
@@ -187,6 +197,12 @@ export function useChapterGestures({
           clientY <= r.bottom + pad
         );
       };
+
+      const isOverWorkCover = (clientX: number, clientY: number): boolean =>
+        isOverSelector("[data-cover-drop-work]", clientX, clientY);
+
+      const isOverFolderCover = (clientX: number, clientY: number): boolean =>
+        isOverSelector("[data-cover-drop-folder-panel]", clientX, clientY);
 
       const findTargetIndex = (clientX: number, clientY: number): number => {
         const container = containerRef.current;
@@ -266,8 +282,11 @@ export function useChapterGestures({
       };
 
       const updateReorderPreview = () => {
-        hoveringWorkCover = isOverWorkCover(latestX, latestY);
-        if (!hoveringWorkCover && reorderEnabled) {
+        hoveringFolderCover = isOverFolderCover(latestX, latestY);
+        hoveringWorkCover =
+          !hoveringFolderCover && isOverWorkCover(latestX, latestY);
+        const hoveringAnyCover = hoveringWorkCover || hoveringFolderCover;
+        if (!hoveringAnyCover && reorderEnabled) {
           const targetIdx = findTargetIndex(latestX, latestY);
           const currentIdx = liveOrder.indexOf(chapterId);
           if (targetIdx >= 0 && currentIdx >= 0 && targetIdx !== currentIdx) {
@@ -279,7 +298,7 @@ export function useChapterGestures({
         }
         setReorderState({
           draggedId: chapterId,
-          previewIds: hoveringWorkCover ? initialOrder : liveOrder,
+          previewIds: hoveringAnyCover ? initialOrder : liveOrder,
           pointerX: latestX,
           pointerY: latestY,
           offsetX: grabOffsetX,
@@ -287,6 +306,7 @@ export function useChapterGestures({
           cardWidth: cardRect.width,
           cardHeight: cardRect.height,
           hoveringWorkCover,
+          hoveringFolderCover,
         });
       };
 
@@ -296,7 +316,7 @@ export function useChapterGestures({
           return;
         }
         const container = containerRef.current;
-        if (container && !hoveringWorkCover) {
+        if (container && !hoveringWorkCover && !hoveringFolderCover) {
           const rect = container.getBoundingClientRect();
           const edge = 64;
           let deltaY = 0;
@@ -358,8 +378,12 @@ export function useChapterGestures({
         }
 
         if (phase === "swiping") {
-          // 若用户直接将篇目卡片一路向左拖到作品主封面区域，无缝升格为「设为作品主封面」
-          if (canDrag && isOverWorkCover(latestX, latestY)) {
+          // 若用户直接将篇目卡片一路向左拖到作者主封面或合集封面区域，无缝升格为换封面模式
+          if (
+            canDrag &&
+            (isOverWorkCover(latestX, latestY) ||
+              isOverFolderCover(latestX, latestY))
+          ) {
             enterReordering();
             return;
           }
@@ -399,7 +423,13 @@ export function useChapterGestures({
 
       const onUp = () => {
         const endedPhase = phase;
-        const droppedOnCover = hoveringWorkCover || (endedPhase === "reordering" && isOverWorkCover(latestX, latestY));
+        const droppedOnFolderCover =
+          hoveringFolderCover ||
+          (endedPhase === "reordering" && isOverFolderCover(latestX, latestY));
+        const droppedOnWorkCover =
+          !droppedOnFolderCover &&
+          (hoveringWorkCover ||
+            (endedPhase === "reordering" && isOverWorkCover(latestX, latestY)));
         cleanupListeners();
 
         if (endedPhase === "swiping") {
@@ -413,7 +443,11 @@ export function useChapterGestures({
         } else if (endedPhase === "reordering") {
           suppressClickUntilRef.current = performance.now() + 260;
           setReorderState(null);
-          if (droppedOnCover && callbacksRef.current.onDropOnWorkCover) {
+          if (droppedOnFolderCover && callbacksRef.current.onDropOnFolderCover) {
+            callbacksRef.current.onDropOnFolderCover(chapterId);
+            return;
+          }
+          if (droppedOnWorkCover && callbacksRef.current.onDropOnWorkCover) {
             callbacksRef.current.onDropOnWorkCover(chapterId);
             return;
           }
