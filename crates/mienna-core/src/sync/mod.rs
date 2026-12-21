@@ -1179,6 +1179,9 @@ pub fn merge_sync_changes(
             || (remote_cover_rel.is_some() && remote_cover_page.is_some());
 
         let mut cover_overwritten_by_remote = false;
+        let local_has_cover = local_cover_hash.is_some()
+            || local_cover_rel.is_some()
+            || local_cover_page.is_some();
         let (merged_cover_hash, merged_cover_rel, merged_cover_page, merged_cover_updated) =
             if has_remote_cover && remote_cover_ts > local_cover_updated {
                 if remote_cover_hash != local_cover_hash
@@ -1194,6 +1197,15 @@ pub fn merge_sync_changes(
                     remote_cover_page,
                     remote_cover_ts,
                 )
+            } else if !has_remote_cover && remote_cover_ts > 0 && remote_cover_ts > local_cover_updated {
+                // 远端显式还原默认封面：清空本地自定义封面字段并推进封面 LWW 时间戳
+                if local_has_cover || local_cover_updated > 0 {
+                    changed = true;
+                    cover_overwritten_by_remote = true;
+                    (None, None, None, remote_cover_ts)
+                } else {
+                    (None, None, None, local_cover_updated)
+                }
             } else if local_cover_hash.is_some()
                 && remote_cover_hash == local_cover_hash
                 && local_cover_rel.is_none()
@@ -1511,6 +1523,7 @@ pub fn merge_sync_changes(
             remote_ch_cover_hash.is_some() || remote_ch_cover_page.is_some();
 
         let mut ch_cover_overwritten_by_remote = false;
+        let local_ch_has_cover = local_cover_hash.is_some() || local_cover_page.is_some();
         let (merged_cover_hash, merged_cover_page, merged_cover_updated) =
             if has_remote_ch_cover && remote_ch_cover_ts > local_cover_updated {
                 if remote_ch_cover_hash != local_cover_hash
@@ -1524,6 +1537,17 @@ pub fn merge_sync_changes(
                     remote_ch_cover_page,
                     remote_ch_cover_ts,
                 )
+            } else if !has_remote_ch_cover
+                && remote_ch_cover_ts > 0
+                && remote_ch_cover_ts > local_cover_updated
+            {
+                if local_ch_has_cover || local_cover_updated > 0 {
+                    changed = true;
+                    ch_cover_overwritten_by_remote = true;
+                    (None, None, remote_ch_cover_ts)
+                } else {
+                    (None, None, local_cover_updated)
+                }
             } else if local_cover_hash.is_some()
                 && remote_ch_cover_hash == local_cover_hash
                 && local_cover_page.is_none()
@@ -2910,5 +2934,178 @@ mod tests {
         );
         assert_eq!(sm2, "custom");
         assert_eq!(co2, 3);
+    }
+
+    #[test]
+    fn sync_merge_applies_and_resets_custom_work_and_chapter_covers_by_lww() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("cover_reset.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/Lib', 'Lib', 1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        let w_uid = new_sync_uid();
+        let c_uid = new_sync_uid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, favorite, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistCover', 0, 'ArtistCover', 1, ?3, ?3)",
+            params![w_uid, root_id, now],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistCover/Ch1.cbz', 'zip', 'Ch1', 20, 0, 0, ?3, ?3)",
+            params![c_uid, wid, now],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+
+        let hash1 = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let ts_set = now + 1000;
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                works: vec![IncomingWorkSync {
+                    sync_uid: Some(w_uid.clone()),
+                    rel_path: Some("ArtistCover".to_string()),
+                    custom_cover_hash: Some(hash1.to_string()),
+                    cover_source_chapter_rel: Some("ArtistCover/Ch1.cbz".to_string()),
+                    cover_source_page_index: Some(0),
+                    custom_cover_updated_at: Some(ts_set),
+                    updated_at: ts_set,
+                    ..Default::default()
+                }],
+                chapters: vec![IncomingChapterSync {
+                    sync_uid: Some(c_uid.clone()),
+                    rel_path: Some("ArtistCover/Ch1.cbz".to_string()),
+                    custom_cover_hash: Some(hash1.to_string()),
+                    cover_source_page_index: Some(2),
+                    custom_cover_updated_at: Some(ts_set),
+                    updated_at: ts_set,
+                    ..Default::default()
+                }],
+                marks: vec![],
+                collections: vec![],
+                collection_items: vec![],
+                durations: vec![],
+                personal_lists: vec![],
+                personal_list_items: vec![],
+                ledger_records: vec![],
+                random_cooldowns: vec![],
+            },
+        )
+        .unwrap();
+
+        let (wh, wts): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT custom_cover_hash, custom_cover_updated_at FROM works WHERE id = ?1",
+                [wid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(wh.as_deref(), Some(hash1));
+        assert_eq!(wts, ts_set);
+
+        // 远端旧版本未携带 custom_cover_updated_at (0) 绝不能误清本地封面
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone-old".to_string(),
+                device_name: "OldPhone".to_string(),
+                since: 0,
+                works: vec![IncomingWorkSync {
+                    sync_uid: Some(w_uid.clone()),
+                    rel_path: Some("ArtistCover".to_string()),
+                    custom_cover_hash: None,
+                    custom_cover_updated_at: Some(0),
+                    updated_at: ts_set + 500,
+                    ..Default::default()
+                }],
+                chapters: vec![],
+                marks: vec![],
+                collections: vec![],
+                collection_items: vec![],
+                durations: vec![],
+                personal_lists: vec![],
+                personal_list_items: vec![],
+                ledger_records: vec![],
+                random_cooldowns: vec![],
+            },
+        )
+        .unwrap();
+        let wh_after_old: Option<String> = conn
+            .query_row("SELECT custom_cover_hash FROM works WHERE id = ?1", [wid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(wh_after_old.as_deref(), Some(hash1));
+
+        // 远端显式还原默认封面（hash=None, custom_cover_updated_at > ts_set）应清空本地封面
+        let ts_reset = now + 2000;
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                works: vec![IncomingWorkSync {
+                    sync_uid: Some(w_uid),
+                    rel_path: Some("ArtistCover".to_string()),
+                    custom_cover_hash: None,
+                    cover_source_chapter_rel: None,
+                    cover_source_page_index: None,
+                    custom_cover_updated_at: Some(ts_reset),
+                    updated_at: ts_reset,
+                    ..Default::default()
+                }],
+                chapters: vec![IncomingChapterSync {
+                    sync_uid: Some(c_uid),
+                    rel_path: Some("ArtistCover/Ch1.cbz".to_string()),
+                    custom_cover_hash: None,
+                    cover_source_page_index: None,
+                    custom_cover_updated_at: Some(ts_reset),
+                    updated_at: ts_reset,
+                    ..Default::default()
+                }],
+                marks: vec![],
+                collections: vec![],
+                collection_items: vec![],
+                durations: vec![],
+                personal_lists: vec![],
+                personal_list_items: vec![],
+                ledger_records: vec![],
+                random_cooldowns: vec![],
+            },
+        )
+        .unwrap();
+
+        let (wh_reset, wrel_reset, wts_reset): (Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT custom_cover_hash, cover_source_chapter_rel, custom_cover_updated_at FROM works WHERE id = ?1",
+                [wid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(wh_reset.is_none());
+        assert!(wrel_reset.is_none());
+        assert_eq!(wts_reset, ts_reset);
+
+        let (ch_reset, cts_reset): (Option<String>, i64) = conn
+            .query_row(
+                "SELECT custom_cover_hash, custom_cover_updated_at FROM chapters WHERE id = ?1",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(ch_reset.is_none());
+        assert_eq!(cts_reset, ts_reset);
     }
 }

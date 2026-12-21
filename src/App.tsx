@@ -23,6 +23,7 @@ import {
   toggleAppFullscreen,
   triggerScan,
   triggerSilentRelaySync,
+  type DeleteChapterPagesResponse,
   type LibraryRootItem,
   type LibrarySourceMode,
   type MarkFilterMode,
@@ -46,6 +47,7 @@ import {
 } from "./components/LibraryView";
 import { NavigationRail, type NavTab } from "./components/NavigationRail";
 import { useAppearance } from "./theme";
+import { PageDeletionUndoBar } from "./components/PageDeletionUndoBar";
 import { PersonalListsView } from "./components/PersonalListsView";
 import {
   ReaderView,
@@ -58,6 +60,7 @@ import {
 import { UpdateBanner } from "./components/UpdateBanner";
 import { WorkDetailView } from "./components/WorkDetailView";
 import { useAppUpdater } from "./hooks/useAppUpdater";
+import { usePageDeletionQueue } from "./hooks/usePageDeletionQueue";
 
 interface ReaderSession {
   chapterId: number;
@@ -71,6 +74,7 @@ interface SelectedWorkState {
 }
 
 const SHELF_FILTER_STORAGE_KEY = "mienna.shelf.filter.v1";
+const EMPTY_STRING_ARRAY: string[] = [];
 
 function loadInitialShelfFilter(): ShelfFilterState {
   const defaults: ShelfFilterState = {
@@ -158,6 +162,11 @@ export function App() {
   );
   const [randomStack, setRandomStack] = useState<RandomHistoryEntry[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
+  const [committedPageDeletion, setCommittedPageDeletion] = useState<{
+    chapterId: number;
+    resp: DeleteChapterPagesResponse;
+    token: number;
+  } | null>(null);
 
   // 拖放导入与导入弹窗
   const [dragHovering, setDragHovering] = useState(false);
@@ -183,6 +192,16 @@ export function App() {
       2400,
     );
   }, []);
+
+  const pageDeletion = usePageDeletionQueue({
+    onCommitted: (chapterId, resp) => {
+      setCommittedPageDeletion({ chapterId, resp, token: Date.now() });
+      bumpRefresh();
+    },
+    onFailed: (_chapterId, message) => {
+      showNotice(message);
+    },
+  });
 
   useEffect(() => {
     try {
@@ -888,6 +907,14 @@ export function App() {
           chapterId={readerSession.chapterId}
           initialPage={readerSession.initialPage}
           canStepBackRandom={randomStack.length > 0}
+          pendingDeletedEntryNames={
+            pageDeletion.batch &&
+            pageDeletion.batch.chapterId === readerSession.chapterId
+              ? pageDeletion.batch.entryNames
+              : EMPTY_STRING_ARRAY
+          }
+          committedPageDeletion={committedPageDeletion}
+          onQueueDeletePages={(cid, names) => pageDeletion.queueDelete(cid, names)}
           onClose={handleCloseReader}
           onOpenWorkDetail={handleOpenWorkDetailFromReader}
           onSelectChapter={handleSelectChapterInReader}
@@ -968,6 +995,13 @@ export function App() {
           }}
         />
       )}
+
+      {/* App 级 5 秒可撤销删页悬浮条（退出阅读器后仍无缝保留直至撤销或落盘） */}
+      <PageDeletionUndoBar
+        batch={pageDeletion.batch}
+        onUndo={pageDeletion.undo}
+        onHoverChange={pageDeletion.setPaused}
+      />
 
       {notice && (
         <div className="pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 rounded-full bg-surface-container-highest px-4 py-1.5 text-xs font-medium text-on-surface shadow-lg">

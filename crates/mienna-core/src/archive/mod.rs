@@ -62,6 +62,11 @@ impl SourceType {
             _ => None,
         }
     }
+
+    /// 是否支持在阅读器中安全删页（目录、ZIP/CBZ 与 TAR/CBT 支持原子重写；其余格式只读）。
+    pub fn supports_page_deletion(self) -> bool {
+        matches!(self, SourceType::Dir | SourceType::Zip | SourceType::Tar)
+    }
 }
 
 impl FromStr for SourceType {
@@ -607,6 +612,203 @@ fn safe_join_dir(base: &Path, entry_name: &str) -> CoreResult<PathBuf> {
     Ok(base.join(entry_name))
 }
 
+fn replace_file_atomically(original: &Path, staged: &Path) -> CoreResult<()> {
+    let parent = original
+        .parent()
+        .ok_or_else(|| CoreError::InvalidInput("无法解析归档所在目录".to_string()))?;
+    let backup = parent.join(format!(
+        ".mienna-page-delete-{}.bak",
+        uuid::Uuid::now_v7()
+    ));
+
+    if let Err(err) = std::fs::rename(original, &backup) {
+        let _ = std::fs::remove_file(staged);
+        return Err(CoreError::Archive(format!(
+            "替换归档前备份原文件失败（可能被其他程序占用）: {err}"
+        )));
+    }
+
+    if let Err(err) = std::fs::rename(staged, original) {
+        let _ = std::fs::rename(&backup, original);
+        let _ = std::fs::remove_file(staged);
+        return Err(CoreError::Archive(format!("写入新归档失败，已自动回滚: {err}")));
+    }
+
+    let _ = std::fs::remove_file(&backup);
+    Ok(())
+}
+
+fn remove_dir_page_file(full_path: &Path) -> CoreResult<()> {
+    #[cfg(not(test))]
+    {
+        if trash::delete(full_path).is_ok() {
+            return Ok(());
+        }
+    }
+    std::fs::remove_file(full_path)?;
+    Ok(())
+}
+
+/// 原子删除篇目中的指定图片页（对齐移动端 Mihon `ReaderPageDeletionService`）：
+/// - 至少保留 1 张图片页，防止把整本删空；
+/// - ZIP/CBZ 使用无损 `raw_copy_file` 零重压缩重写并保留 `ComicInfo.xml` 等非图元数据；
+/// - TAR/CBT 逐条原样重写；归档均通过 `.tmp` -> `.bak` -> 原子切换保护，失败自动回滚。
+pub fn delete_chapter_pages(
+    path: &Path,
+    source_type: SourceType,
+    entry_names: &[String],
+    cache: &ArchiveMemoryCache,
+) -> CoreResult<usize> {
+    if !source_type.supports_page_deletion() {
+        return Err(CoreError::InvalidInput(format!(
+            "{} 格式暂不支持直接删页，可先无损打包为 CBZ 后再操作",
+            source_type.as_str().to_uppercase()
+        )));
+    }
+
+    let mut targets = std::collections::HashSet::<String>::new();
+    for raw in entry_names {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            targets.insert(trimmed.to_string());
+            targets.insert(trimmed.replace('\\', "/"));
+        }
+    }
+    if targets.is_empty() {
+        return Err(CoreError::InvalidInput("未指定要删除的页面".to_string()));
+    }
+
+    let existing_images = list_entry_names_fast(path, source_type)?;
+    let matched_images: Vec<String> = existing_images
+        .iter()
+        .filter(|name| targets.contains(name.as_str()) || targets.contains(&name.replace('\\', "/")))
+        .cloned()
+        .collect();
+
+    if matched_images.is_empty() {
+        return Err(CoreError::NotFound("未在篇目中找到指定的页面".to_string()));
+    }
+    if matched_images.len() >= existing_images.len() {
+        return Err(CoreError::InvalidInput(
+            "不能删除篇目的全部页面，至少需保留 1 页".to_string(),
+        ));
+    }
+
+    match source_type {
+        SourceType::Dir => {
+            for name in &matched_images {
+                let full_path = safe_join_dir(path, name)?;
+                if !full_path.exists() || !full_path.is_file() {
+                    return Err(CoreError::NotFound(format!("页面文件不存在: {name}")));
+                }
+            }
+            for name in &matched_images {
+                let full_path = safe_join_dir(path, name)?;
+                remove_dir_page_file(&full_path)?;
+            }
+        }
+        SourceType::Zip => {
+            let parent = path
+                .parent()
+                .ok_or_else(|| CoreError::InvalidInput("无法解析归档所在目录".to_string()))?;
+            let staged = parent.join(format!(
+                ".mienna-page-delete-{}.tmp",
+                uuid::Uuid::now_v7()
+            ));
+
+            let rewrite_res = (|| -> CoreResult<()> {
+                let src_file = File::open(path)?;
+                let mut archive = ZipArchive::new(src_file)
+                    .map_err(|e| CoreError::Archive(format!("无法读取 ZIP {}: {e}", path.display())))?;
+                let dst_file = File::create(&staged)?;
+                let mut writer = zip::ZipWriter::new(dst_file);
+
+                for i in 0..archive.len() {
+                    let entry = archive
+                        .by_index(i)
+                        .map_err(|e| CoreError::Archive(format!("读取 ZIP 条目失败: {e}")))?;
+                    let name = entry.name().to_string();
+                    let norm = name.replace('\\', "/");
+                    if !entry.is_dir() && (targets.contains(&name) || targets.contains(&norm)) {
+                        continue;
+                    }
+                    writer
+                        .raw_copy_file(entry)
+                        .map_err(|e| CoreError::Archive(format!("复制 ZIP 条目 {name} 失败: {e}")))?;
+                }
+                let finished = writer
+                    .finish()
+                    .map_err(|e| CoreError::Archive(format!("完成新 ZIP 写入失败: {e}")))?;
+                finished.sync_all()?;
+                Ok(())
+            })();
+
+            if let Err(err) = rewrite_res {
+                let _ = std::fs::remove_file(&staged);
+                return Err(err);
+            }
+            replace_file_atomically(path, &staged)?;
+        }
+        SourceType::Tar => {
+            let parent = path
+                .parent()
+                .ok_or_else(|| CoreError::InvalidInput("无法解析归档所在目录".to_string()))?;
+            let staged = parent.join(format!(
+                ".mienna-page-delete-{}.tmp",
+                uuid::Uuid::now_v7()
+            ));
+
+            let rewrite_res = (|| -> CoreResult<()> {
+                let src_file = File::open(path)?;
+                let mut archive = tar::Archive::new(src_file);
+                let dst_file = File::create(&staged)?;
+                let mut builder = tar::Builder::new(dst_file);
+
+                for entry_res in archive
+                    .entries()
+                    .map_err(|e| CoreError::Archive(format!("读取 TAR 失败: {e}")))?
+                {
+                    let mut entry = entry_res
+                        .map_err(|e| CoreError::Archive(format!("读取 TAR 条目失败: {e}")))?;
+                    let raw_path = entry
+                        .path()
+                        .map_err(|e| CoreError::Archive(format!("解析 TAR 路径失败: {e}")))?
+                        .into_owned();
+                    let norm = raw_path.to_string_lossy().replace('\\', "/");
+                    if entry.header().entry_type().is_file()
+                        && (targets.contains(&norm)
+                            || targets.contains(&raw_path.to_string_lossy().into_owned()))
+                    {
+                        continue;
+                    }
+                    let mut header = entry.header().clone();
+                    builder
+                        .append_data(&mut header, &raw_path, &mut entry)
+                        .map_err(|e| CoreError::Archive(format!("写入 TAR 条目 {norm} 失败: {e}")))?;
+                }
+                builder
+                    .finish()
+                    .map_err(|e| CoreError::Archive(format!("完成新 TAR 写入失败: {e}")))?;
+                let inner = builder
+                    .into_inner()
+                    .map_err(|e| CoreError::Archive(format!("刷新 TAR 句柄失败: {e}")))?;
+                inner.sync_all()?;
+                Ok(())
+            })();
+
+            if let Err(err) = rewrite_res {
+                let _ = std::fs::remove_file(&staged);
+                return Err(err);
+            }
+            replace_file_atomically(path, &staged)?;
+        }
+        _ => unreachable!(),
+    }
+
+    cache.invalidate(path);
+    Ok(matched_images.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +904,119 @@ mod tests {
         let h2 = compute_content_hash(&b, SourceType::Dir).expect("hash 2");
 
         assert_eq!(h1, h2);
+    }
+
+    #[test]
+    fn delete_dir_pages_removes_targets_and_refuses_deleting_all() {
+        let dir = tempdir().expect("tempdir");
+        let ch = dir.path().join("chapter_dir");
+        std::fs::create_dir_all(&ch).unwrap();
+        std::fs::write(ch.join("01.png"), make_png_bytes(100, 150, [10, 20, 30])).unwrap();
+        std::fs::write(ch.join("02.png"), make_png_bytes(100, 150, [40, 50, 60])).unwrap();
+        std::fs::write(ch.join("03.png"), make_png_bytes(100, 150, [70, 80, 90])).unwrap();
+
+        let cache = ArchiveMemoryCache::with_default_budget();
+        let deleted = delete_chapter_pages(
+            &ch,
+            SourceType::Dir,
+            &["02.png".to_string()],
+            &cache,
+        )
+        .expect("delete dir page");
+        assert_eq!(deleted, 1);
+
+        let pages = probe_chapter_pages(&ch, SourceType::Dir, &cache).expect("probe after delete");
+        let names: Vec<&str> = pages.iter().map(|p| p.entry_name.as_str()).collect();
+        assert_eq!(names, vec!["01.png", "03.png"]);
+
+        let err = delete_chapter_pages(
+            &ch,
+            SourceType::Dir,
+            &["01.png".to_string(), "03.png".to_string()],
+            &cache,
+        )
+        .expect_err("must refuse deleting all pages");
+        assert!(err.to_string().contains("保留 1 页"));
+    }
+
+    #[test]
+    fn delete_zip_pages_preserves_remaining_images_and_comicinfo() {
+        let dir = tempdir().expect("tempdir");
+        let zip_path = dir.path().join("book.cbz");
+        let p1 = make_png_bytes(400, 600, [1, 2, 3]);
+        let p2 = make_png_bytes(400, 600, [4, 5, 6]);
+        let p3 = make_png_bytes(400, 600, [7, 8, 9]);
+        {
+            let file = File::create(&zip_path).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            writer.start_file("ComicInfo.xml", opts).unwrap();
+            writer.write_all(b"<ComicInfo><Title>KeepMe</Title></ComicInfo>").unwrap();
+            writer.start_file("01.png", opts).unwrap();
+            writer.write_all(&p1).unwrap();
+            writer.start_file("02.png", opts).unwrap();
+            writer.write_all(&p2).unwrap();
+            writer.start_file("03.png", opts).unwrap();
+            writer.write_all(&p3).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let cache = ArchiveMemoryCache::with_default_budget();
+        let deleted = delete_chapter_pages(
+            &zip_path,
+            SourceType::Zip,
+            &["01.png".to_string(), "03.png".to_string()],
+            &cache,
+        )
+        .expect("delete zip pages");
+        assert_eq!(deleted, 2);
+
+        let pages = probe_chapter_pages(&zip_path, SourceType::Zip, &cache).expect("probe zip");
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].entry_name, "02.png");
+        let (bytes, _) = read_page_bytes(&zip_path, SourceType::Zip, 0, "02.png", &cache).unwrap();
+        assert_eq!(bytes, p2);
+
+        // 确认非图片元数据文件 ComicInfo.xml 被完整保留
+        let mut archive = ZipArchive::new(File::open(&zip_path).unwrap()).unwrap();
+        let mut xml = String::new();
+        archive.by_name("ComicInfo.xml").unwrap().read_to_string(&mut xml).unwrap();
+        assert!(xml.contains("KeepMe"));
+    }
+
+    #[test]
+    fn delete_tar_pages_rewrites_cleanly() {
+        let dir = tempdir().expect("tempdir");
+        let tar_path = dir.path().join("book.cbt");
+        let p1 = make_png_bytes(300, 400, [11, 22, 33]);
+        let p2 = make_png_bytes(300, 400, [44, 55, 66]);
+        {
+            let file = File::create(&tar_path).unwrap();
+            let mut builder = tar::Builder::new(file);
+            for (name, data) in [("01.png", &p1), ("02.png", &p2)] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, name, &data[..]).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+
+        let cache = ArchiveMemoryCache::with_default_budget();
+        let _ = probe_chapter_pages(&tar_path, SourceType::Tar, &cache).unwrap();
+        let deleted = delete_chapter_pages(
+            &tar_path,
+            SourceType::Tar,
+            &["01.png".to_string()],
+            &cache,
+        )
+        .expect("delete tar page");
+        assert_eq!(deleted, 1);
+
+        let pages = probe_chapter_pages(&tar_path, SourceType::Tar, &cache).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].entry_name, "02.png");
     }
 }

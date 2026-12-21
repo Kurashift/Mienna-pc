@@ -896,8 +896,20 @@ pub async fn run_webdav_relay_sync(
                 if !cfg.webdav_username.is_empty() {
                     put_req = put_req.basic_auth(&cfg.webdav_username, Some(&cfg.webdav_password));
                 }
-                if put_req.send().await.map(|r| r.status().is_success()).unwrap_or(false) {
-                    report.uploaded_covers += 1;
+                match put_req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        report.uploaded_covers += 1;
+                    }
+                    Ok(resp) => {
+                        tracing::warn!(
+                            "WebDAV 上传自定义封面 {} 失败: HTTP {}",
+                            hash,
+                            resp.status()
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!("WebDAV 上传自定义封面 {} 网络失败: {}", hash, err);
+                    }
                 }
             }
         }
@@ -1523,6 +1535,7 @@ pub async fn run_cloud_relay_sync(
     }
 
     // 3) 仅在需要上传时，上传缺失封面与本机状态包
+    let mut cover_upload_failed = false;
     if let Some((local_payload, local_covers)) = upload_bundle {
         for hash in local_covers {
             let cov_url = format!("{base}/v1/rooms/{room_id}/covers/{hash}.webp");
@@ -1535,18 +1548,39 @@ pub async fn run_cloud_relay_sync(
                 .unwrap_or(false);
             if !exists {
                 if let Some(bytes) = load_sync_cover(&thumb_cache, &hash)? {
-                    if client
+                    match client
                         .put(&cov_url)
                         .header("Authorization", &auth_header)
                         .header("Content-Type", "image/webp")
                         .body(bytes)
                         .send()
                         .await
-                        .map(|r| r.status().is_success())
-                        .unwrap_or(false)
                     {
-                        report.uploaded_covers += 1;
+                        Ok(r) if r.status().is_success() => {
+                            report.uploaded_covers += 1;
+                        }
+                        Ok(r) => {
+                            let status = r.status().as_u16();
+                            tracing::warn!(hash = %hash, status, "上传自定义封面至云中继失败");
+                            cover_upload_failed = true;
+                            report.partial_failure = true;
+                            report.skipped_peers.push(SkippedPeerError {
+                                filename: format!("covers/{hash}.webp"),
+                                reason: format!("封面上传失败 (HTTP {status})"),
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(hash = %hash, error = %err, "上传自定义封面至云中继网络异常");
+                            cover_upload_failed = true;
+                            report.partial_failure = true;
+                            report.skipped_peers.push(SkippedPeerError {
+                                filename: format!("covers/{hash}.webp"),
+                                reason: format!("封面上传失败: {err}"),
+                            });
+                        }
                     }
+                } else {
+                    tracing::warn!(hash = %hash, "本地缓存缺少待上传自定义封面文件，跳过本次封面上传");
                 }
             }
         }
@@ -1583,8 +1617,8 @@ pub async fn run_cloud_relay_sync(
         cfg.last_uploaded_sha256 = confirmed_sha;
     }
 
-    // 只有在没有部分失败时才清空错误；但已成功上传时一定清除 local_dirty
-    cfg.local_dirty = false;
+    // 若本次有封面上传失败，保留 local_dirty=true 让下轮同步自动补传缺失封面
+    cfg.local_dirty = cover_upload_failed;
     if !report.partial_failure {
         cfg.last_sync_at = now_unix_ms();
         cfg.last_error_code = None;

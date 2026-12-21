@@ -709,7 +709,10 @@ fn work_scope_cte_and_params(
                 w.is_single_chapter,
                 w.original_title,
                 w.translated_title,
-                COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS display_title,
+                CASE
+                    WHEN w.is_single_chapter = 1 THEN COALESCE(NULLIF(TRIM(MAX(c.translated_title)), ''), NULLIF(TRIM(w.translated_title), ''), w.original_title)
+                    ELSE COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title)
+                END AS display_title,
                 w.artist,
                 w.circle,
                 w.rating,
@@ -1108,7 +1111,10 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
             w.is_single_chapter,
             w.original_title,
             w.translated_title,
-            COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS display_title,
+            CASE
+                WHEN w.is_single_chapter = 1 THEN COALESCE(NULLIF(TRIM(MAX(c.translated_title)), ''), NULLIF(TRIM(w.translated_title), ''), w.original_title)
+                ELSE COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title)
+            END AS display_title,
             w.artist,
             w.circle,
             w.rating,

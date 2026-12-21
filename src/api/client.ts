@@ -264,8 +264,16 @@ export interface ChapterPagesResponse {
   work_spread_offset: number;
   work_favorite: boolean;
   in_personal_lists: boolean;
+  can_delete_pages: boolean;
   work_chapters: ChapterItem[];
   pages: PageDimension[];
+}
+
+export interface DeleteChapterPagesResponse {
+  chapter: ChapterItem;
+  pages: PageDimension[];
+  can_delete_pages: boolean;
+  deleted_count: number;
 }
 
 export interface RandomPickRequest {
@@ -1152,6 +1160,16 @@ export function fetchChapterPages(
   return apiRequest(`/api/v1/chapters/${chapterId}/pages`);
 }
 
+export function deleteChapterPages(
+  chapterId: number,
+  entryNames: string[],
+): Promise<DeleteChapterPagesResponse> {
+  return apiRequest(`/api/v1/chapters/${chapterId}/pages/delete`, {
+    method: "POST",
+    body: JSON.stringify({ entry_names: entryNames }),
+  });
+}
+
 export function openChapter(chapterId: number): Promise<ChapterItem> {
   return apiRequest(`/api/v1/chapters/${chapterId}/open`, {
     method: "POST",
@@ -1339,10 +1357,15 @@ export function chapterPageUrl(
   chapterId: number,
   pageIndex: number,
   thumb = false,
+  version?: number,
 ): string {
   const { base, token } = activeMediaBaseAndToken();
+  const params: string[] = [];
+  if (thumb) params.push("thumb=1");
+  if (version) params.push(`v=${version}`);
+  const qs = params.length > 0 ? `?${params.join("&")}` : "";
   return withOptionalQueryToken(
-    `${base}/api/v1/chapters/${chapterId}/pages/${pageIndex}${thumb ? "?thumb=1" : ""}`,
+    `${base}/api/v1/chapters/${chapterId}/pages/${pageIndex}${qs}`,
     token,
   );
 }

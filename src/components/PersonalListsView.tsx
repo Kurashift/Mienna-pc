@@ -54,6 +54,7 @@ import {
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
 import { MarqueeOverlay, useMarqueeSelection } from "./MarqueeSelection";
+import { SelectionActionBar } from "./SelectionActionBar";
 import { DiceHeartIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import {
@@ -1327,162 +1328,121 @@ export function PersonalListsView({
 
       {/* 清单页多选底部悬浮工具条 */}
       {marquee.selectionMode && (
-        <div
-          data-no-marquee="true"
-          className="fixed bottom-5 left-1/2 z-40 flex max-w-[94vw] -translate-x-1/2 flex-wrap items-center gap-1.5 rounded-full border border-outline-variant/60 bg-surface-container-high/96 px-3 py-2 text-xs shadow-2xl backdrop-blur-md"
-        >
-          <span className="px-2 font-mono font-semibold text-primary">
-            已选 {marquee.selectedCount} 项
-          </span>
-          <button
-            type="button"
-            onClick={marquee.selectAll}
-            className="cursor-pointer rounded-full px-2.5 py-1 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-          >
-            全选
-          </button>
-          <button
-            type="button"
-            onClick={marquee.invertSelection}
-            className="cursor-pointer rounded-full px-2.5 py-1 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-          >
-            反选
-          </button>
-
-          <div className="mx-0.5 h-4 w-px bg-outline-variant/50" />
-
-          {activeTab.kind === "list" ? (
-            <>
-              {lists.length > 1 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setMovingItemIds({
-                      sourceListId: activeTab.listId,
-                      itemIds: Array.from(marquee.selectedIds),
-                    })
-                  }
-                  className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-                >
-                  <FolderInput className="h-3.5 w-3.5" />
-                  移至其他清单
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  const ids = Array.from(marquee.selectedIds);
-                  void removePersonalListItems(ids)
-                    .then(() => {
-                      marquee.clearSelection();
-                      onNotify(`已移出 ${ids.length} 项`);
-                      void loadLists();
-                      void loadContent();
-                    })
-                    .catch(() => {});
-                }}
-                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-error hover:bg-error-container hover:text-on-error-container"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                移出清单
-              </button>
-            </>
-          ) : (
-            <>
-              <button
-                type="button"
-                onClick={() =>
-                  setPickerTarget({
-                    kind: "batch_chapters",
-                    chapterIds: Array.from(marquee.selectedIds),
-                    title: `已选 ${marquee.selectedCount} 篇`,
-                  })
+        <SelectionActionBar
+          selectedCount={marquee.selectedCount}
+          unitLabel={activeTab.kind === "list" ? "项" : "篇"}
+          onSelectAll={marquee.selectAll}
+          onInvertSelection={marquee.invertSelection}
+          onClear={marquee.clearSelection}
+          actions={
+            activeTab.kind === "list"
+              ? lists.length > 1
+                ? [
+                    {
+                      id: "move_list",
+                      label: "移至其他清单",
+                      icon: <FolderInput className="h-3.5 w-3.5" />,
+                      onClick: () =>
+                        setMovingItemIds({
+                          sourceListId: activeTab.listId,
+                          itemIds: Array.from(marquee.selectedIds),
+                        }),
+                    },
+                  ]
+                : []
+              : [
+                  {
+                    id: "add_list",
+                    label: "加入清单",
+                    icon: <ListPlus className="h-3.5 w-3.5" />,
+                    onClick: () =>
+                      setPickerTarget({
+                        kind: "batch_chapters",
+                        chapterIds: Array.from(marquee.selectedIds),
+                        title: `已选 ${marquee.selectedCount} 篇`,
+                      }),
+                  },
+                  {
+                    id: "toggle_good",
+                    label: activeTab.kind === "good_doujin" ? "移出好本子" : "标为好本子",
+                    tone: "good_doujin",
+                    icon: (
+                      <Heart
+                        className="h-3.5 w-3.5"
+                        fill={activeTab.kind === "good_doujin" ? "none" : "currentColor"}
+                      />
+                    ),
+                    onClick: () => {
+                      const ids = Array.from(marquee.selectedIds);
+                      const removing = activeTab.kind === "good_doujin";
+                      void batchChapters({
+                        chapter_ids: ids,
+                        action: "set_good_doujin",
+                        active: !removing,
+                      })
+                        .then(() => {
+                          marquee.clearSelection();
+                          onNotify(
+                            removing
+                              ? `已将 ${ids.length} 篇移出好本子`
+                              : `已将 ${ids.length} 篇加入好本子`,
+                          );
+                          void loadContent();
+                        })
+                        .catch(() => {});
+                    },
+                  },
+                  {
+                    id: "toggle_read",
+                    label: activeTab.kind === "read_review" ? "撤回未读" : "标为已读",
+                    icon:
+                      activeTab.kind === "read_review" ? (
+                        <Circle className="h-3.5 w-3.5" />
+                      ) : (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />
+                      ),
+                    onClick: () => {
+                      const ids = Array.from(marquee.selectedIds);
+                      const markRead = activeTab.kind !== "read_review";
+                      void batchChapters({
+                        chapter_ids: ids,
+                        action: "set_read_state",
+                        is_read: markRead,
+                      })
+                        .then(() => {
+                          marquee.clearSelection();
+                          onNotify(
+                            markRead
+                              ? `已将 ${ids.length} 篇标为已读`
+                              : `已将 ${ids.length} 篇标为未读`,
+                          );
+                          void loadContent();
+                        })
+                        .catch(() => {});
+                    },
+                  },
+                ]
+          }
+          dangerAction={
+            activeTab.kind === "list"
+              ? {
+                  label: "移出清单",
+                  icon: <Trash2 className="h-3.5 w-3.5" />,
+                  onClick: () => {
+                    const ids = Array.from(marquee.selectedIds);
+                    void removePersonalListItems(ids)
+                      .then(() => {
+                        marquee.clearSelection();
+                        onNotify(`已移出 ${ids.length} 项`);
+                        void loadLists();
+                        void loadContent();
+                      })
+                      .catch(() => {});
+                  },
                 }
-                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-              >
-                <ListPlus className="h-3.5 w-3.5" />
-                加入清单
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const ids = Array.from(marquee.selectedIds);
-                  const removing = activeTab.kind === "good_doujin";
-                  void batchChapters({
-                    chapter_ids: ids,
-                    action: "set_good_doujin",
-                    active: !removing,
-                  })
-                    .then(() => {
-                      marquee.clearSelection();
-                      onNotify(
-                        removing
-                          ? `已将 ${ids.length} 篇移出好本子`
-                          : `已将 ${ids.length} 篇加入好本子`,
-                      );
-                      void loadContent();
-                    })
-                    .catch(() => {});
-                }}
-                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-good-doujin hover:bg-surface-container-highest"
-              >
-                <Heart
-                  className="h-3.5 w-3.5"
-                  fill={
-                    activeTab.kind === "good_doujin" ? "none" : "currentColor"
-                  }
-                />
-                {activeTab.kind === "good_doujin" ? "移出好本子" : "标为好本子"}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  const ids = Array.from(marquee.selectedIds);
-                  const markRead = activeTab.kind !== "read_review";
-                  void batchChapters({
-                    chapter_ids: ids,
-                    action: "set_read_state",
-                    is_read: markRead,
-                  })
-                    .then(() => {
-                      marquee.clearSelection();
-                      onNotify(
-                        markRead
-                          ? `已将 ${ids.length} 篇标为已读`
-                          : `已将 ${ids.length} 篇标为未读`,
-                      );
-                      void loadContent();
-                    })
-                    .catch(() => {});
-                }}
-                className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-              >
-                {activeTab.kind === "read_review" ? (
-                  <>
-                    <Circle className="h-3.5 w-3.5" />
-                    撤回未读
-                  </>
-                ) : (
-                  <>
-                    <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />
-                    标为已读
-                  </>
-                )}
-              </button>
-            </>
-          )}
-
-          <button
-            type="button"
-            onClick={marquee.clearSelection}
-            title="退出多选 (Esc)"
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+              : undefined
+          }
+        />
       )}
 
       {/* 新建/编辑清单弹窗 */}

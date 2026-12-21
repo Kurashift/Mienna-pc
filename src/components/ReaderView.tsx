@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
+  Check,
+  CheckCheck,
   CheckCircle2,
   ChevronRight,
   Copy,
@@ -16,6 +18,7 @@ import {
   Minimize2,
   RotateCcw,
   SlidersHorizontal,
+  Trash2,
   X,
   ZoomIn,
   ZoomOut,
@@ -27,6 +30,7 @@ import {
   fetchChapterPages,
   fetchChapterPersonalLists,
   fetchWorkPersonalLists,
+  getLibrarySourceMode,
   openChapter,
   patchWork,
   setChapterGoodDoujin,
@@ -35,6 +39,7 @@ import {
   updateChapterProgress,
   type ChapterItem,
   type ChapterPagesResponse,
+  type DeleteChapterPagesResponse,
   type RandomPoolKind,
 } from "../api/client";
 import {
@@ -77,6 +82,13 @@ interface ReaderViewProps {
   chapterId: number;
   initialPage?: number;
   canStepBackRandom: boolean;
+  pendingDeletedEntryNames: string[];
+  committedPageDeletion: {
+    chapterId: number;
+    resp: DeleteChapterPagesResponse;
+    token: number;
+  } | null;
+  onQueueDeletePages: (chapterId: number, entryNames: string[]) => void;
   onClose: () => void;
   onOpenWorkDetail: (workId: number) => void;
   onSelectChapter: (chapterId: number, initialPage?: number) => void;
@@ -93,7 +105,8 @@ interface ReaderViewProps {
 interface PageContextMenuState {
   x: number;
   y: number;
-  pageIndex: number;
+  visibleIndex: number;
+  backendIndex: number;
   entryName: string;
 }
 
@@ -138,6 +151,9 @@ export function ReaderView({
   chapterId,
   initialPage,
   canStepBackRandom,
+  pendingDeletedEntryNames,
+  committedPageDeletion,
+  onQueueDeletePages,
   onClose,
   onOpenWorkDetail,
   onSelectChapter,
@@ -201,6 +217,11 @@ export function ReaderView({
   // 浮层与独立视图（缩略页是单纯的独立页面，不挤在进度条上方）
   const [hudVisible, setHudVisible] = useState(true);
   const [overviewOpen, setOverviewOpen] = useState(false);
+  const [overviewSelectMode, setOverviewSelectMode] = useState(false);
+  const [overviewSelectedEntries, setOverviewSelectedEntries] = useState<
+    Set<string>
+  >(new Set());
+  const overviewAnchorRef = useRef<number | null>(null);
   const [episodesOpen, setEpisodesOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [listPickerOpen, setListPickerOpen] = useState(false);
@@ -314,6 +335,9 @@ export function ReaderView({
     setPageVisuals({});
     setContextMenu(null);
     setOverviewOpen(false);
+    setOverviewSelectMode(false);
+    setOverviewSelectedEntries(new Set());
+    overviewAnchorRef.current = null;
     readingSessionRef.current = null;
     activeChapterIdRef.current = chapterId;
 
@@ -369,7 +393,85 @@ export function ReaderView({
     };
   }, [flushExitProgress]);
 
-  const pages = useMemo(() => payload?.pages ?? [], [payload]);
+  // 5 秒撤销窗期满原子落盘后，若当前仍在阅读该篇目，则无感刷新页表与新版本号
+  const lastDeletionTokenRef = useRef<number>(0);
+  useEffect(() => {
+    if (
+      !committedPageDeletion ||
+      committedPageDeletion.token === lastDeletionTokenRef.current
+    ) {
+      return;
+    }
+    lastDeletionTokenRef.current = committedPageDeletion.token;
+    const { chapterId: cid, resp } = committedPageDeletion;
+    setWorkChapters((prev) =>
+      prev.map((c) => (c.id === cid ? resp.chapter : c)),
+    );
+    if (cid === chapterId) {
+      setPayload((prev) =>
+        prev
+          ? {
+              ...prev,
+              chapter: resp.chapter,
+              pages: resp.pages,
+              can_delete_pages: resp.can_delete_pages,
+            }
+          : prev,
+      );
+      setPageVisuals({});
+    }
+  }, [committedPageDeletion, chapterId]);
+
+  const pendingDeletedSet = useMemo(
+    () => new Set(pendingDeletedEntryNames),
+    [pendingDeletedEntryNames],
+  );
+
+  // 可见页列表：在 5 秒待删撤销窗口内立刻隐藏对应页，并保留后端真实索引 backendIndex 供准确拉图/设封面/导出
+  const pages = useMemo(() => {
+    const raw = payload?.pages ?? [];
+    if (pendingDeletedSet.size === 0) {
+      return raw.map((p, idx) => ({
+        ...p,
+        backendIndex: p.index,
+        index: idx,
+      }));
+    }
+    const visible: Array<(typeof raw)[number] & { backendIndex: number }> = [];
+    for (const p of raw) {
+      if (!pendingDeletedSet.has(p.entry_name)) {
+        visible.push({
+          ...p,
+          backendIndex: p.index,
+          index: visible.length,
+        });
+      }
+    }
+    return visible;
+  }, [payload, pendingDeletedSet]);
+
+  const pageVersion = payload?.chapter.file_mtime ?? 0;
+  const canDeleteCurrentChapterPages = Boolean(
+    payload?.can_delete_pages && getLibrarySourceMode() !== "remote",
+  );
+
+  // 删除页面后自动钳制当前页码并裁剪缩略图多选残留
+  useEffect(() => {
+    if (pages.length === 0) return;
+    setCurrentPage((prev) => Math.min(prev, pages.length - 1));
+    setOverviewSelectedEntries((prev) => {
+      if (prev.size === 0) return prev;
+      const valid = new Set(pages.map((p) => p.entry_name));
+      let changed = false;
+      const next = new Set<string>();
+      for (const name of prev) {
+        if (valid.has(name)) next.add(name);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [pages]);
+
   const spreads = useMemo(
     () => buildSpreads(pages, spreadOffset),
     [pages, spreadOffset],
@@ -464,9 +566,16 @@ export function ReaderView({
 
     const preloadedImages: HTMLImageElement[] = [];
     for (const pIdx of toPreload) {
+      const target = pages[pIdx];
+      if (!target) continue;
       const img = new Image();
       img.decoding = "async";
-      img.src = chapterPageUrl(payload.chapter.id, pIdx, false);
+      img.src = chapterPageUrl(
+        payload.chapter.id,
+        target.backendIndex,
+        false,
+        pageVersion,
+      );
       if (typeof img.decode === "function") {
         void img.decode().catch(() => {});
       }
@@ -476,7 +585,7 @@ export function ReaderView({
     return () => {
       preloadedImages.length = 0;
     };
-  }, [payload, pages.length, mode, spreads, currentSpreadIndex, currentPage]);
+  }, [payload, pages, pageVersion, mode, spreads, currentSpreadIndex, currentPage]);
 
   // 条漫模式监听当前可视页
   useEffect(() => {
@@ -723,7 +832,13 @@ export function ReaderView({
           return;
         }
         if (overviewOpen) {
-          setOverviewOpen(false);
+          if (overviewSelectMode) {
+            setOverviewSelectMode(false);
+            setOverviewSelectedEntries(new Set());
+            overviewAnchorRef.current = null;
+          } else {
+            setOverviewOpen(false);
+          }
           return;
         }
         if (episodesOpen) {
@@ -933,22 +1048,26 @@ export function ReaderView({
 
   const openPageContextMenu = (
     e: React.MouseEvent,
-    pageIndex: number,
+    visibleIndex: number,
+    backendIndex: number,
     entryName: string,
   ) => {
     e.preventDefault();
     e.stopPropagation();
+    const menuHeight =
+      canDeleteCurrentChapterPages && pages.length > 1 ? 236 : 190;
     setContextMenu({
       x: Math.min(e.clientX, window.innerWidth - 200),
-      y: Math.min(e.clientY, window.innerHeight - 190),
-      pageIndex,
+      y: Math.min(e.clientY, window.innerHeight - menuHeight),
+      visibleIndex,
+      backendIndex,
       entryName,
     });
   };
 
   const handleSetCover = async (target: "work" | "chapter") => {
     if (!payload || !contextMenu) return;
-    const pageIdx = contextMenu.pageIndex;
+    const pageIdx = contextMenu.backendIndex;
     setContextMenu(null);
     try {
       await setChapterPageAsCover(payload.chapter.id, pageIdx, target);
@@ -961,14 +1080,14 @@ export function ReaderView({
 
   const handleExportPage = async () => {
     if (!payload || !contextMenu) return;
-    const { pageIndex, entryName } = contextMenu;
+    const { visibleIndex, backendIndex, entryName } = contextMenu;
     setContextMenu(null);
     const baseName =
-      entryName.split(/[\\/]/).pop() || `page_${pageIndex + 1}.png`;
+      entryName.split(/[\\/]/).pop() || `page_${visibleIndex + 1}.png`;
     try {
       const saved = await exportChapterPageWithDialog(
         payload.chapter.id,
-        pageIndex,
+        backendIndex,
         baseName,
       );
       if (saved) showToast("已导出原图");
@@ -979,7 +1098,12 @@ export function ReaderView({
 
   const handleCopyPage = async () => {
     if (!payload || !contextMenu) return;
-    const url = chapterPageUrl(payload.chapter.id, contextMenu.pageIndex, false);
+    const url = chapterPageUrl(
+      payload.chapter.id,
+      contextMenu.backendIndex,
+      false,
+      pageVersion,
+    );
     setContextMenu(null);
     try {
       await copyImageUrlToClipboard(url);
@@ -987,6 +1111,73 @@ export function ReaderView({
     } catch (err) {
       showToast(err instanceof Error ? err.message : "复制失败");
     }
+  };
+
+  const handleDeleteSinglePage = () => {
+    if (!payload || !contextMenu) return;
+    if (!canDeleteCurrentChapterPages) return;
+    if (pages.length <= 1) {
+      setContextMenu(null);
+      showToast("至少需保留 1 页，不能删除全部页面");
+      return;
+    }
+    const { entryName } = contextMenu;
+    setContextMenu(null);
+    onQueueDeletePages(payload.chapter.id, [entryName]);
+  };
+
+  const handleOverviewCardClick = (
+    e: React.MouseEvent,
+    visibleIdx: number,
+    entryName: string,
+  ) => {
+    const wantsSelect =
+      overviewSelectMode ||
+      (canDeleteCurrentChapterPages &&
+        pages.length > 1 &&
+        (e.ctrlKey || e.metaKey || e.shiftKey));
+    if (!wantsSelect) {
+      jumpToPageByUser(visibleIdx);
+      setOverviewOpen(false);
+      return;
+    }
+    if (!overviewSelectMode) {
+      setOverviewSelectMode(true);
+    }
+    if (e.shiftKey && overviewAnchorRef.current !== null) {
+      const from = Math.min(overviewAnchorRef.current, visibleIdx);
+      const to = Math.max(overviewAnchorRef.current, visibleIdx);
+      setOverviewSelectedEntries((prev) => {
+        const next = new Set(prev);
+        for (let i = from; i <= to; i++) {
+          const item = pages[i];
+          if (item) next.add(item.entry_name);
+        }
+        return next;
+      });
+      return;
+    }
+    overviewAnchorRef.current = visibleIdx;
+    setOverviewSelectedEntries((prev) => {
+      const next = new Set(prev);
+      if (next.has(entryName)) next.delete(entryName);
+      else next.add(entryName);
+      return next;
+    });
+  };
+
+  const handleBatchDeleteOverviewSelected = () => {
+    if (!payload || !canDeleteCurrentChapterPages) return;
+    const names = Array.from(overviewSelectedEntries);
+    if (names.length === 0) return;
+    if (names.length >= pages.length) {
+      showToast("至少需保留 1 页，不能删除全部页面");
+      return;
+    }
+    onQueueDeletePages(payload.chapter.id, names);
+    setOverviewSelectedEntries(new Set());
+    setOverviewSelectMode(false);
+    overviewAnchorRef.current = null;
   };
 
   const adaptiveColor = pageVisuals[currentPage]?.edgeColorCss;
@@ -1136,15 +1327,18 @@ export function ReaderView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          {/* 当前篇好本子 / 清单（已移除重复的旗子标记按钮，保持顶栏简洁） */}
+          {/* 固定槽位布局：按钮各司其职且位置恒定，单篇/无历史时静音禁用，绝不挤动骰子坐标 */}
           <button
             type="button"
+            disabled={!payload}
             onClick={() => void handleToggleGoodDoujin()}
             title={`${isGoodDoujin ? "移出好本子" : "标为好本子"} (${formatShortcutLabel(shortcuts.toggleGoodDoujin)})`}
-            className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
-              isGoodDoujin
-                ? "text-good-doujin"
-                : "text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+              !payload
+                ? "cursor-default text-on-surface-variant/30"
+                : isGoodDoujin
+                  ? "cursor-pointer text-good-doujin"
+                  : "cursor-pointer text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
             }`}
           >
             <Heart
@@ -1153,85 +1347,105 @@ export function ReaderView({
             />
           </button>
 
-          {payload && (
-            <button
-              type="button"
-              onClick={() => {
-                setSettingsOpen(false);
-                setListPickerOpen(true);
-              }}
-              title={inPersonalLists ? "已加入清单（点击管理）" : "加入清单…"}
-              className={`relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors hover:bg-surface-container-high ${
-                inPersonalLists
-                  ? "text-primary"
-                  : "text-on-surface-variant hover:text-on-surface"
-              }`}
-            >
-              {inPersonalLists ? (
-                <ListChecks className="h-4 w-4" />
-              ) : (
-                <ListPlus className="h-4 w-4" />
-              )}
-              {inPersonalLists && (
-                <span className="absolute right-1.5 bottom-1.5 h-1.5 w-1.5 rounded-full bg-primary" />
-              )}
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={!payload}
+            onClick={() => {
+              setSettingsOpen(false);
+              setListPickerOpen(true);
+            }}
+            title={inPersonalLists ? "已加入清单（点击管理）" : "加入清单…"}
+            className={`relative flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+              !payload
+                ? "cursor-default text-on-surface-variant/30"
+                : inPersonalLists
+                  ? "cursor-pointer text-primary hover:bg-surface-container-high"
+                  : "cursor-pointer text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+            }`}
+          >
+            {inPersonalLists ? (
+              <ListChecks className="h-4 w-4" />
+            ) : (
+              <ListPlus className="h-4 w-4" />
+            )}
+            {payload && inPersonalLists && (
+              <span className="absolute right-1.5 bottom-1.5 h-1.5 w-1.5 rounded-full bg-primary" />
+            )}
+          </button>
 
           <div className="mx-1 h-4 w-px bg-outline-variant/40" />
 
-          {/* 随机组：回退 / 普通随机（单颗 5 点骰子） / 好本子随机（内嵌爱心骰子） */}
-          {canStepBackRandom && (
-            <button
-              type="button"
-              onClick={handleTriggerRandomBack}
-              title={`上一随机 (${formatShortcutLabel(shortcuts.randomBack)})`}
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-            </button>
-          )}
+          {/* 随机组（固定三槽：上一随机 / 普通随机 / 好本子随机） */}
+          <button
+            type="button"
+            disabled={!canStepBackRandom}
+            onClick={handleTriggerRandomBack}
+            title={
+              canStepBackRandom
+                ? `上一随机 (${formatShortcutLabel(shortcuts.randomBack)})`
+                : "暂无上一随机记录"
+            }
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+              canStepBackRandom
+                ? "cursor-pointer text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                : "cursor-default text-on-surface-variant/30"
+            }`}
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+          </button>
 
-          {payload && (
-            <>
-              <button
-                type="button"
-                onClick={() => handleTriggerRandom("filtered")}
-                title={`随机下一本 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
-                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
-              >
-                <DiceIcon className="h-[18px] w-[18px]" />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleTriggerRandom("good_doujin")}
-                title={`好本子随机 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
-                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-good-doujin/90 hover:bg-surface-container-high hover:text-good-doujin"
-              >
-                <DiceHeartIcon className="h-[18px] w-[18px]" />
-              </button>
-            </>
-          )}
+          <button
+            type="button"
+            disabled={!payload}
+            onClick={() => handleTriggerRandom("filtered")}
+            title={`随机下一本 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+              payload
+                ? "cursor-pointer text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+                : "cursor-default text-on-surface-variant/30"
+            }`}
+          >
+            <DiceIcon className="h-[18px] w-[18px]" />
+          </button>
 
-          {/* 选集抽屉（有多个篇目时显示） */}
-          {workChapters.length > 1 && (
-            <button
-              type="button"
-              onClick={() => {
-                setOverviewOpen(false);
-                setSettingsOpen(false);
-                setEpisodesOpen((v) => !v);
-              }}
-              title={`选集 (${formatShortcutLabel(shortcuts.toggleEpisodes)})`}
-              className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                episodesOpen
-                  ? "bg-secondary-container text-on-secondary-container"
-                  : "text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
-              }`}
-            >
-              <List className="h-4 w-4" />
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={!payload}
+            onClick={() => handleTriggerRandom("good_doujin")}
+            title={`好本子随机 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+              payload
+                ? "cursor-pointer text-good-doujin/90 hover:bg-surface-container-high hover:text-good-doujin"
+                : "cursor-default text-on-surface-variant/30"
+            }`}
+          >
+            <DiceHeartIcon className="h-[18px] w-[18px]" />
+          </button>
+
+          {/* 固定槽位：选集抽屉（单篇时保持原位静音禁用） */}
+          <button
+            type="button"
+            disabled={workChapters.length <= 1}
+            onClick={() => {
+              setOverviewOpen(false);
+              setSettingsOpen(false);
+              setEpisodesOpen((v) => !v);
+            }}
+            title={
+              workChapters.length > 1
+                ? `选集 (${formatShortcutLabel(shortcuts.toggleEpisodes)})`
+                : "当前作品仅 1 篇"
+            }
+            className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+              workChapters.length <= 1
+                ? "cursor-default text-on-surface-variant/30"
+                : episodesOpen
+                  ? "cursor-pointer bg-secondary-container text-on-secondary-container"
+                  : "cursor-pointer text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+            }`}
+          >
+            <List className="h-4 w-4" />
+          </button>
 
           {/* 所有低频阅读参数集中收纳 */}
           <button
@@ -1659,15 +1873,65 @@ export function ReaderView({
         </div>
       )}
 
-      {/* 单纯、独立的「缩略页」全局网格页面（不挤在进度条上方） */}
+      {/* 独立「缩略页」全局网格页面（支持单页跳转与多选批量删页） */}
       {overviewOpen && payload && pages.length > 0 && (
         <div
-          onClick={() => setOverviewOpen(false)}
+          onClick={() => {
+            if (!overviewSelectMode) setOverviewOpen(false);
+          }}
           className="fixed inset-0 top-14 z-40 flex flex-col bg-background/97 backdrop-blur-md"
         >
+          {/* 顶部极简总览操作栏 */}
           <div
             onClick={(e) => e.stopPropagation()}
-            className="min-h-0 flex-1 overflow-y-auto p-6"
+            className="flex shrink-0 items-center justify-between border-b border-outline-variant/40 px-6 py-2.5 text-xs"
+          >
+            <div className="flex items-center gap-2.5 text-on-surface-variant">
+              <span className="font-medium text-on-surface">页面总览</span>
+              <span className="font-mono">{pages.length} 页</span>
+            </div>
+            <div className="flex items-center gap-2">
+              {canDeleteCurrentChapterPages && pages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOverviewSelectMode((v) => {
+                      const next = !v;
+                      if (!next) {
+                        setOverviewSelectedEntries(new Set());
+                        overviewAnchorRef.current = null;
+                      }
+                      return next;
+                    });
+                  }}
+                  className={`flex h-7.5 cursor-pointer items-center gap-1.5 rounded-full px-3 font-medium transition-colors ${
+                    overviewSelectMode
+                      ? "bg-secondary-container text-on-secondary-container"
+                      : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                  }`}
+                >
+                  <CheckCheck className="h-3.5 w-3.5" />
+                  <span>{overviewSelectMode ? "完成管理" : "批量删页"}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setOverviewSelectMode(false);
+                  setOverviewSelectedEntries(new Set());
+                  setOverviewOpen(false);
+                }}
+                title="关闭总览 (Esc)"
+                className="flex h-7.5 w-7.5 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="min-h-0 flex-1 overflow-y-auto p-6 pb-24"
           >
             <div className="mx-auto grid max-w-7xl grid-cols-[repeat(auto-fill,minmax(140px,1fr))] gap-3.5">
               {pages.map((p) => {
@@ -1675,36 +1939,130 @@ export function ReaderView({
                   mode === "smart_spread" && activeSpread
                     ? activeSpread.pages.includes(p.index)
                     : p.index === currentPage;
+                const isSelected = overviewSelectedEntries.has(p.entry_name);
                 return (
                   <button
-                    key={p.index}
+                    key={p.entry_name}
                     type="button"
-                    onClick={() => {
-                      jumpToPageByUser(p.index);
-                      setOverviewOpen(false);
-                    }}
+                    onClick={(e) =>
+                      handleOverviewCardClick(e, p.index, p.entry_name)
+                    }
+                    onContextMenu={(e) =>
+                      openPageContextMenu(e, p.index, p.backendIndex, p.entry_name)
+                    }
                     className={`group relative flex cursor-pointer flex-col overflow-hidden rounded-lg bg-surface-container p-1 transition-all ${
-                      isActive
-                        ? "ring-2 ring-primary"
-                        : "hover:bg-surface-container-high"
+                      overviewSelectMode && isSelected
+                        ? "ring-2 ring-error"
+                        : isActive
+                          ? "ring-2 ring-primary"
+                          : "hover:bg-surface-container-high"
                     }`}
                   >
                     <div className="relative flex aspect-[2/3] w-full items-center justify-center overflow-hidden rounded bg-surface-container-lowest">
                       <img
-                        src={chapterPageUrl(payload.chapter.id, p.index, true)}
+                        src={chapterPageUrl(
+                          payload.chapter.id,
+                          p.backendIndex,
+                          true,
+                          pageVersion,
+                        )}
                         alt={`第 ${p.index + 1} 页`}
                         loading="lazy"
-                        className="h-full w-full object-contain"
+                        className={`h-full w-full object-contain transition-opacity ${
+                          overviewSelectMode && isSelected ? "opacity-65" : ""
+                        }`}
                       />
                       <span className="absolute top-1 left-1 rounded bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] font-medium text-cover-badge-fg">
                         {p.index + 1}
                       </span>
+                      {overviewSelectMode && (
+                        <span
+                          className={`absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full border transition-colors ${
+                            isSelected
+                              ? "border-error bg-error text-on-error"
+                              : "border-cover-badge-fg/75 bg-cover-badge-bg/80"
+                          }`}
+                        >
+                          {isSelected && (
+                            <Check className="h-3 w-3" strokeWidth={3} />
+                          )}
+                        </span>
+                      )}
                     </div>
                   </button>
                 );
               })}
             </div>
           </div>
+
+          {/* 缩略页多选批量删页底栏 */}
+          {overviewSelectMode && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="fixed bottom-5 left-1/2 z-50 flex w-max -translate-x-1/2 flex-nowrap items-center gap-1.5 rounded-2xl border border-outline-variant/60 bg-surface-container-high/96 px-3 py-1.5 text-xs shadow-2xl backdrop-blur-md"
+            >
+              <span className="whitespace-nowrap rounded-xl bg-primary/14 px-2.5 py-1 font-mono font-semibold text-primary">
+                已选 {overviewSelectedEntries.size} 页
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  // 全选时自动保留第 1 页或未勾选的最后一页，避免整本清空
+                  const next = new Set(
+                    pages.slice(1).map((p) => p.entry_name),
+                  );
+                  setOverviewSelectedEntries(next);
+                }}
+                className="h-8 cursor-pointer whitespace-nowrap rounded-xl px-2.5 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+              >
+                全选其余页
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOverviewSelectedEntries((prev) => {
+                    const next = new Set<string>();
+                    for (const p of pages) {
+                      if (!prev.has(p.entry_name)) next.add(p.entry_name);
+                    }
+                    return next;
+                  });
+                }}
+                className="h-8 cursor-pointer whitespace-nowrap rounded-xl px-2.5 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+              >
+                反选
+              </button>
+              <div className="mx-1 h-4 w-px bg-outline-variant/50" />
+              <button
+                type="button"
+                disabled={
+                  overviewSelectedEntries.size === 0 ||
+                  overviewSelectedEntries.size >= pages.length
+                }
+                title={
+                  overviewSelectedEntries.size >= pages.length
+                    ? "至少需保留 1 页"
+                    : "删除所选页面（5 秒内可撤销）"
+                }
+                onClick={handleBatchDeleteOverviewSelected}
+                className="flex h-8 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl px-3 font-medium text-error transition-colors hover:bg-error-container hover:text-on-error-container disabled:cursor-not-allowed disabled:opacity-45"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                <span>删除所选 ({overviewSelectedEntries.size})</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setOverviewSelectMode(false);
+                  setOverviewSelectedEntries(new Set());
+                  overviewAnchorRef.current = null;
+                }}
+                className="h-8 cursor-pointer whitespace-nowrap rounded-xl px-2.5 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+              >
+                取消
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -1769,10 +2127,16 @@ export function ReaderView({
               >
                 {visibleSpreadPages.map((pageIdx, pos) => {
                   const pageMeta = pages[pageIdx];
-                  const url = chapterPageUrl(payload.chapter.id, pageIdx, false);
+                  if (!pageMeta) return null;
+                  const url = chapterPageUrl(
+                    payload.chapter.id,
+                    pageMeta.backendIndex,
+                    false,
+                    pageVersion,
+                  );
                   return (
                     <div
-                      key={`${payload.chapter.id}-${pageIdx}`}
+                      key={`${payload.chapter.id}-${pageMeta.entry_name}`}
                       className={`flex h-full items-center overflow-hidden ${
                         pos === 0 ? "justify-end" : "justify-start"
                       }`}
@@ -1782,7 +2146,7 @@ export function ReaderView({
                     >
                       <img
                         src={url}
-                        alt={pageMeta?.entry_name ?? `第 ${pageIdx + 1} 页`}
+                        alt={pageMeta.entry_name || `第 ${pageIdx + 1} 页`}
                         crossOrigin="anonymous"
                         draggable={false}
                         onLoad={(e) =>
@@ -1792,7 +2156,8 @@ export function ReaderView({
                           openPageContextMenu(
                             e,
                             pageIdx,
-                            pageMeta?.entry_name ?? `page_${pageIdx + 1}.png`,
+                            pageMeta.backendIndex,
+                            pageMeta.entry_name,
                           )
                         }
                         className="max-h-full max-w-full object-contain"
@@ -1806,7 +2171,13 @@ export function ReaderView({
               (() => {
                 const pageIdx = visibleSpreadPages[0] ?? currentPage;
                 const pageMeta = pages[pageIdx];
-                const url = chapterPageUrl(payload.chapter.id, pageIdx, false);
+                if (!pageMeta) return null;
+                const url = chapterPageUrl(
+                  payload.chapter.id,
+                  pageMeta.backendIndex,
+                  false,
+                  pageVersion,
+                );
                 const fitClass =
                   mode === "single"
                     ? singleFit === "height"
@@ -1819,9 +2190,9 @@ export function ReaderView({
                 return (
                   <div className="flex h-full w-full items-center justify-center overflow-auto">
                     <img
-                      key={`${payload.chapter.id}-${pageIdx}`}
+                      key={`${payload.chapter.id}-${pageMeta.entry_name}`}
                       src={url}
-                      alt={pageMeta?.entry_name ?? `第 ${pageIdx + 1} 页`}
+                      alt={pageMeta.entry_name || `第 ${pageIdx + 1} 页`}
                       crossOrigin="anonymous"
                       draggable={false}
                       onLoad={(e) =>
@@ -1831,7 +2202,8 @@ export function ReaderView({
                         openPageContextMenu(
                           e,
                           pageIdx,
-                          pageMeta?.entry_name ?? `page_${pageIdx + 1}.png`,
+                          pageMeta.backendIndex,
+                          pageMeta.entry_name,
                         )
                       }
                       className={fitClass}
@@ -1858,10 +2230,15 @@ export function ReaderView({
             style={{ maxWidth: `${webtoonMaxWidth}px` }}
           >
             {pages.map((p) => {
-              const url = chapterPageUrl(payload.chapter.id, p.index, false);
+              const url = chapterPageUrl(
+                payload.chapter.id,
+                p.backendIndex,
+                false,
+                pageVersion,
+              );
               return (
                 <div
-                  key={p.index}
+                  key={p.entry_name}
                   data-page-index={p.index}
                   className="w-full overflow-hidden"
                 >
@@ -1876,7 +2253,7 @@ export function ReaderView({
                       handlePageImageLoad(p.index, url, e.currentTarget)
                     }
                     onContextMenu={(e) =>
-                      openPageContextMenu(e, p.index, p.entry_name)
+                      openPageContextMenu(e, p.index, p.backendIndex, p.entry_name)
                     }
                     className="block w-full"
                     style={getCropStyle(p.index)}
@@ -1985,7 +2362,7 @@ export function ReaderView({
         </footer>
       )}
 
-      {/* 单页右键工具菜单 */}
+      {/* 单页右键工具菜单（对齐手机端长按菜单：设封面 / 复制 / 导出 / 删除此页） */}
       {contextMenu && (
         <div
           onClick={(e) => e.stopPropagation()}
@@ -1993,7 +2370,7 @@ export function ReaderView({
           className="fixed z-50 flex w-44 flex-col overflow-hidden rounded-xl border border-outline-variant/60 bg-surface-container-high p-1.5 text-xs shadow-2xl"
         >
           <div className="px-2.5 py-1 text-[11px] text-on-surface-variant">
-            第 {contextMenu.pageIndex + 1} 页
+            第 {contextMenu.visibleIndex + 1} 页
           </div>
           <button
             type="button"
@@ -2013,20 +2390,33 @@ export function ReaderView({
           </button>
           <button
             type="button"
-            onClick={() => void handleExportPage()}
-            className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-on-surface hover:bg-surface-container-highest"
-          >
-            <Download className="h-3.5 w-3.5 text-on-surface-variant" />
-            导出原图
-          </button>
-          <button
-            type="button"
             onClick={() => void handleCopyPage()}
             className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-on-surface hover:bg-surface-container-highest"
           >
             <Copy className="h-3.5 w-3.5 text-on-surface-variant" />
             复制图片
           </button>
+          <button
+            type="button"
+            onClick={() => void handleExportPage()}
+            className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-on-surface hover:bg-surface-container-highest"
+          >
+            <Download className="h-3.5 w-3.5 text-on-surface-variant" />
+            导出原图
+          </button>
+          {canDeleteCurrentChapterPages && pages.length > 1 && (
+            <>
+              <div className="my-1 h-px bg-outline-variant/45" />
+              <button
+                type="button"
+                onClick={handleDeleteSinglePage}
+                className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium text-error hover:bg-error-container hover:text-on-error-container"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                删除此页
+              </button>
+            </>
+          )}
         </div>
       )}
 

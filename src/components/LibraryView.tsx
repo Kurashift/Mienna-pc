@@ -39,7 +39,6 @@ import {
   fetchCollections,
   fetchPersonalLists,
   fetchWorks,
-  patchWork,
   revealInExplorer,
   setWorkReadState,
   trashWork,
@@ -82,6 +81,7 @@ import { CoverImage } from "./CoverImage";
 import { MarqueeOverlay, useMarqueeSelection } from "./MarqueeSelection";
 import { DiceHeartIcon, DiceIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
+import { SelectionActionBar } from "./SelectionActionBar";
 import { getPersonalListColor, getPersonalListIcon } from "./personalListTheme";
 import {
   formatShortcutLabel,
@@ -304,14 +304,16 @@ export function LibraryView({
   }, [onChangeFilter]);
 
   const [openMenu, setOpenMenu] = useState<
-    null | "root" | "personal_list" | "sort"
+    null | "root" | "status" | "personal_list" | "sort" | "view"
   >(null);
   const [sortMenuSubpage, setSortMenuSubpage] = useState<"root" | "dates">(
     "root",
   );
   const rootMenuRef = useRef<HTMLDivElement>(null);
+  const statusMenuRef = useRef<HTMLDivElement>(null);
   const plMenuRef = useRef<HTMLDivElement>(null);
   const sortMenuRef = useRef<HTMLDivElement>(null);
+  const viewMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -319,8 +321,10 @@ export function LibraryView({
       const target = e.target as Node;
       if (
         (openMenu === "root" && rootMenuRef.current?.contains(target)) ||
+        (openMenu === "status" && statusMenuRef.current?.contains(target)) ||
         (openMenu === "personal_list" && plMenuRef.current?.contains(target)) ||
-        (openMenu === "sort" && sortMenuRef.current?.contains(target))
+        (openMenu === "sort" && sortMenuRef.current?.contains(target)) ||
+        (openMenu === "view" && viewMenuRef.current?.contains(target))
       ) {
         return;
       }
@@ -370,9 +374,6 @@ export function LibraryView({
   const [creatingCategory, setCreatingCategory] = useState(false);
   const [renamingCategory, setRenamingCategory] =
     useState<CollectionItem | null>(null);
-  const [translatingWork, setTranslatingWork] = useState<WorkSummary | null>(
-    null,
-  );
   const [trashingWork, setTrashingWork] = useState<WorkSummary | null>(null);
   const [batchCategoryWorkIds, setBatchCategoryWorkIds] = useState<
     number[] | null
@@ -683,13 +684,6 @@ export function LibraryView({
       { type: "divider", id: "d2" },
       {
         type: "item",
-        id: "translate",
-        label: "编辑显示名",
-        icon: Edit3,
-        onSelect: () => setTranslatingWork(work),
-      },
-      {
-        type: "item",
         id: "reveal",
         label: "在资源管理器中显示",
         icon: FolderOpen,
@@ -771,31 +765,32 @@ export function LibraryView({
     );
   }
 
-  const activeTotal =
-    statusFilter === "all"
-      ? counts.all
-      : statusFilter === "remaining"
-        ? counts.remaining
-        : statusFilter === "in_progress"
-          ? counts.in_progress
-          : counts.finished;
+  const activeStatusTab =
+    STATUS_TABS.find((t) => t.id === statusFilter) ?? STATUS_TABS[0];
+  const activeTotal = counts[statusFilter];
+  const ActiveViewIcon =
+    displayMode === "list"
+      ? List
+      : displayMode === "comfortable"
+        ? Rows3
+        : LayoutGrid;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* Mihon 风格清爽顶栏 */}
-      <header className="flex shrink-0 flex-col border-b border-outline-variant/50 bg-surface-container-lowest/80">
-        {/* 第一行：搜索 + 双随机 + 视图布局 + 扫描 */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 px-5 py-2.5">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <div className="relative w-72 max-w-full">
-              <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-on-surface-variant" />
+      {/* 清爽单行主顶栏：左侧收束搜索/状态/标记/排序，右侧保留随机与视图/刷新 */}
+      <header className="flex shrink-0 flex-col border-b border-outline-variant/50 bg-surface-container-lowest/85">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5">
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            {/* 搜索框 */}
+            <div className="relative w-56 max-w-full xl:w-64">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
               <input
                 ref={searchInputRef}
                 type="text"
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
-                placeholder={`搜索作者、篇目、标签 (${formatShortcutLabel(shortcuts.focusSearch)})`}
-                className="h-9 w-full rounded-full bg-surface-container-high pr-8 pl-9 text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:outline-none"
+                placeholder={`搜索作者、篇目 (${formatShortcutLabel(shortcuts.focusSearch)})`}
+                className="h-8 w-full rounded-full bg-surface-container-high pr-7 pl-8 text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:outline-none"
               />
               {queryText && (
                 <button
@@ -808,19 +803,7 @@ export function LibraryView({
               )}
             </div>
 
-            {activeTagFilter && (
-              <button
-                type="button"
-                onClick={onClearTagFilter}
-                className="flex cursor-pointer items-center gap-1 rounded-full bg-primary-container px-2.5 py-1 text-xs font-medium text-on-primary-container"
-              >
-                <span>
-                  {activeTagFilter.namespace}:{activeTagFilter.name}
-                </span>
-                <X className="h-3 w-3" />
-              </button>
-            )}
-
+            {/* 根目录下拉（仅多根目录时出现） */}
             {roots.length > 1 && (
               <div ref={rootMenuRef} className="relative">
                 <button
@@ -835,9 +818,9 @@ export function LibraryView({
                   }`}
                 >
                   <FolderOpen className="h-3.5 w-3.5" />
-                  <span className="max-w-28 truncate">
+                  <span className="max-w-24 truncate">
                     {roots.find((r) => r.id === selectedRootId)?.name ??
-                      "全部根目录"}
+                      "全部目录"}
                   </span>
                   <ChevronDown className="h-3 w-3 opacity-70" />
                 </button>
@@ -885,194 +868,60 @@ export function LibraryView({
                 )}
               </div>
             )}
-          </div>
 
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => onRandomPick(currentFilteredRandomScope())}
-              title={`按当前书架分类与筛选池随机开看 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
-              className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90"
-            >
-              <DiceIcon className="h-4 w-4" />
-              随机
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onRandomPick(currentGoodDoujinRandomScope())}
-              title={`好本子随机池 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-good-doujin transition-colors hover:bg-surface-container-highest"
-            >
-              <DiceHeartIcon className="h-[18px] w-[18px]" />
-            </button>
-
-            <div className="flex items-center rounded-full bg-surface-container p-0.5">
-              {(
-                [
-                  { id: "compact", icon: LayoutGrid, title: "紧凑网格" },
-                  { id: "comfortable", icon: Rows3, title: "舒适网格" },
-                  { id: "list", icon: List, title: "列表模式" },
-                ] as const
-              ).map(({ id, icon: Icon, title }) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => updateDisplayMode(id)}
-                  title={title}
-                  className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                    displayMode === id
-                      ? "bg-secondary-container text-on-secondary-container"
-                      : "text-on-surface-variant hover:text-on-surface"
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                </button>
-              ))}
-            </div>
-
-            {/* 对齐 Mihon #142 顶栏顺序：刷新本库在前、多端同步在后 */}
-            <button
-              type="button"
-              onClick={onScanAll}
-              disabled={scanning}
-              title="刷新本库"
-              aria-label="刷新本库"
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface disabled:opacity-50"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`}
-              />
-            </button>
-
-            {syncIndicator.status !== "off" && (
+            {/* 阅读状态下拉胶囊（收起 4 项平铺按钮，对齐 Mihon 紧凑筛选条） */}
+            <div ref={statusMenuRef} className="relative">
               <button
-                type="button"
-                onClick={onOpenSyncSettings}
-                title={syncIndicator.label}
-                aria-label={syncIndicator.label}
-                className="relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
-              >
-                {syncIndicator.status === "syncing" ? (
-                  <>
-                    <span className="absolute inset-0 animate-ping rounded-full bg-primary/25" />
-                    <RefreshCw className="relative h-3.5 w-3.5 animate-spin text-primary" />
-                  </>
-                ) : syncIndicator.status === "error" ? (
-                  <>
-                    <Cloud className="h-3.5 w-3.5 text-error" />
-                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
-                      <span className="relative h-1.5 w-1.5 rounded-full bg-error" />
-                    </span>
-                  </>
-                ) : syncIndicator.status === "pending" ? (
-                  <>
-                    <Cloud className="h-3.5 w-3.5 text-on-surface-variant" />
-                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
-                      <span className="relative h-1.5 w-1.5 rounded-full bg-secondary" />
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Cloud className="h-3.5 w-3.5 text-on-surface-variant" />
-                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
-                      <span className="absolute h-2.5 w-2.5 animate-ping rounded-full bg-tertiary/65" />
-                      <span className="relative h-1.5 w-1.5 rounded-full bg-tertiary" />
-                    </span>
-                  </>
-                )}
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Mihon 自定义书架分类 Tab 条（对作者进行自由分组，右键分类可重命名/删除） */}
-        <div className="flex items-center gap-1 overflow-x-auto border-t border-outline-variant/30 px-5 pt-1.5">
-          <button
-            type="button"
-            onClick={() => setSelectedCategoryId(undefined)}
-            className={`relative shrink-0 cursor-pointer px-3 pb-2 text-xs font-medium transition-colors ${
-              selectedCategoryId === undefined
-                ? "text-primary"
-                : "text-on-surface-variant hover:text-on-surface"
-            }`}
-          >
-            全部
-            {selectedCategoryId === undefined && (
-              <span className="absolute right-2 bottom-0 left-2 h-0.5 rounded-full bg-primary" />
-            )}
-          </button>
-
-          {categories.map((cat) => {
-            const active = selectedCategoryId === cat.id;
-            return (
-              <button
-                key={cat.id}
                 type="button"
                 onClick={() =>
-                  setSelectedCategoryId(active ? undefined : cat.id)
+                  setOpenMenu((m) => (m === "status" ? null : "status"))
                 }
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setCategoryMenu({ x: e.clientX, y: e.clientY, category: cat });
-                }}
-                title="右键重命名或删除此分类"
-                className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 px-3 pb-2 text-xs font-medium transition-colors ${
-                  active
-                    ? "text-primary"
-                    : "text-on-surface-variant hover:text-on-surface"
+                title="按阅读状态筛选"
+                className={`flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium transition-colors ${
+                  statusFilter !== "all"
+                    ? "bg-secondary-container text-on-secondary-container"
+                    : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
                 }`}
               >
-                <span>{cat.name}</span>
-                <span className="font-mono text-[10px] opacity-70">
-                  {cat.work_count}
+                <span>{activeStatusTab.label}</span>
+                <span className="font-mono text-[11px] opacity-75">
+                  {activeTotal}
                 </span>
-                {active && (
-                  <span className="absolute right-2 bottom-0 left-2 h-0.5 rounded-full bg-primary" />
-                )}
+                <ChevronDown className="h-3 w-3 opacity-70" />
               </button>
-            );
-          })}
 
-          <button
-            type="button"
-            onClick={() => setCreatingCategory(true)}
-            title="新建自定义书架分类"
-            className="mb-1.5 ml-1 flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
-        </div>
-
-        {/* Mihon LocalSourceControlBar：状态筛选 + 条目好本/标记筛出作者 + 排序 + 总数 */}
-        <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-container-low/80 px-5 py-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-0.5 rounded-full bg-surface-container p-0.5">
-              {STATUS_TABS.map((tab) => {
-                const active = statusFilter === tab.id;
-                const count = counts[tab.id];
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setStatusFilter(tab.id)}
-                    className={`flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                      active
-                        ? "bg-secondary-container text-on-secondary-container"
-                        : "text-on-surface-variant hover:text-on-surface"
-                    }`}
-                  >
-                    <span>{tab.label}</span>
-                    <span className="font-mono text-[11px] opacity-75">
-                      {count}
-                    </span>
-                  </button>
-                );
-              })}
+              {openMenu === "status" && (
+                <div className="absolute top-10 left-0 z-40 min-w-36 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                  {STATUS_TABS.map((tab) => {
+                    const active = statusFilter === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => {
+                          setStatusFilter(tab.id);
+                          setOpenMenu(null);
+                        }}
+                        className={`flex w-full cursor-pointer items-center justify-between gap-3 px-3.5 py-2 text-left text-xs transition-colors ${
+                          active
+                            ? "bg-secondary-container font-medium text-on-secondary-container"
+                            : "text-on-surface hover:bg-surface-container-highest"
+                        }`}
+                      >
+                        <span>{tab.label}</span>
+                        <span className="flex items-center gap-1.5 font-mono text-[11px] opacity-80">
+                          {counts[tab.id]}
+                          {active && <Check className="h-3.5 w-3.5" />}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
-            {/* 合并的「好本子 / 个人清单」筛选模式簇（对齐 Mihon ModeCluster） */}
-            <div className="flex items-center gap-0.5 rounded-full bg-surface-container p-0.5">
+            {/* 合并的「好本子 / 个人清单」标记簇 */}
+            <div className="flex h-8 items-center gap-0.5 rounded-full bg-surface-container-high p-0.5">
               <button
                 type="button"
                 onClick={() =>
@@ -1082,7 +931,7 @@ export function LibraryView({
                   )
                 }
                 title="筛出含「好本子」篇目的作品"
-                className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors ${
                   markMode === "good_doujin"
                     ? "bg-surface-container-highest text-good-doujin"
                     : "text-on-surface-variant hover:text-on-surface"
@@ -1119,7 +968,7 @@ export function LibraryView({
                         )
                       }
                       title="按个人清单筛选本库"
-                      className={`flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors ${
                         isListActive
                           ? "bg-surface-container-highest text-on-surface"
                           : "text-on-surface-variant hover:text-on-surface"
@@ -1135,18 +984,13 @@ export function LibraryView({
                         }`}
                         fill={isFlagLegacy ? "currentColor" : "none"}
                       />
-                      <span className="max-w-24 truncate">
+                      <span className="max-w-20 truncate">
                         {activePersonalList
                           ? activePersonalList.name
                           : isFlagLegacy
                             ? "标记清单"
                             : "清单"}
                       </span>
-                      {!isListActive && counts.flagged > 0 && (
-                        <span className="font-mono text-[11px] opacity-75">
-                          {counts.flagged}
-                        </span>
-                      )}
                       <ChevronDown className="h-3 w-3 opacity-70" />
                     </button>
                   );
@@ -1216,12 +1060,10 @@ export function LibraryView({
                 )}
               </div>
             </div>
-          </div>
 
-          <div className="flex items-center gap-2">
-            {/* Mihon 同款 Split Sort Pill（左侧 2 级排序菜单 | 竖线 | 右侧升降序切换） */}
+            {/* Mihon 同款 Split Sort Pill（左侧 2 级排序菜单 | 右侧升降序切换） */}
             <div ref={sortMenuRef} className="relative">
-              <div className="flex h-7 items-center rounded-full bg-surface-container-high">
+              <div className="flex h-8 items-center rounded-full bg-surface-container-high">
                 <button
                   type="button"
                   onClick={() => {
@@ -1238,7 +1080,11 @@ export function LibraryView({
                 <button
                   type="button"
                   onClick={toggleSortDirection}
-                  title={sortDir === "desc" ? "当前降序，点击切为升序" : "当前升序，点击切为降序"}
+                  title={
+                    sortDir === "desc"
+                      ? "当前降序，点击切为升序"
+                      : "当前升序，点击切为降序"
+                  }
                   className="flex h-full w-7 cursor-pointer items-center justify-center rounded-r-full text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
                 >
                   {sortDir === "desc" ? (
@@ -1250,7 +1096,7 @@ export function LibraryView({
               </div>
 
               {openMenu === "sort" && (
-                <div className="absolute top-9 right-0 z-40 min-w-44 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                <div className="absolute top-10 left-0 z-40 min-w-44 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
                   {sortMenuSubpage === "root" ? (
                     <>
                       <button
@@ -1366,11 +1212,211 @@ export function LibraryView({
               )}
             </div>
 
-            <span className="font-mono text-xs text-on-surface-variant">
-              {activeTotal}
-            </span>
+            {activeTagFilter && (
+              <button
+                type="button"
+                onClick={onClearTagFilter}
+                className="flex h-7 cursor-pointer items-center gap-1 rounded-full bg-primary-container px-2.5 text-xs font-medium text-on-primary-container"
+              >
+                <span>
+                  {activeTagFilter.namespace}:{activeTagFilter.name}
+                </span>
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+
+          {/* 右侧：双随机 + 单图标视图下拉 + 刷新 + 同步 */}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => onRandomPick(currentFilteredRandomScope())}
+              title={`按当前书架分类与筛选池随机开看 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
+              className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90"
+            >
+              <DiceIcon className="h-4 w-4" />
+              随机
+            </button>
+
+            <button
+              type="button"
+              onClick={() => onRandomPick(currentGoodDoujinRandomScope())}
+              title={`好本子随机池 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-good-doujin transition-colors hover:bg-surface-container-highest"
+            >
+              <DiceHeartIcon className="h-[18px] w-[18px]" />
+            </button>
+
+            {/* 单个视图模式下拉按钮（收起三连图标） */}
+            <div ref={viewMenuRef} className="relative">
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenMenu((m) => (m === "view" ? null : "view"))
+                }
+                title="切换视图布局"
+                aria-label="切换视图布局"
+                className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                  openMenu === "view"
+                    ? "bg-secondary-container text-on-secondary-container"
+                    : "bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                }`}
+              >
+                <ActiveViewIcon className="h-3.5 w-3.5" />
+              </button>
+              {openMenu === "view" && (
+                <div className="absolute top-10 right-0 z-40 min-w-36 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
+                  {(
+                    [
+                      { id: "compact", icon: LayoutGrid, label: "紧凑网格" },
+                      { id: "comfortable", icon: Rows3, label: "舒适网格" },
+                      { id: "list", icon: List, label: "列表模式" },
+                    ] as const
+                  ).map(({ id, icon: Icon, label }) => {
+                    const active = displayMode === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => {
+                          updateDisplayMode(id);
+                          setOpenMenu(null);
+                        }}
+                        className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                          active
+                            ? "bg-secondary-container font-medium text-on-secondary-container"
+                            : "text-on-surface hover:bg-surface-container-highest"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <Icon className="h-3.5 w-3.5" />
+                          {label}
+                        </span>
+                        {active && <Check className="h-3.5 w-3.5" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={onScanAll}
+              disabled={scanning}
+              title="刷新本库"
+              aria-label="刷新本库"
+              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`}
+              />
+            </button>
+
+            {syncIndicator.status !== "off" && (
+              <button
+                type="button"
+                onClick={onOpenSyncSettings}
+                title={syncIndicator.label}
+                aria-label={syncIndicator.label}
+                className="relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
+              >
+                {syncIndicator.status === "syncing" ? (
+                  <>
+                    <span className="absolute inset-0 animate-ping rounded-full bg-primary/25" />
+                    <RefreshCw className="relative h-3.5 w-3.5 animate-spin text-primary" />
+                  </>
+                ) : syncIndicator.status === "error" ? (
+                  <>
+                    <Cloud className="h-3.5 w-3.5 text-error" />
+                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
+                      <span className="relative h-1.5 w-1.5 rounded-full bg-error" />
+                    </span>
+                  </>
+                ) : syncIndicator.status === "pending" ? (
+                  <>
+                    <Cloud className="h-3.5 w-3.5 text-on-surface-variant" />
+                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
+                      <span className="relative h-1.5 w-1.5 rounded-full bg-secondary" />
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Cloud className="h-3.5 w-3.5 text-on-surface-variant" />
+                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
+                      <span className="absolute h-2.5 w-2.5 animate-ping rounded-full bg-tertiary/65" />
+                      <span className="relative h-1.5 w-1.5 rounded-full bg-tertiary" />
+                    </span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
+
+        {/* 仅当已建立自定义书架分类时才按需展示分类 Tab 条，避免无分类时白占一整行 */}
+        {categories.length > 0 && (
+          <div className="flex items-center gap-1 overflow-x-auto border-t border-outline-variant/30 px-5 pt-1.5">
+            <button
+              type="button"
+              onClick={() => setSelectedCategoryId(undefined)}
+              className={`relative shrink-0 cursor-pointer px-3 pb-2 text-xs font-medium transition-colors ${
+                selectedCategoryId === undefined
+                  ? "text-primary"
+                  : "text-on-surface-variant hover:text-on-surface"
+              }`}
+            >
+              全部
+              {selectedCategoryId === undefined && (
+                <span className="absolute right-2 bottom-0 left-2 h-0.5 rounded-full bg-primary" />
+              )}
+            </button>
+
+            {categories.map((cat) => {
+              const active = selectedCategoryId === cat.id;
+              return (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() =>
+                    setSelectedCategoryId(active ? undefined : cat.id)
+                  }
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setCategoryMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      category: cat,
+                    });
+                  }}
+                  title="右键重命名或删除此分类"
+                  className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 px-3 pb-2 text-xs font-medium transition-colors ${
+                    active
+                      ? "text-primary"
+                      : "text-on-surface-variant hover:text-on-surface"
+                  }`}
+                >
+                  <span>{cat.name}</span>
+                  <span className="font-mono text-[10px] opacity-70">
+                    {cat.work_count}
+                  </span>
+                  {active && (
+                    <span className="absolute right-2 bottom-0 left-2 h-0.5 rounded-full bg-primary" />
+                  )}
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={() => setCreatingCategory(true)}
+              title="新建自定义书架分类"
+              className="mb-1.5 ml-1 flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </header>
 
       {/* 主画廊内容区（支持空白区拉框多选 + Ctrl+滚轮实时缩放列宽） */}
@@ -1467,8 +1513,8 @@ export function LibraryView({
                             </span>
                           )}
                         </div>
-                        {work.translated_title &&
-                          work.translated_title !== work.original_title && (
+                        {work.is_single_chapter &&
+                          work.display_title !== work.original_title && (
                             <div className="mt-0.5 truncate text-[11px] text-on-surface-variant/75">
                               {work.original_title}
                             </div>
@@ -1726,114 +1772,82 @@ export function LibraryView({
 
       {/* 本库多选悬浮批量操作条 */}
       {marquee.selectionMode && (
-        <div
-          data-no-marquee="true"
-          className="fixed bottom-5 left-1/2 z-40 flex max-w-[94vw] -translate-x-1/2 flex-wrap items-center gap-1.5 rounded-full border border-outline-variant/60 bg-surface-container-high/96 px-3 py-2 text-xs shadow-2xl backdrop-blur-md"
-        >
-          <span className="px-2 font-mono font-semibold text-primary">
-            已选 {marquee.selectedCount} 部
-          </span>
-          <button
-            type="button"
-            onClick={marquee.selectAll}
-            className="cursor-pointer rounded-full px-2.5 py-1 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-          >
-            全选
-          </button>
-          <button
-            type="button"
-            onClick={marquee.invertSelection}
-            className="cursor-pointer rounded-full px-2.5 py-1 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-          >
-            反选
-          </button>
-
-          <div className="mx-0.5 h-4 w-px bg-outline-variant/50" />
-
-          <button
-            type="button"
-            onClick={() =>
-              setBatchCategoryWorkIds(Array.from(marquee.selectedIds))
-            }
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-          >
-            <Tag className="h-3.5 w-3.5" />
-            设书架分类
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setBatchListWorkIds(Array.from(marquee.selectedIds))}
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-          >
-            <ListPlus className="h-3.5 w-3.5" />
-            加入清单
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const ids = Array.from(marquee.selectedIds);
-              void batchWorks({
-                work_ids: ids,
-                action: "set_read_state",
-                is_read: true,
-              })
-                .then(() => {
-                  onNotify(`已将 ${ids.length} 部全部标为已读`);
-                  marquee.clearSelection();
-                  void loadData();
-                })
-                .catch(() => {});
-            }}
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-          >
-            <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />
-            全部已读
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const ids = Array.from(marquee.selectedIds);
-              void batchWorks({
-                work_ids: ids,
-                action: "set_read_state",
-                is_read: false,
-              })
-                .then(() => {
-                  onNotify(`已将 ${ids.length} 部全部标为未读`);
-                  marquee.clearSelection();
-                  void loadData();
-                })
-                .catch(() => {});
-            }}
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-          >
-            <Circle className="h-3.5 w-3.5" />
-            全部未读
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setBatchTrashingWorkIds(Array.from(marquee.selectedIds))
-            }
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-error hover:bg-error-container hover:text-on-error-container"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            回收站
-          </button>
-
-          <button
-            type="button"
-            onClick={marquee.clearSelection}
-            title="退出多选 (Esc)"
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+        <SelectionActionBar
+          selectedCount={marquee.selectedCount}
+          unitLabel="部"
+          onSelectAll={marquee.selectAll}
+          onInvertSelection={marquee.invertSelection}
+          onClear={marquee.clearSelection}
+          actions={[
+            {
+              id: "category",
+              label: "书架分类",
+              icon: <Tag className="h-3.5 w-3.5" />,
+              onClick: () =>
+                setBatchCategoryWorkIds(Array.from(marquee.selectedIds)),
+            },
+            {
+              id: "personal_list",
+              label: "加入清单",
+              icon: <ListPlus className="h-3.5 w-3.5" />,
+              onClick: () =>
+                setBatchListWorkIds(Array.from(marquee.selectedIds)),
+            },
+          ]}
+          menus={[
+            {
+              id: "read_state",
+              label: "阅读状态",
+              icon: <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />,
+              options: [
+                {
+                  id: "mark_read",
+                  label: "全部标为已读",
+                  icon: <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />,
+                  onClick: () => {
+                    const ids = Array.from(marquee.selectedIds);
+                    void batchWorks({
+                      work_ids: ids,
+                      action: "set_read_state",
+                      is_read: true,
+                    })
+                      .then(() => {
+                        onNotify(`已将 ${ids.length} 部全部标为已读`);
+                        marquee.clearSelection();
+                        void loadData();
+                      })
+                      .catch(() => {});
+                  },
+                },
+                {
+                  id: "mark_unread",
+                  label: "全部标为未读",
+                  icon: <Circle className="h-3.5 w-3.5" />,
+                  onClick: () => {
+                    const ids = Array.from(marquee.selectedIds);
+                    void batchWorks({
+                      work_ids: ids,
+                      action: "set_read_state",
+                      is_read: false,
+                    })
+                      .then(() => {
+                        onNotify(`已将 ${ids.length} 部全部标为未读`);
+                        marquee.clearSelection();
+                        void loadData();
+                      })
+                      .catch(() => {});
+                  },
+                },
+              ],
+            },
+          ]}
+          dangerAction={{
+            label: "回收站",
+            icon: <Trash2 className="h-3.5 w-3.5" />,
+            onClick: () =>
+              setBatchTrashingWorkIds(Array.from(marquee.selectedIds)),
+          }}
+        />
       )}
 
       {/* 批量设置分类弹窗 */}
@@ -1990,26 +2004,6 @@ export function LibraryView({
               );
           }}
           onCancel={() => setRenamingCategory(null)}
-        />
-      )}
-
-      {/* 编辑作者显示名弹窗 */}
-      {translatingWork && (
-        <PromptDialog
-          title="编辑显示名"
-          placeholder="输入中文显示名（留空则回退原目录名）"
-          initialValue={translatingWork.translated_title ?? ""}
-          hint={`原名：${translatingWork.original_title}（不动原始磁盘文件夹名）`}
-          onSubmit={(val) => {
-            const target = translatingWork;
-            setTranslatingWork(null);
-            void patchWork(target.id, { translated_title: val })
-              .then(() => void loadData())
-              .catch((err) =>
-                onNotify(err instanceof Error ? err.message : "保存失败"),
-              );
-          }}
-          onCancel={() => setTranslatingWork(null)}
         />
       )}
 

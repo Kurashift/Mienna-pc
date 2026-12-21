@@ -375,6 +375,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(ops::rename_chapter_handler),
         )
         .route("/ops/chapters/{id}/trash", post(ops::trash_chapter_handler))
+        .route(
+            "/chapters/{id}/pages/delete",
+            post(reader::delete_chapter_pages_handler),
+        )
         .route("/ops/duplicates", get(ops::find_duplicates_handler))
         .route("/ops/duplicates/merge", post(ops::merge_duplicates_handler))
         .route("/ops/journal", get(ops::list_journal_handler))

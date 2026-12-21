@@ -1,21 +1,19 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type DragEvent as ReactDragEvent,
 } from "react";
 import {
-  Archive,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
   Check,
   CheckCheck,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Circle,
   Download,
   Edit3,
@@ -30,8 +28,6 @@ import {
   ListPlus,
   MoreVertical,
   Play,
-  Plus,
-  RefreshCw,
   RotateCcw,
   Search,
   SlidersHorizontal,
@@ -39,31 +35,22 @@ import {
   Tag,
   Trash2,
   Upload,
-  X,
 } from "lucide-react";
 import {
-  addWorkTag,
   batchChapters,
   chapterCoverUrl,
-  fetchCollections,
   fetchPersonalLists,
-  fetchTags,
   fetchWorkDetail,
   fetchWorks,
   getLibrarySourceMode,
   isPhonePeerConfigured,
   moveChaptersToWork,
-  packChapterCbz,
   patchChapter,
   patchWork,
   pullChapterFromPhone,
   pushChapterToPhone,
-  removeWorkTag,
-  renameChapterOnDisk,
   renameWorkOnDisk,
   reorderWorkChapters,
-  reparseWorkMetadata,
-  resetChapterCover,
   resetWorkChapterOrder,
   resetWorkCover,
   revealInExplorer,
@@ -81,13 +68,11 @@ import {
   type ChapterDisplayMode,
   type ChapterItem,
   type ChapterSortMode,
-  type CollectionItem,
   type MarkFilterMode,
   type PersonalListSummary,
   type RandomPickRequest,
   type SortDirection,
   type TagItem,
-  type TagNamespace,
   type WorkDetailResponse,
   type WorkSummary,
 } from "../api/client";
@@ -106,6 +91,7 @@ import { MarqueeOverlay, useMarqueeSelection } from "./MarqueeSelection";
 import { DiceIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import { getPersonalListColor, getPersonalListIcon } from "./personalListTheme";
+import { SelectionActionBar } from "./SelectionActionBar";
 
 type ChapterViewMode = "grid" | "list";
 type ChapterReadFilter = "all" | "unread" | "read";
@@ -125,20 +111,12 @@ interface WorkDetailViewProps {
     randomScope?: RandomPickRequest,
   ) => void;
   onRandomPick: (scope: RandomPickRequest) => void;
-  onFilterByTag: (tag: TagItem) => void;
+  onFilterByTag?: (tag: TagItem) => void;
   onNotify: (msg: string) => void;
   refreshSignal: number;
 }
 
 const CHAPTER_VIEW_KEY = "mienna.detail.chapterView";
-
-const NAMESPACE_LABELS: Record<TagNamespace, string> = {
-  artist: "画师",
-  circle: "社团",
-  parody: "原作",
-  genre: "类型",
-  custom: "自定义",
-};
 
 const DISPLAY_MODE_OPTIONS: Array<{ id: ChapterDisplayMode; label: string }> = [
   { id: "translated_only", label: "仅译名" },
@@ -189,13 +167,11 @@ export function WorkDetailView({
   onBack,
   onOpenReader,
   onRandomPick,
-  onFilterByTag,
   onNotify,
   refreshSignal,
 }: WorkDetailViewProps) {
   const [detail, setDetail] = useState<WorkDetailResponse | null>(null);
   const [transferBusy, setTransferBusy] = useState(false);
-  const [collections, setCollections] = useState<CollectionItem[]>([]);
   const [allPersonalLists, setAllPersonalLists] = useState<
     PersonalListSummary[]
   >([]);
@@ -209,18 +185,6 @@ export function WorkDetailView({
   );
   const [readFilter, setReadFilter] = useState<ChapterReadFilter>("all");
   const [prefsOpen, setPrefsOpen] = useState(false);
-  const [metaExpanded, setMetaExpanded] = useState(false);
-
-  // 译名编辑
-  const [editingTitle, setEditingTitle] = useState(false);
-  const [titleDraft, setTitleDraft] = useState("");
-
-  // 标签添加与自动补全
-  const [tagNs, setTagNs] = useState<TagNamespace>("custom");
-  const [tagNsOpen, setTagNsOpen] = useState(false);
-  const [tagInput, setTagInput] = useState("");
-  const [tagSuggestions, setTagSuggestions] = useState<TagItem[]>([]);
-  const tagNsMenuRef = useRef<HTMLDivElement>(null);
 
   // 各种弹窗与右键菜单
   const [moreMenuPos, setMoreMenuPos] = useState<{
@@ -235,7 +199,6 @@ export function WorkDetailView({
   const [promptAction, setPromptAction] = useState<
     | { kind: "rename_work"; initial: string }
     | { kind: "translate_chapter"; chapter: ChapterItem }
-    | { kind: "rename_chapter"; chapter: ChapterItem }
     | null
   >(null);
   const [confirmTrash, setConfirmTrash] = useState<
@@ -266,11 +229,11 @@ export function WorkDetailView({
     { kind: "work"; id: number } | { kind: "chapter"; id: number } | null
   >(null);
   const workCoverInputRef = useRef<HTMLInputElement>(null);
-  const chapterCoverInputRef = useRef<HTMLInputElement>(null);
-  const pendingUploadChapterIdRef = useRef<number | null>(null);
 
   const chapterScrollRef = useRef<HTMLDivElement>(null);
   const prefsPopoverRef = useRef<HTMLDivElement>(null);
+  const flipRectsRef = useRef<Map<number, DOMRect>>(new Map());
+  const prevOrderSigRef = useRef<string>("");
 
   useEffect(() => {
     setScopeFilter(initialScopeFromMark(initialMarkFilter));
@@ -294,23 +257,6 @@ export function WorkDetailView({
     };
   }, [prefsOpen]);
 
-  useEffect(() => {
-    if (!tagNsOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if (tagNsMenuRef.current?.contains(e.target as Node)) return;
-      setTagNsOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setTagNsOpen(false);
-    };
-    window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-    };
-  }, [tagNsOpen]);
-
   const updateChapterView = (next: ChapterViewMode) => {
     setChapterView(next);
     try {
@@ -324,13 +270,11 @@ export function WorkDetailView({
     setLoading(true);
     setError(null);
     try {
-      const [data, cols, pls] = await Promise.all([
+      const [data, pls] = await Promise.all([
         fetchWorkDetail(workId),
-        fetchCollections(),
         fetchPersonalLists().catch(() => [] as PersonalListSummary[]),
       ]);
       setDetail(data);
-      setCollections(cols);
       setAllPersonalLists(pls);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -387,20 +331,6 @@ export function WorkDetailView({
       window.removeEventListener("mienna:cover-drop-file", onDropFile);
     };
   }, [workId, load, onNotify]);
-
-  useEffect(() => {
-    const q = tagInput.trim();
-    if (!q) {
-      setTagSuggestions([]);
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      void fetchTags(q, tagNs)
-        .then(setTagSuggestions)
-        .catch(() => {});
-    }, 150);
-    return () => window.clearTimeout(timer);
-  }, [tagInput, tagNs]);
 
   const displayedChapters = useMemo(() => {
     if (!detail) return [];
@@ -534,34 +464,71 @@ export function WorkDetailView({
     return out.length === displayedChapters.length ? out : displayedChapters;
   }, [gestures.reorderState, displayedChapters, chapterMap]);
 
-  const handleSaveTranslatedTitle = async () => {
-    if (!detail) return;
-    const updated = await patchWork(detail.work.id, {
-      translated_title: titleDraft,
+  const renderedOrderSig = useMemo(
+    () => `${chapterView}:${renderedChapters.map((c) => c.id).join(",")}`,
+    [chapterView, renderedChapters],
+  );
+
+  // FLIP 卡片位移动效：拖拽换位/松手时让周围篇目卡片顺滑滑开让位，告别生硬瞬移
+  useLayoutEffect(() => {
+    const container = chapterScrollRef.current;
+    if (!container) return;
+    const nodes = container.querySelectorAll<HTMLElement>("[data-chapter-card-id]");
+    const nextRects = new Map<number, DOMRect>();
+    const prevRects = flipRectsRef.current;
+    const orderChanged =
+      prevOrderSigRef.current !== "" &&
+      prevOrderSigRef.current !== renderedOrderSig;
+    const draggedId = gestures.reorderState?.draggedId ?? null;
+    const animatedNodes: HTMLElement[] = [];
+
+    nodes.forEach((node) => {
+      const cid = Number(node.dataset.chapterCardId);
+      if (!Number.isFinite(cid)) return;
+      // 读取纯布局位置（先暂时移除正在进行的 FLIP transform 以免叠加误差）
+      const hadTransform = node.style.transform;
+      if (hadTransform) {
+        node.style.transition = "none";
+        node.style.transform = "";
+      }
+      const rect = node.getBoundingClientRect();
+      nextRects.set(cid, rect);
+
+      if (orderChanged && cid !== draggedId) {
+        const prev = prevRects.get(cid);
+        if (prev) {
+          const dx = prev.left - rect.left;
+          const dy = prev.top - rect.top;
+          if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
+            node.style.transition = "none";
+            node.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+            animatedNodes.push(node);
+          }
+        }
+      }
     });
-    setDetail(updated);
-    setEditingTitle(false);
-  };
 
-  const handleAddTag = async (nameOverride?: string) => {
-    if (!detail) return;
-    const name = (nameOverride ?? tagInput).trim();
-    if (!name) return;
-    try {
-      await addWorkTag(detail.work.id, tagNs, name);
-      setTagInput("");
-      setTagSuggestions([]);
-      void load();
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : "添加标签失败");
+    flipRectsRef.current = nextRects;
+    prevOrderSigRef.current = renderedOrderSig;
+
+    if (animatedNodes.length > 0) {
+      // 强制浏览器提交初始位移帧，随后平滑过渡到新槽位
+      void container.offsetHeight;
+      const raf = window.requestAnimationFrame(() => {
+        for (const el of animatedNodes) {
+          el.style.transition = "transform 220ms cubic-bezier(0.22, 1, 0.36, 1)";
+          el.style.transform = "translate3d(0, 0, 0)";
+          const onEnd = () => {
+            el.style.transition = "";
+            el.style.transform = "";
+            el.removeEventListener("transitionend", onEnd);
+          };
+          el.addEventListener("transitionend", onEnd);
+        }
+      });
+      return () => window.cancelAnimationFrame(raf);
     }
-  };
-
-  const handleRemoveTag = async (tagId: number) => {
-    if (!detail) return;
-    await removeWorkTag(detail.work.id, tagId);
-    void load();
-  };
+  }, [renderedOrderSig, gestures.reorderState?.draggedId]);
 
   const handlePatchChapterPrefs = async (patch: {
     chapter_sort_mode?: ChapterSortMode;
@@ -735,7 +702,6 @@ export function WorkDetailView({
   const {
     work,
     chapters,
-    tags,
     collection_ids,
     work_personal_lists,
     root_path,
@@ -851,6 +817,7 @@ export function WorkDetailView({
     );
   };
 
+  // 右上角 ⋮ 仅保留 4 项全局低频操作；封面更换/还原直接留在左侧主封面交互上
   const moreMenuEntries: ContextMenuEntry[] = [
     {
       type: "item",
@@ -861,46 +828,6 @@ export function WorkDetailView({
         void setWorkReadState(work.id, !isFinished)
           .then(setDetail)
           .catch(() => {});
-      },
-    },
-    {
-      type: "item",
-      id: "upload_cover",
-      label: "更换作品封面…",
-      icon: ImageIcon,
-      onSelect: () => workCoverInputRef.current?.click(),
-    },
-    {
-      type: "item",
-      id: "reset_cover",
-      label: "还原默认封面",
-      icon: RotateCcw,
-      onSelect: () => {
-        void resetWorkCover(work.id)
-          .then(() => {
-            onNotify("已还原默认封面");
-            void load();
-          })
-          .catch((err) =>
-            onNotify(err instanceof Error ? err.message : "还原失败"),
-          );
-      },
-    },
-    { type: "divider", id: "d0" },
-    {
-      type: "item",
-      id: "reparse",
-      label: "重新解析元数据",
-      icon: RefreshCw,
-      onSelect: () => {
-        void reparseWorkMetadata(work.id)
-          .then((u) => {
-            setDetail(u);
-            onNotify("已重新解析元数据");
-          })
-          .catch((err) =>
-            onNotify(err instanceof Error ? err.message : "重解析失败"),
-          );
       },
     },
     {
@@ -937,27 +864,10 @@ export function WorkDetailView({
     },
   ];
 
+  // 精简篇目右键菜单：仅保留核心高频操作（点击即阅读、拖图/阅读器内右键可改封面）
   const buildChapterMenuEntries = (ch: ChapterItem): ContextMenuEntry[] => {
     const chFullPath = joinWinPath(root_path, ch.rel_path);
-    const entries: ContextMenuEntry[] = [
-      {
-        type: "item",
-        id: "open",
-        label: ch.read_page > 0 && !ch.is_read ? "继续阅读" : "开始阅读",
-        icon: Play,
-        onSelect: () =>
-          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
-            anchor_work_id: work.id,
-          }),
-      },
-      {
-        type: "item",
-        id: "open_start",
-        label: "从第 1 页重读",
-        icon: Play,
-        onSelect: () => onOpenReader(ch.id, 0, { anchor_work_id: work.id }),
-      },
-      { type: "divider", id: "d1" },
+    return [
       {
         type: "item",
         id: "good_doujin",
@@ -998,40 +908,7 @@ export function WorkDetailView({
             .catch(() => {});
         },
       },
-      { type: "divider", id: "d2" },
-      {
-        type: "item",
-        id: "set_work_cover",
-        label: "设为作品主封面",
-        icon: Star,
-        onSelect: () => handleSetWorkCoverFromChapter(ch.id),
-      },
-      {
-        type: "item",
-        id: "upload_ch_cover",
-        label: "更换篇目封面…",
-        icon: ImageIcon,
-        onSelect: () => {
-          pendingUploadChapterIdRef.current = ch.id;
-          chapterCoverInputRef.current?.click();
-        },
-      },
-      {
-        type: "item",
-        id: "reset_ch_cover",
-        label: "还原默认封面",
-        icon: RotateCcw,
-        onSelect: () => {
-          void resetChapterCover(ch.id)
-            .then(() => {
-              onNotify("已还原篇目默认封面");
-              void load();
-            })
-            .catch((err) =>
-              onNotify(err instanceof Error ? err.message : "还原失败"),
-            );
-        },
-      },
+      { type: "divider", id: "d1" },
       {
         type: "item",
         id: "translate",
@@ -1042,34 +919,11 @@ export function WorkDetailView({
       },
       {
         type: "item",
-        id: "rename",
-        label: "磁盘重命名",
-        icon: Edit3,
-        onSelect: () =>
-          setPromptAction({ kind: "rename_chapter", chapter: ch }),
+        id: "set_work_cover",
+        label: "设为作品主封面",
+        icon: Star,
+        onSelect: () => handleSetWorkCoverFromChapter(ch.id),
       },
-    ];
-
-    if (ch.source_type === "dir") {
-      entries.push({
-        type: "item",
-        id: "pack_cbz",
-        label: "无损打包为 CBZ",
-        icon: Archive,
-        onSelect: () => {
-          void packChapterCbz(ch.id)
-            .then((res) => {
-              onNotify(`已打包为 ${res.new_rel_path}（原目录已进回收站）`);
-              void load();
-            })
-            .catch((err) =>
-              onNotify(err instanceof Error ? err.message : "打包 CBZ 失败"),
-            );
-        },
-      });
-    }
-
-    entries.push(
       {
         type: "item",
         id: "move",
@@ -1087,7 +941,7 @@ export function WorkDetailView({
             onNotify(err instanceof Error ? err.message : "无法打开文件夹"),
           ),
       },
-      { type: "divider", id: "d3" },
+      { type: "divider", id: "d2" },
       {
         type: "item",
         id: "trash",
@@ -1097,9 +951,7 @@ export function WorkDetailView({
         onSelect: () =>
           setConfirmTrash({ kind: "chapter", chapter: ch, path: chFullPath }),
       },
-    );
-
-    return entries;
+    ];
   };
 
   const draggedChapter = gestures.reorderState
@@ -1124,7 +976,7 @@ export function WorkDetailView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* 隐藏文件选择器：封面直接替换 */}
+      {/* 隐藏文件选择器：主封面直接替换 */}
       <input
         ref={workCoverInputRef}
         type="file"
@@ -1134,18 +986,6 @@ export function WorkDetailView({
           const f = e.target.files?.[0];
           e.target.value = "";
           if (f) void handleUploadWorkCoverFile(f);
-        }}
-      />
-      <input
-        ref={chapterCoverInputRef}
-        type="file"
-        accept="image/*"
-        className="hidden"
-        onChange={(e) => {
-          const f = e.target.files?.[0];
-          const cid = pendingUploadChapterIdRef.current;
-          e.target.value = "";
-          if (f && cid !== null) void handleUploadChapterCoverFile(cid, f);
         }}
       />
 
@@ -1569,57 +1409,12 @@ export function WorkDetailView({
 
               <div className="flex min-w-0 flex-1 flex-col gap-3">
                 <div className="flex flex-col gap-1.5">
-                  {editingTitle ? (
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="text"
-                        value={titleDraft}
-                        onChange={(e) => setTitleDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter")
-                            void handleSaveTranslatedTitle();
-                          if (e.key === "Escape") setEditingTitle(false);
-                        }}
-                        placeholder="输入中文译名（留空则回退原名）"
-                        autoFocus
-                        className="h-8 min-w-0 flex-1 rounded-xl bg-surface-container-high px-3 text-xs text-on-surface focus:outline-none"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleSaveTranslatedTitle()}
-                        className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-primary text-on-primary"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditingTitle(false)}
-                        className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="flex items-start justify-between gap-1.5">
-                      <h1 className="min-w-0 break-words text-base leading-snug font-semibold text-on-surface select-text">
-                        {work.display_title}
-                      </h1>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTitleDraft(work.translated_title ?? "");
-                          setEditingTitle(true);
-                        }}
-                        title="编辑中文译名"
-                        className="mt-0.5 shrink-0 cursor-pointer rounded-full p-1 text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
-                      >
-                        <Edit3 className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  )}
+                  <h1 className="min-w-0 break-words text-base leading-snug font-semibold text-on-surface select-text">
+                    {work.display_title}
+                  </h1>
 
-                  {work.translated_title &&
-                    work.translated_title !== work.original_title && (
+                  {work.is_single_chapter &&
+                    work.display_title !== work.original_title && (
                       <p className="break-words text-xs text-on-surface-variant select-text">
                         {work.original_title}
                       </p>
@@ -1789,162 +1584,6 @@ export function WorkDetailView({
                 </div>
               </div>
             </div>
-
-            {/* 折叠标签与分类区块 */}
-            <div className="border-t border-outline-variant/35 pt-3">
-              <button
-                type="button"
-                onClick={() => setMetaExpanded((v) => !v)}
-                className="flex w-full cursor-pointer items-center justify-between rounded-xl px-2 py-1.5 text-xs text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
-              >
-                <span className="flex items-center gap-1.5 font-medium">
-                  <Tag className="h-3.5 w-3.5" />
-                  标签与分类{tags.length > 0 ? ` (${tags.length})` : ""}
-                </span>
-                {metaExpanded ? (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronRight className="h-3.5 w-3.5" />
-                )}
-              </button>
-
-              {metaExpanded && (
-                <div className="mt-2 flex flex-col gap-2.5 rounded-xl border border-outline-variant/40 bg-surface-container-low p-3">
-                  {tags.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5">
-                      {tags.map((tag) => (
-                        <span
-                          key={tag.id}
-                          className="inline-flex items-center gap-1 rounded-full bg-surface-container-high px-2.5 py-0.5 text-[11px]"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => onFilterByTag(tag)}
-                            className="flex cursor-pointer items-center gap-1 text-on-surface hover:text-primary"
-                          >
-                            <span className="text-[10px] text-on-surface-variant">
-                              {NAMESPACE_LABELS[tag.namespace]}
-                            </span>
-                            <span>{tag.name}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleRemoveTag(tag.id)}
-                            className="cursor-pointer text-on-surface-variant/60 hover:text-error"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  )}
-
-                  <div className="relative flex items-center gap-1.5">
-                    {/* 自定义 M3 命名空间下拉（替代原生 Windows <select>） */}
-                    <div ref={tagNsMenuRef} className="relative shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setTagNsOpen((v) => !v)}
-                        className="flex h-7 cursor-pointer items-center gap-1 whitespace-nowrap rounded-full bg-surface-container-high px-2.5 text-[11px] font-medium text-on-surface transition-colors hover:bg-surface-container-highest"
-                      >
-                        <span>{NAMESPACE_LABELS[tagNs]}</span>
-                        <ChevronDown className="h-3 w-3 opacity-70" />
-                      </button>
-
-                      {tagNsOpen && (
-                        <div className="absolute top-8 left-0 z-30 min-w-24 overflow-hidden rounded-xl border border-outline-variant/50 bg-surface-container-high p-1 shadow-xl">
-                          {(Object.keys(NAMESPACE_LABELS) as TagNamespace[]).map(
-                            (ns) => {
-                              const active = tagNs === ns;
-                              return (
-                                <button
-                                  key={ns}
-                                  type="button"
-                                  onClick={() => {
-                                    setTagNs(ns);
-                                    setTagNsOpen(false);
-                                  }}
-                                  className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] transition-colors ${
-                                    active
-                                      ? "bg-secondary-container font-medium text-on-secondary-container"
-                                      : "text-on-surface hover:bg-surface-container-highest"
-                                  }`}
-                                >
-                                  <span>{NAMESPACE_LABELS[ns]}</span>
-                                  {active && <Check className="h-3 w-3" />}
-                                </button>
-                              );
-                            },
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    <input
-                      type="text"
-                      value={tagInput}
-                      onChange={(e) => setTagInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          void handleAddTag();
-                        }
-                      }}
-                      placeholder="添加标签"
-                      className="h-7 min-w-0 flex-1 rounded-full bg-surface-container-high px-2.5 text-[11px] text-on-surface placeholder:text-on-surface-variant/60 focus:bg-surface-container-highest focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void handleAddTag()}
-                      title="添加标签"
-                      className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface transition-colors hover:bg-surface-container-highest"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                    </button>
-
-                    {tagSuggestions.length > 0 && (
-                      <div className="absolute top-9 left-0 z-20 flex max-h-36 w-full flex-col overflow-y-auto rounded-xl border border-outline-variant/60 bg-surface-container-high p-1 shadow-xl">
-                        {tagSuggestions.map((s) => (
-                          <button
-                            key={s.id}
-                            type="button"
-                            onClick={() => void handleAddTag(s.name)}
-                            className="flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs text-on-surface hover:bg-surface-container-highest"
-                          >
-                            <span>{s.name}</span>
-                            <span className="text-[10px] text-on-surface-variant">
-                              {s.work_count}
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {collections.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5 border-t border-outline-variant/35 pt-2">
-                      {collections
-                        .filter((col) => collection_ids.includes(col.id))
-                        .map((col) => (
-                          <span
-                            key={col.id}
-                            className="rounded-full bg-secondary-container px-2.5 py-0.5 text-[11px] font-medium text-on-secondary-container"
-                          >
-                            {col.name}
-                          </span>
-                        ))}
-                      <button
-                        type="button"
-                        onClick={() => setCategoryPickerOpen(true)}
-                        className="cursor-pointer rounded-full bg-surface-container-high px-2.5 py-0.5 text-[11px] text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
-                      >
-                        编辑分类
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
           </div>
         </aside>
 
@@ -2044,9 +1683,9 @@ export function WorkDetailView({
                         chapter: ch,
                       });
                     }}
-                    className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
+                    className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow] duration-150 select-none will-change-transform ${
                       isDragged
-                        ? "scale-[0.97] opacity-35 ring-2 ring-primary/60"
+                        ? "rounded-lg border-2 border-dashed border-primary/55 bg-primary/8 opacity-40"
                         : isSelected
                           ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
                           : isChCoverHover
@@ -2250,8 +1889,10 @@ export function WorkDetailView({
                         chapter: ch,
                       });
                     }}
-                    className={`relative shrink-0 overflow-hidden select-none ${
-                      isDragged ? "opacity-40" : ""
+                    className={`relative shrink-0 overflow-hidden transition-opacity duration-150 select-none will-change-transform ${
+                      isDragged
+                        ? "border-y border-dashed border-primary/60 bg-primary/10 opacity-40"
+                        : ""
                     }`}
                   >
                     {swipe && swipe.dx !== 0 && (
@@ -2428,21 +2069,22 @@ export function WorkDetailView({
       {/* 框选矩形遮罩 */}
       <MarqueeOverlay rect={marquee.marqueeRect} />
 
-      {/* 拖拽浮起预览卡 */}
+      {/* 拖拽浮起预览卡（按真实抓点精准起手，零跳变 + 悬浮抬升/吸附主封面动效） */}
       {gestures.reorderState && draggedChapter && (
-        <div
-          aria-hidden="true"
-          className={`pointer-events-none fixed z-50 w-32 overflow-hidden rounded-xl bg-surface-container-high p-1.5 shadow-2xl ring-2 transition-transform ${
-            gestures.reorderState.hoveringWorkCover
-              ? "scale-105 ring-primary"
-              : "scale-100 ring-primary/80"
-          }`}
-          style={{
-            left: `${gestures.reorderState.pointerX - 64}px`,
-            top: `${gestures.reorderState.pointerY - 88}px`,
-          }}
-        >
-          <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg">
+        chapterView === "list" ? (
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none fixed z-50 flex items-center gap-3 overflow-hidden rounded-xl border border-primary/65 bg-surface-container-high/96 px-3 py-2 shadow-2xl backdrop-blur-md transition-transform duration-150 ease-out ${
+              gestures.reorderState.hoveringWorkCover
+                ? "scale-90 ring-2 ring-primary"
+                : "scale-[1.03] rotate-[0.6deg]"
+            }`}
+            style={{
+              width: `${Math.min(Math.max(gestures.reorderState.cardWidth * 0.45, 220), 320)}px`,
+              left: `${gestures.reorderState.pointerX - Math.min(gestures.reorderState.offsetX, 140)}px`,
+              top: `${gestures.reorderState.pointerY - Math.min(gestures.reorderState.offsetY, 28)}px`,
+            }}
+          >
             <CoverImage
               src={chapterCoverUrl(
                 draggedChapter.id,
@@ -2450,18 +2092,54 @@ export function WorkDetailView({
               )}
               alt={draggedChapter.display_title}
               eager
-              className="h-full w-full"
+              className="h-12 w-9 shrink-0 rounded"
             />
-            {gestures.reorderState.hoveringWorkCover && (
-              <div className="absolute inset-x-0 bottom-0 bg-primary px-1.5 py-1 text-center text-[10px] font-semibold text-on-primary">
-                设为主封面
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-xs font-semibold text-on-surface">
+                {draggedChapter.display_title}
               </div>
-            )}
+              {gestures.reorderState.hoveringWorkCover && (
+                <div className="mt-0.5 text-[11px] font-medium text-primary">
+                  松手设为作品主封面
+                </div>
+              )}
+            </div>
           </div>
-          <div className="mt-1 truncate px-0.5 text-[10px] font-medium text-on-surface">
-            {draggedChapter.display_title}
+        ) : (
+          <div
+            aria-hidden="true"
+            className={`pointer-events-none fixed z-50 overflow-hidden rounded-xl bg-surface-container-high/96 p-1.5 shadow-2xl ring-2 backdrop-blur-sm transition-transform duration-150 ease-out ${
+              gestures.reorderState.hoveringWorkCover
+                ? "scale-[0.76] ring-primary"
+                : "scale-[1.04] rotate-[1.2deg] ring-primary/80"
+            }`}
+            style={{
+              width: `${Math.min(Math.max(gestures.reorderState.cardWidth, 128), 210)}px`,
+              left: `${gestures.reorderState.pointerX - gestures.reorderState.offsetX}px`,
+              top: `${gestures.reorderState.pointerY - gestures.reorderState.offsetY}px`,
+            }}
+          >
+            <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg">
+              <CoverImage
+                src={chapterCoverUrl(
+                  draggedChapter.id,
+                  draggedChapter.cover_version,
+                )}
+                alt={draggedChapter.display_title}
+                eager
+                className="h-full w-full"
+              />
+              {gestures.reorderState.hoveringWorkCover && (
+                <div className="absolute inset-x-0 bottom-0 bg-primary px-1.5 py-1 text-center text-[11px] font-semibold text-on-primary">
+                  松手设为主封面
+                </div>
+              )}
+            </div>
+            <div className="mt-1 truncate px-0.5 text-[11px] font-medium text-on-surface">
+              {draggedChapter.display_title}
+            </div>
           </div>
-        </div>
+        )
       )}
 
       {/* Ctrl+滚轮 密度缩放轻提示 */}
@@ -2473,188 +2151,150 @@ export function WorkDetailView({
 
       {/* 多选底部悬浮批量操作条 */}
       {marquee.selectionMode && (
-        <div
-          data-no-marquee="true"
-          className="fixed bottom-5 left-1/2 z-40 flex max-w-[94vw] -translate-x-1/2 flex-wrap items-center gap-1.5 rounded-full border border-outline-variant/60 bg-surface-container-high/96 px-3 py-2 text-xs shadow-2xl backdrop-blur-md"
-        >
-          <span className="px-2 font-mono font-semibold text-primary">
-            已选 {marquee.selectedCount} 篇
-          </span>
-          <button
-            type="button"
-            onClick={marquee.selectAll}
-            className="cursor-pointer rounded-full px-2.5 py-1 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-          >
-            全选
-          </button>
-          <button
-            type="button"
-            onClick={marquee.invertSelection}
-            className="cursor-pointer rounded-full px-2.5 py-1 text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-          >
-            反选
-          </button>
-
-          <div className="mx-0.5 h-4 w-px bg-outline-variant/50" />
-
-          <button
-            type="button"
-            onClick={() => {
-              const ids = Array.from(marquee.selectedIds);
-              void batchChapters({
-                chapter_ids: ids,
-                action: "set_good_doujin",
-                active: !allSelectedGoodDoujin,
-              })
-                .then(() => {
-                  onNotify(
-                    allSelectedGoodDoujin
-                      ? `已将 ${ids.length} 篇移出好本子`
-                      : `已将 ${ids.length} 篇加入好本子`,
-                  );
-                  marquee.clearSelection();
-                  void load();
+        <SelectionActionBar
+          selectedCount={marquee.selectedCount}
+          unitLabel="篇"
+          onSelectAll={marquee.selectAll}
+          onInvertSelection={marquee.invertSelection}
+          onClear={marquee.clearSelection}
+          actions={[
+            {
+              id: "good_doujin",
+              label: allSelectedGoodDoujin ? "移出好本子" : "好本子",
+              tone: "good_doujin",
+              icon: (
+                <Heart
+                  className="h-3.5 w-3.5"
+                  fill={allSelectedGoodDoujin ? "none" : "currentColor"}
+                />
+              ),
+              onClick: () => {
+                const ids = Array.from(marquee.selectedIds);
+                void batchChapters({
+                  chapter_ids: ids,
+                  action: "set_good_doujin",
+                  active: !allSelectedGoodDoujin,
                 })
-                .catch(() => {});
-            }}
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-good-doujin hover:bg-surface-container-highest"
-          >
-            <Heart
-              className="h-3.5 w-3.5"
-              fill={allSelectedGoodDoujin ? "none" : "currentColor"}
-            />
-            {allSelectedGoodDoujin ? "移出好本子" : "好本子"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setListPickerTarget({
-                kind: "batch_chapters",
-                chapterIds: Array.from(marquee.selectedIds),
-                title: `已选 ${marquee.selectedCount} 篇`,
-              })
-            }
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-          >
-            <ListPlus className="h-3.5 w-3.5" />
-            加入清单
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const ids = Array.from(marquee.selectedIds);
-              void batchChapters({
-                chapter_ids: ids,
-                action: "set_read_state",
-                is_read: true,
-              })
-                .then(() => {
-                  onNotify(`已将 ${ids.length} 篇标为已读`);
-                  marquee.clearSelection();
-                  void load();
-                })
-                .catch(() => {});
-            }}
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-          >
-            <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />
-            已读
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              const ids = Array.from(marquee.selectedIds);
-              void batchChapters({
-                chapter_ids: ids,
-                action: "set_read_state",
-                is_read: false,
-              })
-                .then(() => {
-                  onNotify(`已将 ${ids.length} 篇标为未读`);
-                  marquee.clearSelection();
-                  void load();
-                })
-                .catch(() => {});
-            }}
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-          >
-            <Circle className="h-3.5 w-3.5" />
-            未读
-          </button>
-
-          <button
-            type="button"
-            title="将所选位置之前的全部篇目标为已读"
-            onClick={() => {
-              let maxIdx = -1;
-              displayedChapters.forEach((c, i) => {
-                if (marquee.selectedIds.has(c.id)) maxIdx = i;
-              });
-              if (maxIdx <= 0) {
-                onNotify("前面没有其他篇目");
-                return;
-              }
-              const prevIds = displayedChapters
-                .slice(0, maxIdx)
-                .map((c) => c.id);
-              void batchChapters({
-                chapter_ids: prevIds,
-                action: "set_read_state",
-                is_read: true,
-              })
-                .then(() => {
-                  onNotify(`已将此前 ${prevIds.length} 篇标为已读`);
-                  marquee.clearSelection();
-                  void load();
-                })
-                .catch(() => {});
-            }}
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-          >
-            <CheckCheck className="h-3.5 w-3.5" />
-            此前已读
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              void openMoveDialog(
-                Array.from(marquee.selectedIds),
-                `已选 ${marquee.selectedCount} 篇`,
-              )
-            }
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-on-surface hover:bg-surface-container-highest"
-          >
-            <FolderInput className="h-3.5 w-3.5" />
-            移动
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
+                  .then(() => {
+                    onNotify(
+                      allSelectedGoodDoujin
+                        ? `已将 ${ids.length} 篇移出好本子`
+                        : `已将 ${ids.length} 篇加入好本子`,
+                    );
+                    marquee.clearSelection();
+                    void load();
+                  })
+                  .catch(() => {});
+              },
+            },
+            {
+              id: "personal_list",
+              label: "加入清单",
+              icon: <ListPlus className="h-3.5 w-3.5" />,
+              onClick: () =>
+                setListPickerTarget({
+                  kind: "batch_chapters",
+                  chapterIds: Array.from(marquee.selectedIds),
+                  title: `已选 ${marquee.selectedCount} 篇`,
+                }),
+            },
+            {
+              id: "move",
+              label: "移动",
+              icon: <FolderInput className="h-3.5 w-3.5" />,
+              onClick: () =>
+                void openMoveDialog(
+                  Array.from(marquee.selectedIds),
+                  `已选 ${marquee.selectedCount} 篇`,
+                ),
+            },
+          ]}
+          menus={[
+            {
+              id: "read_state",
+              label: "阅读状态",
+              icon: <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />,
+              options: [
+                {
+                  id: "mark_read",
+                  label: "标为已读",
+                  icon: <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />,
+                  onClick: () => {
+                    const ids = Array.from(marquee.selectedIds);
+                    void batchChapters({
+                      chapter_ids: ids,
+                      action: "set_read_state",
+                      is_read: true,
+                    })
+                      .then(() => {
+                        onNotify(`已将 ${ids.length} 篇标为已读`);
+                        marquee.clearSelection();
+                        void load();
+                      })
+                      .catch(() => {});
+                  },
+                },
+                {
+                  id: "mark_unread",
+                  label: "标为未读",
+                  icon: <Circle className="h-3.5 w-3.5" />,
+                  onClick: () => {
+                    const ids = Array.from(marquee.selectedIds);
+                    void batchChapters({
+                      chapter_ids: ids,
+                      action: "set_read_state",
+                      is_read: false,
+                    })
+                      .then(() => {
+                        onNotify(`已将 ${ids.length} 篇标为未读`);
+                        marquee.clearSelection();
+                        void load();
+                      })
+                      .catch(() => {});
+                  },
+                },
+                {
+                  id: "mark_prev_read",
+                  label: "此前全部标为已读",
+                  icon: <CheckCheck className="h-3.5 w-3.5" />,
+                  onClick: () => {
+                    let maxIdx = -1;
+                    displayedChapters.forEach((c, i) => {
+                      if (marquee.selectedIds.has(c.id)) maxIdx = i;
+                    });
+                    if (maxIdx <= 0) {
+                      onNotify("前面没有其他篇目");
+                      return;
+                    }
+                    const prevIds = displayedChapters
+                      .slice(0, maxIdx)
+                      .map((c) => c.id);
+                    void batchChapters({
+                      chapter_ids: prevIds,
+                      action: "set_read_state",
+                      is_read: true,
+                    })
+                      .then(() => {
+                        onNotify(`已将此前 ${prevIds.length} 篇标为已读`);
+                        marquee.clearSelection();
+                        void load();
+                      })
+                      .catch(() => {});
+                  },
+                },
+              ],
+            },
+          ]}
+          dangerAction={{
+            label: "回收站",
+            icon: <Trash2 className="h-3.5 w-3.5" />,
+            onClick: () =>
               setConfirmTrash({
                 kind: "batch_chapters",
                 chapterIds: Array.from(marquee.selectedIds),
-              })
-            }
-            className="flex cursor-pointer items-center gap-1 rounded-full bg-surface-container px-3 py-1 font-medium text-error hover:bg-error-container hover:text-on-error-container"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            回收站
-          </button>
-
-          <button
-            type="button"
-            onClick={marquee.clearSelection}
-            title="退出多选 (Esc)"
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+              }),
+          }}
+        />
       )}
 
       {/* 顶栏更多菜单 */}
@@ -2678,22 +2318,18 @@ export function WorkDetailView({
         />
       )}
 
-      {/* 输入类弹窗（译名 / 磁盘重命名） */}
+      {/* 输入类弹窗（篇目译名 / 作品磁盘重命名） */}
       {promptAction && (
         <PromptDialog
           title={
             promptAction.kind === "rename_work"
               ? "磁盘目录重命名"
-              : promptAction.kind === "translate_chapter"
-                ? "编辑篇目译名"
-                : "篇目磁盘重命名"
+              : "编辑篇目译名"
           }
           initialValue={
             promptAction.kind === "rename_work"
               ? promptAction.initial
-              : promptAction.kind === "translate_chapter"
-                ? (promptAction.chapter.translated_title ?? "")
-                : promptAction.chapter.original_title
+              : (promptAction.chapter.translated_title ?? "")
           }
           hint={
             promptAction.kind === "translate_chapter"
@@ -2713,21 +2349,11 @@ export function WorkDetailView({
                 .catch((err) =>
                   onNotify(err instanceof Error ? err.message : "重命名失败"),
                 );
-            } else if (act.kind === "translate_chapter") {
+            } else {
               void patchChapter(act.chapter.id, { translated_title: val })
                 .then(() => void load())
                 .catch((err) =>
                   onNotify(err instanceof Error ? err.message : "保存失败"),
-                );
-            } else {
-              if (!val.trim()) return;
-              void renameChapterOnDisk(act.chapter.id, val.trim())
-                .then(() => {
-                  onNotify("篇目磁盘重命名完成");
-                  void load();
-                })
-                .catch((err) =>
-                  onNotify(err instanceof Error ? err.message : "重命名失败"),
                 );
             }
           }}

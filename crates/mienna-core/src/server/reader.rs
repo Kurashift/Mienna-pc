@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     archive::{
-        cache::encode_thumbnail_webp, probe_chapter_pages, read_page_bytes, PageMeta,
+        cache::encode_thumbnail_webp, compute_content_hash, delete_chapter_pages, file_mtime_secs,
+        probe_chapter_pages, read_page_bytes, PageMeta, SourceType,
     },
     db::queries::{self, ChapterItem},
     error::{CoreError, CoreResult},
@@ -35,8 +36,22 @@ pub struct ChapterPagesResponse {
     pub work_spread_offset: i64,
     pub work_favorite: bool,
     pub in_personal_lists: bool,
+    pub can_delete_pages: bool,
     pub work_chapters: Vec<ChapterItem>,
     pub pages: Vec<PageItemResponse>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeleteChapterPagesRequest {
+    pub entry_names: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct DeleteChapterPagesResponse {
+    pub chapter: ChapterItem,
+    pub pages: Vec<PageItemResponse>,
+    pub can_delete_pages: bool,
+    pub deleted_count: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,8 +185,100 @@ pub async fn get_chapter_pages_handler(
             work_spread_offset: work_detail.work.spread_offset,
             work_favorite: work_detail.work.favorite,
             in_personal_lists,
+            can_delete_pages: loc.source_type.supports_page_deletion(),
             work_chapters,
             pages: page_items,
+        })
+    })
+    .await??;
+
+    Ok(Json(resp))
+}
+
+/// 原子删除指定篇目中的 1 张或多张图片页，并刷新页面元数据缓存、页数与阅读进度钳制。
+pub async fn delete_chapter_pages_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+    Json(req): Json<DeleteChapterPagesRequest>,
+) -> CoreResult<Json<DeleteChapterPagesResponse>> {
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || {
+        let loc = {
+            let conn = st.db.get_conn()?;
+            queries::get_chapter_disk_location(&conn, chapter_id)?
+        };
+
+        let deleted_count = delete_chapter_pages(
+            &loc.abs_path,
+            loc.source_type,
+            &req.entry_names,
+            &st.archive_cache,
+        )?;
+
+        let pages = probe_chapter_pages(&loc.abs_path, loc.source_type, &st.archive_cache)?;
+        let new_count = pages.len() as i64;
+        let new_hash = compute_content_hash(&loc.abs_path, loc.source_type).ok();
+        let disk_mtime = file_mtime_secs(&loc.abs_path);
+        let new_mtime = disk_mtime.max(loc.file_mtime.saturating_add(1));
+        let new_size: i64 = match loc.source_type {
+            SourceType::Dir => pages
+                .iter()
+                .filter_map(|p| std::fs::metadata(loc.abs_path.join(&p.entry_name)).ok())
+                .map(|m| m.len() as i64)
+                .sum(),
+            _ => std::fs::metadata(&loc.abs_path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0),
+        };
+        let now = now_unix_ms();
+
+        let mut conn = st.db.get_conn()?;
+        queries::save_page_meta_cache(&mut conn, chapter_id, &pages)?;
+        conn.execute(
+            "UPDATE chapters
+             SET page_count = ?1,
+                 read_page = CASE
+                     WHEN read_page >= ?1 THEN MAX(0, ?1 - 1)
+                     ELSE read_page
+                 END,
+                 file_size = ?2,
+                 file_mtime = ?3,
+                 content_hash = COALESCE(?4, content_hash),
+                 cover_source_page_index = CASE
+                     WHEN cover_source_page_index IS NOT NULL AND cover_source_page_index >= ?1 THEN NULL
+                     ELSE cover_source_page_index
+                 END,
+                 updated_at = ?5
+             WHERE id = ?6 AND deleted_at IS NULL",
+            rusqlite::params![new_count, new_size, new_mtime, new_hash, now, chapter_id],
+        )?;
+        st.sync.mark_dirty();
+
+        let work_detail = queries::get_work_detail(&conn, loc.work_id)?;
+        let chapter = work_detail
+            .chapters
+            .into_iter()
+            .find(|c| c.id == chapter_id)
+            .ok_or_else(|| CoreError::NotFound(format!("未找到篇目 id={chapter_id}")))?;
+        let page_items = pages
+            .into_iter()
+            .map(|p| {
+                let is_landscape = p.height > 0 && (p.width as f64) > (p.height as f64) * 1.05;
+                PageItemResponse {
+                    index: p.page_index,
+                    entry_name: p.entry_name,
+                    width: p.width,
+                    height: p.height,
+                    is_landscape,
+                }
+            })
+            .collect();
+
+        Ok::<_, CoreError>(DeleteChapterPagesResponse {
+            chapter,
+            pages: page_items,
+            can_delete_pages: loc.source_type.supports_page_deletion(),
+            deleted_count,
         })
     })
     .await??;

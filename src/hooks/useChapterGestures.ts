@@ -18,6 +18,8 @@ export interface ReorderDragState {
   previewIds: number[];
   pointerX: number;
   pointerY: number;
+  offsetX: number;
+  offsetY: number;
   cardWidth: number;
   cardHeight: number;
   hoveringWorkCover: boolean;
@@ -99,6 +101,8 @@ export function useChapterGestures({
       const cardRect = cardEl.getBoundingClientRect();
       const startX = e.clientX;
       const startY = e.clientY;
+      const grabOffsetX = startX - cardRect.left;
+      const grabOffsetY = startY - cardRect.top;
       let latestX = startX;
       let latestY = startY;
       let phase: "pending" | "swiping" | "reordering" | "cancelled" = "pending";
@@ -177,6 +181,8 @@ export function useChapterGestures({
           previewIds: hoveringWorkCover ? initialOrder : liveOrder,
           pointerX: latestX,
           pointerY: latestY,
+          offsetX: grabOffsetX,
+          offsetY: grabOffsetY,
           cardWidth: cardRect.width,
           cardHeight: cardRect.height,
           hoveringWorkCover,

@@ -92,6 +92,14 @@ impl ArchiveMemoryCache {
 
         entries
     }
+
+    pub fn invalidate(&self, path: &Path) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(old) = guard.lru.pop(path) {
+                guard.current_bytes = guard.current_bytes.saturating_sub(old.total_bytes);
+            }
+        }
+    }
 }
 
 /// 本地 WebP 缩略图磁盘缓存（带按键互斥与原子写盘，防并发损坏）。

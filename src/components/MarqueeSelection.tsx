@@ -163,8 +163,10 @@ export function useMarqueeSelection<TId extends number | string>({
 
       const startClientX = e.clientX;
       const startClientY = e.clientY;
-      const startScrollTop = container.scrollTop;
-      const startScrollLeft = container.scrollLeft;
+      const startRect = container.getBoundingClientRect();
+      // 记录起手点在滚动容器内容空间中的固定坐标，避免滚动或布局变化导致起点漂移
+      const startContentX = startClientX - startRect.left + container.scrollLeft;
+      const startContentY = startClientY - startRect.top + container.scrollTop;
       const additive = e.ctrlKey || e.metaKey || e.shiftKey;
       const baseSelection = additive ? new Set(selectedRef.current) : new Set<TId>();
       let dragging = false;
@@ -173,23 +175,36 @@ export function useMarqueeSelection<TId extends number | string>({
       let scrollRafId: number | null = null;
 
       const updateSelectionBox = () => {
-        const currentScrollTop = container.scrollTop;
-        const currentScrollLeft = container.scrollLeft;
-        const anchorViewportX = startClientX - (currentScrollLeft - startScrollLeft);
-        const anchorViewportY = startClientY - (currentScrollTop - startScrollTop);
+        const cr = container.getBoundingClientRect();
+        const anchorViewportX = cr.left + startContentX - container.scrollLeft;
+        const anchorViewportY = cr.top + startContentY - container.scrollTop;
+        // 指针拖出滚动容器边界时，将逻辑端点也收束在合理范围内，并保留对滚出视口内容的命中
+        const pointerViewportX = Math.max(cr.left, Math.min(cr.right, latestClientX));
+        const pointerViewportY = Math.max(cr.top, Math.min(cr.bottom, latestClientY));
 
-        const left = Math.min(anchorViewportX, latestClientX);
-        const top = Math.min(anchorViewportY, latestClientY);
-        const right = Math.max(anchorViewportX, latestClientX);
-        const bottom = Math.max(anchorViewportY, latestClientY);
+        const left = Math.min(anchorViewportX, pointerViewportX);
+        const top = Math.min(anchorViewportY, pointerViewportY);
+        const right = Math.max(anchorViewportX, pointerViewportX);
+        const bottom = Math.max(anchorViewportY, pointerViewportY);
 
-        setMarqueeRect({
-          left,
-          top,
-          width: right - left,
-          height: bottom - top,
-        });
+        // 视觉框选遮罩严格裁切在滚动容器可视视口内，绝不飞出到顶部标题栏之外
+        const visLeft = Math.max(cr.left, left);
+        const visTop = Math.max(cr.top, top);
+        const visRight = Math.min(cr.right, right);
+        const visBottom = Math.min(cr.bottom, bottom);
 
+        if (visRight > visLeft && visBottom > visTop) {
+          setMarqueeRect({
+            left: visLeft,
+            top: visTop,
+            width: visRight - visLeft,
+            height: visBottom - visTop,
+          });
+        } else {
+          setMarqueeRect(null);
+        }
+
+        // 命中判定沿用未裁切的文档坐标映射，确保向下滚动后顶部滚出视口的已框选卡片不会丢失
         const next = new Set<TId>(baseSelection);
         const nodes = container.querySelectorAll<HTMLElement>("[data-selectable-id]");
         nodes.forEach((node) => {
@@ -208,6 +223,12 @@ export function useMarqueeSelection<TId extends number | string>({
         setSelectedIds(next);
       };
 
+      const onContainerScroll = () => {
+        if (dragging) {
+          updateSelectionBox();
+        }
+      };
+
       const stepAutoScroll = () => {
         if (!dragging) {
           scrollRafId = null;
@@ -222,8 +243,11 @@ export function useMarqueeSelection<TId extends number | string>({
           deltaY = Math.ceil(((latestClientY - (rect.bottom - edge)) / edge) * 14);
         }
         if (deltaY !== 0) {
+          const before = container.scrollTop;
           container.scrollTop += deltaY;
-          updateSelectionBox();
+          if (container.scrollTop !== before) {
+            updateSelectionBox();
+          }
         }
         scrollRafId = window.requestAnimationFrame(stepAutoScroll);
       };
@@ -252,6 +276,7 @@ export function useMarqueeSelection<TId extends number | string>({
         }
         document.body.style.userSelect = "";
         setMarqueeRect(null);
+        container.removeEventListener("scroll", onContainerScroll);
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onUp);
@@ -265,6 +290,7 @@ export function useMarqueeSelection<TId extends number | string>({
         }
       };
 
+      container.addEventListener("scroll", onContainerScroll, { passive: true });
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
       window.addEventListener("pointercancel", onUp);
