@@ -8,10 +8,10 @@ use serde::Deserialize;
 
 use crate::{
     db::queries::{
-        self, AuthorGroupItem, BatchChaptersRequest, BatchMutationResponse, BatchWorksRequest,
-        ChapterItem, ChaptersListResponse, DirectoryTreeResponse, HiddenWorkItem,
-        ReorderWorkChaptersRequest, WorkDetailResponse, WorkPatchRequest, WorksListResponse,
-        WorksQuery,
+        self, AuthorGroupItem, BatchChaptersRequest, BatchFolderRequest, BatchMutationResponse,
+        BatchWorksRequest, ChapterItem, ChaptersListResponse, DirectoryTreeResponse,
+        FolderPatchRequest, HiddenWorkItem, ReorderWorkChaptersRequest, WorkDetailResponse,
+        WorkPatchRequest, WorksListResponse, WorksQuery,
     },
     error::CoreResult,
     library_ops,
@@ -255,7 +255,53 @@ pub async fn reorder_work_chapters_handler(
     let db = state.db.clone();
     let detail = tokio::task::spawn_blocking(move || {
         let mut conn = db.get_conn()?;
-        queries::reorder_work_chapters(&mut conn, work_id, &req.chapter_ids)
+        if !req.entries.is_empty() {
+            queries::reorder_work_top_entries(&mut conn, work_id, &req.entries)
+        } else {
+            queries::reorder_work_chapters(&mut conn, work_id, &req.chapter_ids)
+        }
+    })
+    .await??;
+    Ok(Json(detail))
+}
+
+pub async fn reorder_folder_chapters_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    Json(req): Json<ReorderWorkChaptersRequest>,
+) -> CoreResult<Json<WorkDetailResponse>> {
+    let db = state.db.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let mut conn = db.get_conn()?;
+        queries::reorder_folder_chapters(&mut conn, folder_id, &req.chapter_ids)
+    })
+    .await??;
+    Ok(Json(detail))
+}
+
+pub async fn patch_folder_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    Json(patch): Json<FolderPatchRequest>,
+) -> CoreResult<Json<WorkDetailResponse>> {
+    let db = state.db.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::patch_folder(&conn, folder_id, &patch)
+    })
+    .await??;
+    Ok(Json(detail))
+}
+
+pub async fn batch_folder_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    Json(req): Json<BatchFolderRequest>,
+) -> CoreResult<Json<WorkDetailResponse>> {
+    let db = state.db.clone();
+    let detail = tokio::task::spawn_blocking(move || {
+        let mut conn = db.get_conn()?;
+        queries::batch_folder_action(&mut conn, folder_id, &req)
     })
     .await??;
     Ok(Json(detail))

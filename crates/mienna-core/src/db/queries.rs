@@ -20,7 +20,11 @@ const RANDOM_COOLDOWN_MAX_ENTRIES: i64 = 50; // 对齐 Mihon Vienna：作品级 
 const CHAPTER_SELECT_COLUMNS: &str = "
     c.id, c.sync_uid, c.work_id, w.root_id,
     COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title) AS work_title,
-    c.rel_path, c.source_type, c.original_title, c.translated_title,
+    c.rel_path,
+    cfld.id AS folder_id,
+    c.folder_rel_path,
+    CASE WHEN cfld.id IS NOT NULL THEN COALESCE(NULLIF(TRIM(cfld.translated_title), ''), cfld.original_title) ELSE NULL END AS folder_display_title,
+    c.source_type, c.original_title, c.translated_title,
     COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS display_title,
     c.page_count, c.read_page, c.is_read, c.last_read_at,
     c.marked_read_at, c.last_opened_at,
@@ -218,6 +222,12 @@ pub struct ChapterItem {
     pub root_id: i64,
     pub work_title: String,
     pub rel_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_rel_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_display_title: Option<String>,
     pub source_type: String,
     pub original_title: String,
     pub translated_title: Option<String>,
@@ -241,10 +251,36 @@ pub struct ChapterItem {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ChapterFolderItem {
+    pub id: i64,
+    pub sync_uid: String,
+    pub work_id: i64,
+    pub rel_path: String,
+    pub original_title: String,
+    pub translated_title: Option<String>,
+    pub display_title: String,
+    pub episode_count: i64,
+    pub read_episode_count: i64,
+    pub unread_episode_count: i64,
+    pub in_progress_episode_count: i64,
+    pub good_doujin_count: i64,
+    pub flagged_count: i64,
+    pub latest_file_mtime: i64,
+    pub last_read_at: Option<i64>,
+    pub last_opened_at: Option<i64>,
+    pub cover_version: i64,
+    pub custom_order: i64,
+    pub first_chapter_id: i64,
+    pub resume_chapter_id: i64,
+    pub personal_lists: Vec<ChapterPersonalListBadge>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct WorkDetailResponse {
     pub work: WorkSummary,
     pub root_path: String,
     pub chapters: Vec<ChapterItem>,
+    pub folders: Vec<ChapterFolderItem>,
     pub tags: Vec<TagItem>,
     pub collection_ids: Vec<i64>,
     pub work_personal_lists: Vec<ChapterPersonalListBadge>,
@@ -317,8 +353,34 @@ pub struct WorkPatchRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct ReorderWorkEntry {
+    /// `"chapter"` | `"folder"`
+    pub kind: String,
+    pub id: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ReorderWorkChaptersRequest {
+    #[serde(default)]
     pub chapter_ids: Vec<i64>,
+    #[serde(default)]
+    pub entries: Vec<ReorderWorkEntry>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FolderPatchRequest {
+    pub translated_title: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BatchFolderRequest {
+    /// `"set_read_state"` | `"set_good_doujin"` | `"set_flag"` | `"add_to_personal_lists"` | `"set_personal_lists"`
+    pub action: String,
+    pub is_read: Option<bool>,
+    pub active: Option<bool>,
+    #[serde(default)]
+    pub list_ids: Vec<i64>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -676,10 +738,11 @@ fn work_scope_cte_and_params(
              OR LOWER(COALESCE(w.circle, '')) LIKE ? \
              OR LOWER(w.rel_path) LIKE ? \
              OR EXISTS (SELECT 1 FROM chapters c_q WHERE c_q.work_id = w.id AND c_q.deleted_at IS NULL AND (LOWER(c_q.original_title) LIKE ? OR LOWER(COALESCE(c_q.translated_title, '')) LIKE ?)) \
+             OR EXISTS (SELECT 1 FROM chapter_folders f_q WHERE f_q.work_id = w.id AND f_q.deleted_at IS NULL AND (LOWER(f_q.original_title) LIKE ? OR LOWER(COALESCE(f_q.translated_title, '')) LIKE ?)) \
              OR EXISTS (SELECT 1 FROM work_tags wt JOIN tags t ON t.id = wt.tag_id WHERE wt.work_id = w.id AND LOWER(t.name) LIKE ?))"
                 .to_string(),
         );
-        for _ in 0..8 {
+        for _ in 0..10 {
             bind_values.push(Value::Text(pattern.clone()));
         }
     }
@@ -695,12 +758,36 @@ fn work_scope_cte_and_params(
                 AND (pli_ts.chapter_id IS NULL OR (c_ts.id IS NOT NULL AND c_ts.deleted_at IS NULL)))"
         )
     } else {
-        "MAX(cf.marked_at)".to_string()
+        "MAX(cea.entry_flagged_at)".to_string()
     };
 
     let where_sql = clauses.join(" AND ");
     let cte = format!(
-        "WITH scoped_works AS (
+        "WITH chapter_entry_agg AS (
+            SELECT
+                c.work_id,
+                COALESCE(c.folder_rel_path, 'ch:' || c.id) AS entry_key,
+                CASE
+                    WHEN COUNT(c.id) > 0 AND SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) = COUNT(c.id)
+                    THEN 1 ELSE 0
+                END AS is_entry_read,
+                MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS is_entry_started,
+                MAX(CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS is_entry_gd,
+                MAX(CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS is_entry_flagged,
+                MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN c.last_read_at ELSE NULL END) AS entry_last_read_at,
+                MAX(CASE WHEN c.last_opened_at IS NULL AND c.last_read_at IS NULL THEN NULL ELSE MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) END) AS entry_last_opened_at,
+                MAX(COALESCE(c.marked_read_at, c.last_read_at, c.updated_at)) AS entry_finished_at,
+                MAX(gd.marked_at) AS entry_good_doujin_at,
+                MAX(cf.marked_at) AS entry_flagged_at,
+                MAX(c.translated_title) AS entry_translated_title
+            FROM chapters c
+            JOIN works w ON w.id = c.work_id
+            LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+            LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
+            WHERE {where_sql} AND c.deleted_at IS NULL
+            GROUP BY c.work_id, COALESCE(c.folder_rel_path, 'ch:' || c.id)
+        ),
+        scoped_works AS (
             SELECT
                 w.id,
                 w.sync_uid,
@@ -710,7 +797,7 @@ fn work_scope_cte_and_params(
                 w.original_title,
                 w.translated_title,
                 CASE
-                    WHEN w.is_single_chapter = 1 THEN COALESCE(NULLIF(TRIM(MAX(c.translated_title)), ''), NULLIF(TRIM(w.translated_title), ''), w.original_title)
+                    WHEN w.is_single_chapter = 1 THEN COALESCE(NULLIF(TRIM(MAX(cea.entry_translated_title)), ''), NULLIF(TRIM(w.translated_title), ''), w.original_title)
                     ELSE COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title)
                 END AS display_title,
                 w.artist,
@@ -726,27 +813,24 @@ fn work_scope_cte_and_params(
                 COALESCE(NULLIF(w.date_added, 0), w.created_at) AS date_added,
                 MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0)) AS cover_version,
                 w.updated_at,
-                COUNT(c.id) AS chapter_count,
-                SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) AS read_chapter_count,
-                SUM(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS started_chapter_count,
-                SUM(CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS good_doujin_count,
-                SUM(CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS flagged_count,
-                MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN c.last_read_at ELSE NULL END) AS last_read_at,
-                MAX(CASE WHEN c.last_opened_at IS NULL AND c.last_read_at IS NULL THEN NULL ELSE MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) END) AS last_opened_at,
+                COUNT(cea.entry_key) AS chapter_count,
+                SUM(cea.is_entry_read) AS read_chapter_count,
+                SUM(cea.is_entry_started) AS started_chapter_count,
+                SUM(cea.is_entry_gd) AS good_doujin_count,
+                SUM(cea.is_entry_flagged) AS flagged_count,
+                MAX(cea.entry_last_read_at) AS last_read_at,
+                MAX(cea.entry_last_opened_at) AS last_opened_at,
                 CASE
-                    WHEN COUNT(c.id) > 0 AND SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) = COUNT(c.id)
-                    THEN MAX(COALESCE(c.marked_read_at, c.last_read_at, c.updated_at))
+                    WHEN COUNT(cea.entry_key) > 0 AND SUM(cea.is_entry_read) = COUNT(cea.entry_key)
+                    THEN MAX(cea.entry_finished_at)
                     ELSE NULL
                 END AS finished_at,
-                MAX(gd.marked_at) AS good_doujin_at,
+                MAX(cea.entry_good_doujin_at) AS good_doujin_at,
                 {flagged_at_expr} AS flagged_at,
                 0 AS first_chapter_id,
                 0 AS resume_chapter_id
             FROM works w
-            JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
-            LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
-            LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
-            WHERE {where_sql}
+            JOIN chapter_entry_agg cea ON cea.work_id = w.id
             GROUP BY w.id
         ),
         classified AS (
@@ -1065,6 +1149,30 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
             .collect();
         if !need_chapter_hint.is_empty() {
             let placeholders = vec!["?"; need_chapter_hint.len()].join(", ");
+            let pattern = format!("%{q_lower}%");
+            let mut first_hit: HashMap<i64, String> = HashMap::new();
+
+            // 1) 优先命中子文件夹标题/译名
+            let folder_hint_sql = format!(
+                "SELECT f.work_id, COALESCE(NULLIF(TRIM(f.translated_title), ''), f.original_title) AS f_title
+                 FROM chapter_folders f
+                 WHERE f.deleted_at IS NULL
+                   AND f.work_id IN ({placeholders})
+                   AND (LOWER(f.original_title) LIKE ? OR LOWER(COALESCE(f.translated_title, '')) LIKE ?)
+                 ORDER BY f.work_id ASC, f.id ASC"
+            );
+            let mut fbind: Vec<Value> = need_chapter_hint.iter().copied().map(Value::Integer).collect();
+            fbind.push(Value::Text(pattern.clone()));
+            fbind.push(Value::Text(pattern.clone()));
+            let mut fstmt = conn.prepare(&folder_hint_sql)?;
+            let frows = fstmt.query_map(params_from_iter(fbind.iter()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for pair in frows.flatten() {
+                first_hit.entry(pair.0).or_insert(pair.1);
+            }
+
+            // 2) 回退命中篇目标题/译名
             let hint_sql = format!(
                 "SELECT c.work_id, COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) AS ch_title
                  FROM chapters c
@@ -1073,12 +1181,10 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
                    AND (LOWER(c.original_title) LIKE ? OR LOWER(COALESCE(c.translated_title, '')) LIKE ?)
                  ORDER BY c.work_id ASC, c.id ASC"
             );
-            let pattern = format!("%{q_lower}%");
             let mut bind: Vec<Value> = need_chapter_hint.into_iter().map(Value::Integer).collect();
             bind.push(Value::Text(pattern.clone()));
             bind.push(Value::Text(pattern));
             let mut hstmt = conn.prepare(&hint_sql)?;
-            let mut first_hit: HashMap<i64, String> = HashMap::new();
             let rows = hstmt.query_map(params_from_iter(bind.iter()), |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?;
@@ -1102,7 +1208,30 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
 }
 
 pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetailResponse> {
-    let sql = "WITH scoped_works AS (
+    let sql = "WITH chapter_entry_agg AS (
+        SELECT
+            c.work_id,
+            COALESCE(c.folder_rel_path, 'ch:' || c.id) AS entry_key,
+            CASE
+                WHEN COUNT(c.id) > 0 AND SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) = COUNT(c.id)
+                THEN 1 ELSE 0
+            END AS is_entry_read,
+            MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS is_entry_started,
+            MAX(CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS is_entry_gd,
+            MAX(CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS is_entry_flagged,
+            MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN c.last_read_at ELSE NULL END) AS entry_last_read_at,
+            MAX(CASE WHEN c.last_opened_at IS NULL AND c.last_read_at IS NULL THEN NULL ELSE MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) END) AS entry_last_opened_at,
+            MAX(COALESCE(c.marked_read_at, c.last_read_at, c.updated_at)) AS entry_finished_at,
+            MAX(gd.marked_at) AS entry_good_doujin_at,
+            MAX(cf.marked_at) AS entry_flagged_at,
+            MAX(c.translated_title) AS entry_translated_title
+        FROM chapters c
+        LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+        LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
+        WHERE c.work_id = ?1 AND c.deleted_at IS NULL
+        GROUP BY c.work_id, COALESCE(c.folder_rel_path, 'ch:' || c.id)
+    ),
+    scoped_works AS (
         SELECT
             w.id,
             w.sync_uid,
@@ -1112,7 +1241,7 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
             w.original_title,
             w.translated_title,
             CASE
-                WHEN w.is_single_chapter = 1 THEN COALESCE(NULLIF(TRIM(MAX(c.translated_title)), ''), NULLIF(TRIM(w.translated_title), ''), w.original_title)
+                WHEN w.is_single_chapter = 1 THEN COALESCE(NULLIF(TRIM(MAX(cea.entry_translated_title)), ''), NULLIF(TRIM(w.translated_title), ''), w.original_title)
                 ELSE COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title)
             END AS display_title,
             w.artist,
@@ -1128,20 +1257,20 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
             COALESCE(NULLIF(w.date_added, 0), w.created_at) AS date_added,
             MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0)) AS cover_version,
             w.updated_at,
-            COUNT(c.id) AS chapter_count,
-            SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) AS read_chapter_count,
-            SUM(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS started_chapter_count,
-            SUM(CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS good_doujin_count,
-            SUM(CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS flagged_count,
-            MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN c.last_read_at ELSE NULL END) AS last_read_at,
-            MAX(CASE WHEN c.last_opened_at IS NULL AND c.last_read_at IS NULL THEN NULL ELSE MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) END) AS last_opened_at,
+            COUNT(cea.entry_key) AS chapter_count,
+            SUM(cea.is_entry_read) AS read_chapter_count,
+            SUM(cea.is_entry_started) AS started_chapter_count,
+            SUM(cea.is_entry_gd) AS good_doujin_count,
+            SUM(cea.is_entry_flagged) AS flagged_count,
+            MAX(cea.entry_last_read_at) AS last_read_at,
+            MAX(cea.entry_last_opened_at) AS last_opened_at,
             CASE
-                WHEN COUNT(c.id) > 0 AND SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) = COUNT(c.id)
-                THEN MAX(COALESCE(c.marked_read_at, c.last_read_at, c.updated_at))
+                WHEN COUNT(cea.entry_key) > 0 AND SUM(cea.is_entry_read) = COUNT(cea.entry_key)
+                THEN MAX(cea.entry_finished_at)
                 ELSE NULL
             END AS finished_at,
-            MAX(gd.marked_at) AS good_doujin_at,
-            MAX(cf.marked_at) AS flagged_at,
+            MAX(cea.entry_good_doujin_at) AS good_doujin_at,
+            MAX(cea.entry_flagged_at) AS flagged_at,
             (SELECT c1.id FROM chapters c1
              WHERE c1.work_id = w.id AND c1.deleted_at IS NULL
              ORDER BY c1.rel_path ASC LIMIT 1) AS first_chapter_id,
@@ -1162,9 +1291,7 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
                  ORDER BY c5.rel_path ASC LIMIT 1)
             ) AS resume_chapter_id
         FROM works w
-        JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
-        LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
-        LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
+        JOIN chapter_entry_agg cea ON cea.work_id = w.id
         WHERE w.id = ?1 AND w.deleted_at IS NULL
         GROUP BY w.id
     )
@@ -1189,7 +1316,7 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
         |row| row.get(0),
     )?;
 
-    let chapters = list_chapters_for_work(conn, work_id)?;
+    let (chapters, folders) = list_chapters_and_folders_for_work(conn, work_id)?;
     let tags = list_tags_for_work(conn, work_id)?;
     let collection_ids = list_collection_ids_for_work(conn, work_id)?;
     let work_personal_lists = list_work_personal_list_badges(conn, work_id)?;
@@ -1197,6 +1324,7 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
         work,
         root_path,
         chapters,
+        folders,
         tags,
         collection_ids,
         work_personal_lists,
@@ -1231,10 +1359,22 @@ fn list_work_personal_list_badges(
 }
 
 pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec<ChapterItem>> {
+    Ok(list_chapters_and_folders_for_work(conn, work_id)?.0)
+}
+
+/// 单次加载作品内全部篇目与子文件夹聚合信息，并产出统一有序的连读篇目序列：
+/// - 顶层单元（直属单篇 + 子文件夹）按作品 `chapter_sort_mode` / `chapter_sort_dir` 统一混排；
+/// - 每个子文件夹内各话永远聚集在一起，默认按自然名称升序（若该文件夹内有手动 `custom_order > 0` 则尊重自定义序）。
+pub fn list_chapters_and_folders_for_work(
+    conn: &Connection,
+    work_id: i64,
+) -> CoreResult<(Vec<ChapterItem>, Vec<ChapterFolderItem>)> {
     let sql = format!(
         "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
+         LEFT JOIN chapter_folders cfld
+           ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
          LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
          LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
          WHERE c.work_id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL"
@@ -1276,6 +1416,41 @@ pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec
         }
     }
 
+    // 批量查出该作品所有活跃子文件夹元数据
+    struct RawFolderRow {
+        id: i64,
+        sync_uid: String,
+        rel_path: String,
+        original_title: String,
+        translated_title: Option<String>,
+        cover_version: i64,
+        custom_order: i64,
+    }
+    let mut raw_folders_by_rel: HashMap<String, RawFolderRow> = HashMap::new();
+    {
+        let mut fstmt = conn.prepare(
+            "SELECT id, sync_uid, rel_path, original_title, translated_title,
+                    MAX(updated_at, COALESCE(custom_cover_updated_at, 0)) AS cover_version,
+                    custom_order
+             FROM chapter_folders
+             WHERE work_id = ?1 AND deleted_at IS NULL",
+        )?;
+        let rows = fstmt.query_map([work_id], |r| {
+            Ok(RawFolderRow {
+                id: r.get(0)?,
+                sync_uid: r.get(1)?,
+                rel_path: r.get(2)?,
+                original_title: r.get(3)?,
+                translated_title: r.get(4)?,
+                cover_version: r.get(5)?,
+                custom_order: r.get(6)?,
+            })
+        })?;
+        for f in rows.flatten() {
+            raw_folders_by_rel.insert(f.rel_path.clone(), f);
+        }
+    }
+
     let (sort_mode, sort_dir, display_mode): (String, String, String) = conn
         .query_row(
             "SELECT chapter_sort_mode, chapter_sort_dir, chapter_display_mode
@@ -1293,7 +1468,7 @@ pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec
         });
 
     let use_original = display_mode == "original_only";
-    let cmp_title = |a: &ChapterItem, b: &ChapterItem| -> std::cmp::Ordering {
+    let cmp_ch_natural = |a: &ChapterItem, b: &ChapterItem| -> std::cmp::Ordering {
         let ta = if use_original {
             a.original_title.as_str()
         } else {
@@ -1312,23 +1487,221 @@ pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec
             .then_with(|| a.id.cmp(&b.id))
     };
 
-    chapters.sort_by(|a, b| match sort_mode.as_str() {
+    // 按直属单篇与子文件夹分桶
+    let mut direct_chapters: Vec<ChapterItem> = Vec::new();
+    let mut folder_buckets: HashMap<String, Vec<ChapterItem>> = HashMap::new();
+    for ch in chapters {
+        if let Some(ref frel) = ch.folder_rel_path {
+            folder_buckets.entry(frel.clone()).or_default().push(ch);
+        } else {
+            direct_chapters.push(ch);
+        }
+    }
+
+    // 构造每个子文件夹的聚合统计，并对其内部各话按自然序/文件夹内手动序排好
+    let mut folder_items: Vec<ChapterFolderItem> = Vec::with_capacity(folder_buckets.len());
+    for (frel, eps) in &mut folder_buckets {
+        let has_manual = eps.iter().any(|c| c.custom_order > 0);
+        eps.sort_by(|a, b| {
+            if has_manual {
+                let a_pos = a.custom_order > 0;
+                let b_pos = b.custom_order > 0;
+                match (a_pos, b_pos) {
+                    (true, true) => a
+                        .custom_order
+                        .cmp(&b.custom_order)
+                        .then_with(|| cmp_ch_natural(a, b)),
+                    (true, false) => std::cmp::Ordering::Less,
+                    (false, true) => std::cmp::Ordering::Greater,
+                    (false, false) => cmp_ch_natural(a, b),
+                }
+            } else {
+                cmp_ch_natural(a, b)
+            }
+        });
+
+        let raw_f = raw_folders_by_rel.get(frel);
+        let orig_title = raw_f
+            .map(|f| f.original_title.clone())
+            .unwrap_or_else(|| frel.rsplit('/').next().unwrap_or(frel).to_string());
+        let trans_title = raw_f.and_then(|f| f.translated_title.clone());
+        let disp_title = trans_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| orig_title.clone());
+
+        let episode_count = eps.len() as i64;
+        let read_episode_count = eps.iter().filter(|c| c.is_read).count() as i64;
+        let unread_episode_count = episode_count - read_episode_count;
+        let in_progress_episode_count = eps
+            .iter()
+            .filter(|c| !c.is_read && c.read_page >= 2)
+            .count() as i64;
+        let good_doujin_count = eps.iter().filter(|c| c.is_good_doujin).count() as i64;
+        let flagged_count = eps.iter().filter(|c| c.is_flagged).count() as i64;
+        let latest_file_mtime = eps.iter().map(|c| c.file_mtime).max().unwrap_or(0);
+        let last_read_at = eps.iter().filter_map(|c| c.last_read_at).max();
+        let last_opened_at = eps
+            .iter()
+            .filter_map(|c| match (c.last_opened_at, c.last_read_at) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            })
+            .max();
+        let first_chapter_id = eps.first().map(|c| c.id).unwrap_or(0);
+        // 续读目标：优先最近打开/读过的未读话，其次最早未读话，其次最近读过的话，最后第 1 话
+        let resume_chapter_id = eps
+            .iter()
+            .filter(|c| !c.is_read)
+            .filter_map(|c| {
+                let ts = c.last_opened_at.unwrap_or(0).max(c.last_read_at.unwrap_or(0));
+                (ts > 0).then_some((ts, c.id))
+            })
+            .max_by_key(|(ts, _)| *ts)
+            .map(|(_, id)| id)
+            .or_else(|| eps.iter().find(|c| !c.is_read).map(|c| c.id))
+            .or_else(|| {
+                eps.iter()
+                    .filter_map(|c| {
+                        let ts = c.last_opened_at.unwrap_or(0).max(c.last_read_at.unwrap_or(0));
+                        (ts > 0).then_some((ts, c.id))
+                    })
+                    .max_by_key(|(ts, _)| *ts)
+                    .map(|(_, id)| id)
+            })
+            .unwrap_or(first_chapter_id);
+
+        let mut list_seen: HashSet<i64> = HashSet::new();
+        let mut personal_lists: Vec<ChapterPersonalListBadge> = Vec::new();
+        for c in eps.iter() {
+            for b in &c.personal_lists {
+                if list_seen.insert(b.id) {
+                    personal_lists.push(b.clone());
+                }
+            }
+        }
+
+        let ep_cover_ver = eps.first().map(|c| c.cover_version).unwrap_or(0);
+        let cover_version = raw_f
+            .map(|f| f.cover_version.max(ep_cover_ver))
+            .unwrap_or(ep_cover_ver);
+
+        folder_items.push(ChapterFolderItem {
+            id: raw_f.map(|f| f.id).unwrap_or(0),
+            sync_uid: raw_f.map(|f| f.sync_uid.clone()).unwrap_or_default(),
+            work_id,
+            rel_path: frel.clone(),
+            original_title: orig_title,
+            translated_title: trans_title,
+            display_title: disp_title,
+            episode_count,
+            read_episode_count,
+            unread_episode_count,
+            in_progress_episode_count,
+            good_doujin_count,
+            flagged_count,
+            latest_file_mtime,
+            last_read_at,
+            last_opened_at,
+            cover_version,
+            custom_order: raw_f.map(|f| f.custom_order).unwrap_or(0),
+            first_chapter_id,
+            resume_chapter_id,
+            personal_lists,
+        });
+    }
+
+    // 顶层统一混排（直属单篇 + 子文件夹），确保详情页顶层与阅读器连续队列顺序完全一致
+    enum TopEntry {
+        Direct(ChapterItem),
+        Folder(ChapterFolderItem, Vec<ChapterItem>),
+    }
+    impl TopEntry {
+        fn sort_title(&self, use_original: bool) -> &str {
+            match self {
+                TopEntry::Direct(c) => {
+                    if use_original {
+                        &c.original_title
+                    } else {
+                        &c.display_title
+                    }
+                }
+                TopEntry::Folder(f, _) => {
+                    if use_original {
+                        &f.original_title
+                    } else {
+                        &f.display_title
+                    }
+                }
+            }
+        }
+        fn rel_path(&self) -> &str {
+            match self {
+                TopEntry::Direct(c) => &c.rel_path,
+                TopEntry::Folder(f, _) => &f.rel_path,
+            }
+        }
+        fn custom_order(&self) -> i64 {
+            match self {
+                TopEntry::Direct(c) => c.custom_order,
+                TopEntry::Folder(f, _) => f.custom_order,
+            }
+        }
+        fn mtime(&self) -> i64 {
+            match self {
+                TopEntry::Direct(c) => c.file_mtime,
+                TopEntry::Folder(f, _) => f.latest_file_mtime,
+            }
+        }
+        fn tie_id(&self) -> i64 {
+            match self {
+                TopEntry::Direct(c) => c.id,
+                TopEntry::Folder(f, _) => f.first_chapter_id,
+            }
+        }
+    }
+
+    let mut top_entries: Vec<TopEntry> =
+        Vec::with_capacity(direct_chapters.len() + folder_items.len());
+    for c in direct_chapters {
+        top_entries.push(TopEntry::Direct(c));
+    }
+    for f in folder_items {
+        let eps = folder_buckets.remove(&f.rel_path).unwrap_or_default();
+        top_entries.push(TopEntry::Folder(f, eps));
+    }
+
+    let cmp_top_title = |a: &TopEntry, b: &TopEntry| -> std::cmp::Ordering {
+        let ta = a.sort_title(use_original);
+        let tb = b.sort_title(use_original);
+        let ka = crate::sort::chapter_title_sort_key(ta);
+        let kb = crate::sort::chapter_title_sort_key(tb);
+        crate::sort::compare_title_natural(&ka, &kb)
+            .then_with(|| crate::sort::compare_title_natural(ta, tb))
+            .then_with(|| natural_cmp(a.rel_path(), b.rel_path()))
+            .then_with(|| a.tie_id().cmp(&b.tie_id()))
+    };
+
+    top_entries.sort_by(|a, b| match sort_mode.as_str() {
         "custom" => {
-            // 对齐 Mihon ChapterSort.kt：手动排序恒为正序，未排位的项排在后面并按自然标题兜底
-            let a_pos = a.custom_order > 0;
-            let b_pos = b.custom_order > 0;
+            let a_pos = a.custom_order() > 0;
+            let b_pos = b.custom_order() > 0;
             match (a_pos, b_pos) {
                 (true, true) => a
-                    .custom_order
-                    .cmp(&b.custom_order)
-                    .then_with(|| cmp_title(a, b)),
+                    .custom_order()
+                    .cmp(&b.custom_order())
+                    .then_with(|| cmp_top_title(a, b)),
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
-                (false, false) => cmp_title(a, b),
+                (false, false) => cmp_top_title(a, b),
             }
         }
         "import_date" => {
-            let base = a.file_mtime.cmp(&b.file_mtime).then_with(|| cmp_title(a, b));
+            let base = a.mtime().cmp(&b.mtime()).then_with(|| cmp_top_title(a, b));
             if sort_dir == "desc" {
                 base.reverse()
             } else {
@@ -1336,7 +1709,7 @@ pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec
             }
         }
         _ => {
-            let base = cmp_title(a, b);
+            let base = cmp_top_title(a, b);
             if sort_dir == "desc" {
                 base.reverse()
             } else {
@@ -1344,7 +1717,20 @@ pub fn list_chapters_for_work(conn: &Connection, work_id: i64) -> CoreResult<Vec
             }
         }
     });
-    Ok(chapters)
+
+    let mut ordered_chapters: Vec<ChapterItem> = Vec::new();
+    let mut ordered_folders: Vec<ChapterFolderItem> = Vec::new();
+    for entry in top_entries {
+        match entry {
+            TopEntry::Direct(c) => ordered_chapters.push(c),
+            TopEntry::Folder(f, eps) => {
+                ordered_folders.push(f);
+                ordered_chapters.extend(eps);
+            }
+        }
+    }
+
+    Ok((ordered_chapters, ordered_folders))
 }
 
 fn map_chapter_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChapterItem> {
@@ -1355,6 +1741,9 @@ fn map_chapter_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChapterItem> {
         root_id: row.get("root_id")?,
         work_title: row.get("work_title")?,
         rel_path: row.get("rel_path")?,
+        folder_id: row.get("folder_id")?,
+        folder_rel_path: row.get("folder_rel_path")?,
+        folder_display_title: row.get("folder_display_title")?,
         source_type: row.get("source_type")?,
         original_title: row.get("original_title")?,
         translated_title: row.get("translated_title")?,
@@ -1383,6 +1772,8 @@ pub fn get_chapter_item(conn: &Connection, chapter_id: i64) -> CoreResult<Chapte
         "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
+         LEFT JOIN chapter_folders cfld
+           ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
          LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
          LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
          WHERE c.id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL"
@@ -1443,12 +1834,14 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
         clauses.push(
             "(LOWER(c.original_title) LIKE ? \
              OR LOWER(COALESCE(c.translated_title, '')) LIKE ? \
+             OR LOWER(COALESCE(cfld.original_title, '')) LIKE ? \
+             OR LOWER(COALESCE(cfld.translated_title, '')) LIKE ? \
              OR LOWER(w.original_title) LIKE ? \
              OR LOWER(COALESCE(w.translated_title, '')) LIKE ? \
              OR LOWER(c.rel_path) LIKE ?)"
                 .to_string(),
         );
-        for _ in 0..5 {
+        for _ in 0..7 {
             params_vec.push(Value::Text(pattern.clone()));
         }
     }
@@ -1464,6 +1857,8 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
                    END AS read_status
             FROM chapters c
             JOIN works w ON w.id = c.work_id
+            LEFT JOIN chapter_folders cfld
+              ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
             LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
             LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
             WHERE {where_sql}
@@ -1601,6 +1996,8 @@ pub fn list_history(conn: &Connection, limit: usize) -> CoreResult<Vec<ChapterIt
         "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
+         LEFT JOIN chapter_folders cfld
+           ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
          LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
          LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
          WHERE c.deleted_at IS NULL AND w.deleted_at IS NULL AND w.hidden_at IS NULL
@@ -1637,6 +2034,8 @@ pub fn browse_directory_tree(
         "SELECT {CHAPTER_SELECT_COLUMNS}
          FROM chapters c
          JOIN works w ON w.id = c.work_id
+         LEFT JOIN chapter_folders cfld
+           ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
          LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
          LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
          WHERE w.root_id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL AND w.hidden_at IS NULL"
@@ -1854,11 +2253,27 @@ pub fn patch_work(conn: &Connection, work_id: i64, patch: &WorkPatchRequest) -> 
     Ok(())
 }
 
-/// 持久化作品内篇目的手动拖拽排序（写入 `custom_order = 1..=N` 并自动切换作品为 `custom` 正序）。
+/// 持久化作品内顶层条目（直属篇目 + 子文件夹）的手动拖拽排序（写入 `custom_order = 1..=N` 并自动切换作品为 `custom` 正序）。
+/// 若仅传入旧版 `chapter_ids`，自动兼容纯篇目排序。
 pub fn reorder_work_chapters(
     conn: &mut Connection,
     work_id: i64,
     ordered_chapter_ids: &[i64],
+) -> CoreResult<WorkDetailResponse> {
+    let entries: Vec<ReorderWorkEntry> = ordered_chapter_ids
+        .iter()
+        .map(|&id| ReorderWorkEntry {
+            kind: "chapter".to_string(),
+            id,
+        })
+        .collect();
+    reorder_work_top_entries(conn, work_id, &entries)
+}
+
+pub fn reorder_work_top_entries(
+    conn: &mut Connection,
+    work_id: i64,
+    ordered_entries: &[ReorderWorkEntry],
 ) -> CoreResult<WorkDetailResponse> {
     let exists: Option<i64> = conn
         .query_row(
@@ -1871,32 +2286,67 @@ pub fn reorder_work_chapters(
         return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
     }
 
-    let current_chapters = list_chapters_for_work(conn, work_id)?;
-    let valid_set: HashSet<i64> = current_chapters.iter().map(|c| c.id).collect();
-    let mut final_order: Vec<i64> = Vec::with_capacity(current_chapters.len());
-    let mut seen: HashSet<i64> = HashSet::new();
+    let (current_chapters, current_folders) = list_chapters_and_folders_for_work(conn, work_id)?;
+    let valid_direct_ch: HashSet<i64> = current_chapters
+        .iter()
+        .filter(|c| c.folder_rel_path.is_none())
+        .map(|c| c.id)
+        .collect();
+    let valid_any_ch: HashSet<i64> = current_chapters.iter().map(|c| c.id).collect();
+    let valid_folders: HashSet<i64> = current_folders.iter().map(|f| f.id).collect();
 
-    for &cid in ordered_chapter_ids {
-        if valid_set.contains(&cid) && seen.insert(cid) {
-            final_order.push(cid);
+    // 统一按 (is_folder, id) 去重排位
+    let mut final_order: Vec<(bool, i64)> =
+        Vec::with_capacity(valid_direct_ch.len() + valid_folders.len());
+    let mut seen: HashSet<(bool, i64)> = HashSet::new();
+
+    for entry in ordered_entries {
+        if entry.kind == "folder" {
+            if valid_folders.contains(&entry.id) && seen.insert((true, entry.id)) {
+                final_order.push((true, entry.id));
+            }
+        } else if valid_direct_ch.contains(&entry.id) {
+            if seen.insert((false, entry.id)) {
+                final_order.push((false, entry.id));
+            }
+        } else if valid_any_ch.contains(&entry.id) && valid_folders.is_empty() {
+            // 兼容纯 2 层调用
+            if seen.insert((false, entry.id)) {
+                final_order.push((false, entry.id));
+            }
         }
     }
-    // 未在提交列表中的篇目（例如筛选视图下拖拽时）保持原相对顺序附在末尾
+    // 未在提交列表中的顶层条目保持原相对顺序附在末尾
     for ch in &current_chapters {
-        if seen.insert(ch.id) {
-            final_order.push(ch.id);
+        if ch.folder_rel_path.is_none() && seen.insert((false, ch.id)) {
+            final_order.push((false, ch.id));
+        }
+    }
+    for f in &current_folders {
+        if seen.insert((true, f.id)) {
+            final_order.push((true, f.id));
         }
     }
 
     let now = now_unix_ms();
     let tx = conn.transaction()?;
-    for (idx, cid) in final_order.into_iter().enumerate() {
-        tx.execute(
-            "UPDATE chapters
-             SET custom_order = ?1, custom_order_updated_at = ?2, updated_at = ?2
-             WHERE id = ?3 AND work_id = ?4",
-            params![(idx + 1) as i64, now, cid, work_id],
-        )?;
+    for (idx, (is_folder, item_id)) in final_order.into_iter().enumerate() {
+        let pos = (idx + 1) as i64;
+        if is_folder {
+            tx.execute(
+                "UPDATE chapter_folders
+                 SET custom_order = ?1, custom_order_updated_at = ?2, updated_at = ?2
+                 WHERE id = ?3 AND work_id = ?4",
+                params![pos, now, item_id, work_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE chapters
+                 SET custom_order = ?1, custom_order_updated_at = ?2, updated_at = ?2
+                 WHERE id = ?3 AND work_id = ?4",
+                params![pos, now, item_id, work_id],
+            )?;
+        }
     }
     tx.execute(
         "UPDATE works
@@ -1911,7 +2361,58 @@ pub fn reorder_work_chapters(
     get_work_detail(conn, work_id)
 }
 
-/// 清空作品的手动拖拽排序并恢复按名称自然升序。
+/// 持久化子文件夹内部各话的手动排序（仅更新该文件夹下分话的 `custom_order`，不影响作者顶层排序）。
+pub fn reorder_folder_chapters(
+    conn: &mut Connection,
+    folder_id: i64,
+    ordered_chapter_ids: &[i64],
+) -> CoreResult<WorkDetailResponse> {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT work_id, rel_path FROM chapter_folders WHERE id = ?1 AND deleted_at IS NULL",
+            [folder_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((work_id, folder_rel)) = row else {
+        return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}")));
+    };
+
+    let (all_chapters, _) = list_chapters_and_folders_for_work(conn, work_id)?;
+    let folder_chapters: Vec<i64> = all_chapters
+        .iter()
+        .filter(|c| c.folder_rel_path.as_deref() == Some(folder_rel.as_str()))
+        .map(|c| c.id)
+        .collect();
+    let valid_set: HashSet<i64> = folder_chapters.iter().copied().collect();
+    let mut final_order: Vec<i64> = Vec::with_capacity(folder_chapters.len());
+    let mut seen: HashSet<i64> = HashSet::new();
+    for &cid in ordered_chapter_ids {
+        if valid_set.contains(&cid) && seen.insert(cid) {
+            final_order.push(cid);
+        }
+    }
+    for cid in folder_chapters {
+        if seen.insert(cid) {
+            final_order.push(cid);
+        }
+    }
+
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    for (idx, cid) in final_order.into_iter().enumerate() {
+        tx.execute(
+            "UPDATE chapters
+             SET custom_order = ?1, custom_order_updated_at = ?2, updated_at = ?2
+             WHERE id = ?3 AND work_id = ?4",
+            params![(idx + 1) as i64, now, cid, work_id],
+        )?;
+    }
+    tx.commit()?;
+    get_work_detail(conn, work_id)
+}
+
+/// 清空作品的手动拖拽排序（含子文件夹排序）并恢复按名称自然升序。
 pub fn reset_work_chapter_order(
     conn: &mut Connection,
     work_id: i64,
@@ -1935,6 +2436,12 @@ pub fn reset_work_chapter_order(
         params![now, work_id],
     )?;
     tx.execute(
+        "UPDATE chapter_folders
+         SET custom_order = 0, custom_order_updated_at = ?1, updated_at = ?1
+         WHERE work_id = ?2 AND deleted_at IS NULL",
+        params![now, work_id],
+    )?;
+    tx.execute(
         "UPDATE works
          SET chapter_sort_mode = 'alphabet',
              chapter_sort_dir = 'asc',
@@ -1944,6 +2451,99 @@ pub fn reset_work_chapter_order(
         params![now, work_id],
     )?;
     tx.commit()?;
+    get_work_detail(conn, work_id)
+}
+
+/// 修改子文件夹中文译名（空串视为清除译名回退原目录名）。
+pub fn patch_folder(
+    conn: &Connection,
+    folder_id: i64,
+    patch: &FolderPatchRequest,
+) -> CoreResult<WorkDetailResponse> {
+    let work_id: i64 = conn
+        .query_row(
+            "SELECT work_id FROM chapter_folders WHERE id = ?1 AND deleted_at IS NULL",
+            [folder_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::NotFound(format!("未找到文件夹 id={folder_id}")))?;
+    let now = now_unix_ms();
+    if let Some(title) = &patch.translated_title {
+        let trimmed = title.trim();
+        let val = (!trimmed.is_empty()).then_some(trimmed);
+        conn.execute(
+            "UPDATE chapter_folders
+             SET translated_title = ?1, title_updated_at = ?2, updated_at = ?2
+             WHERE id = ?3",
+            params![val, now, folder_id],
+        )?;
+    }
+    get_work_detail(conn, work_id)
+}
+
+/// 对子文件夹内全部篇目执行批量动作（已读/未读、珍藏、标记、加入/设置个人清单）。
+pub fn batch_folder_action(
+    conn: &mut Connection,
+    folder_id: i64,
+    req: &BatchFolderRequest,
+) -> CoreResult<WorkDetailResponse> {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT work_id, rel_path FROM chapter_folders WHERE id = ?1 AND deleted_at IS NULL",
+            [folder_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((work_id, folder_rel)) = row else {
+        return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}")));
+    };
+
+    let chapter_ids: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM chapters
+             WHERE work_id = ?1 AND folder_rel_path = ?2 AND deleted_at IS NULL",
+        )?;
+        let rows = stmt
+            .query_map(params![work_id, &folder_rel], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    match req.action.as_str() {
+        "set_read_state" | "set_good_doujin" | "add_to_personal_lists" => {
+            let batch_req = BatchChaptersRequest {
+                chapter_ids,
+                action: req.action.clone(),
+                is_read: req.is_read,
+                active: req.active,
+                list_ids: req.list_ids.clone(),
+            };
+            batch_update_chapters(conn, &batch_req)?;
+        }
+        "set_flag" => {
+            let active = req.active.unwrap_or(true);
+            for cid in chapter_ids {
+                set_chapter_flag(conn, cid, active)?;
+            }
+        }
+        "set_personal_lists" => {
+            for cid in chapter_ids {
+                crate::db::personal_lists::set_chapter_personal_lists(
+                    conn,
+                    cid,
+                    &req.list_ids,
+                    req.note.as_deref(),
+                )?;
+            }
+        }
+        other => {
+            return Err(CoreError::InvalidInput(format!(
+                "不支持的文件夹批量操作: {other}"
+            )));
+        }
+    }
+
     get_work_detail(conn, work_id)
 }
 
@@ -3193,6 +3793,139 @@ pub fn get_work_cover_info(conn: &Connection, work_id: i64) -> CoreResult<WorkCo
     })
 }
 
+#[derive(Debug, Clone)]
+pub struct FolderCoverInfo {
+    pub folder_id: i64,
+    pub work_id: i64,
+    pub rel_path: String,
+    pub custom_cover_hash: Option<String>,
+    pub cover_source_chapter_rel: Option<String>,
+    pub cover_source_page_index: Option<i64>,
+    pub custom_cover_path: Option<String>,
+    pub custom_cover_updated_at: i64,
+    pub local_cover_path: Option<String>,
+    pub local_cover_mtime: i64,
+    pub first_chapter_id: Option<i64>,
+}
+
+pub fn get_folder_cover_dir(conn: &Connection, folder_id: i64) -> CoreResult<Option<PathBuf>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT r.path, f.rel_path
+             FROM chapter_folders f
+             JOIN works w ON w.id = f.work_id
+             JOIN library_roots r ON r.id = w.root_id
+             WHERE f.id = ?1 AND f.deleted_at IS NULL AND w.deleted_at IS NULL",
+            [folder_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((root_path, rel_path)) = row else {
+        return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}")));
+    };
+    let abs_path = PathBuf::from(root_path).join(rel_path);
+    if abs_path.exists() && abs_path.is_dir() {
+        Ok(Some(abs_path))
+    } else {
+        Ok(None)
+    }
+}
+
+pub fn get_folder_cover_info(conn: &Connection, folder_id: i64) -> CoreResult<FolderCoverInfo> {
+    let row: Option<(
+        i64,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        i64,
+        Option<String>,
+        i64,
+    )> = conn
+        .query_row(
+            "SELECT work_id, rel_path, custom_cover_hash, cover_source_chapter_rel, cover_source_page_index,
+                    custom_cover_path, custom_cover_updated_at, local_cover_path, local_cover_mtime
+             FROM chapter_folders
+             WHERE id = ?1 AND deleted_at IS NULL",
+            [folder_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((
+        work_id,
+        rel_path,
+        custom_cover_hash,
+        cover_source_chapter_rel,
+        cover_source_page_index,
+        custom_cover_path,
+        custom_cover_updated_at,
+        local_cover_path,
+        local_cover_mtime,
+    )) = row
+    else {
+        return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}")));
+    };
+
+    let first_chapter_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM chapters
+             WHERE work_id = ?1 AND folder_rel_path = ?2 AND deleted_at IS NULL
+             ORDER BY CASE WHEN custom_order > 0 THEN 0 ELSE 1 END, custom_order ASC, rel_path ASC
+             LIMIT 1",
+            params![work_id, &rel_path],
+            |r| r.get(0),
+        )
+        .optional()?;
+
+    Ok(FolderCoverInfo {
+        folder_id,
+        work_id,
+        rel_path,
+        custom_cover_hash,
+        cover_source_chapter_rel,
+        cover_source_page_index,
+        custom_cover_path,
+        custom_cover_updated_at,
+        local_cover_path,
+        local_cover_mtime,
+        first_chapter_id,
+    })
+}
+
+pub fn find_folder_id_by_rel_path(
+    conn: &Connection,
+    work_id: i64,
+    target_rel: &str,
+) -> CoreResult<Option<i64>> {
+    let norm_target = crate::sync::normalize_rel_path(target_rel);
+    if norm_target.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, rel_path FROM chapter_folders WHERE work_id = ?1 AND deleted_at IS NULL",
+    )?;
+    let rows = stmt.query_map([work_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows.flatten() {
+        if crate::sync::normalize_rel_path(&row.1) == norm_target {
+            return Ok(Some(row.0));
+        }
+    }
+    Ok(None)
+}
+
 pub fn get_chapter_cover_info(conn: &Connection, chapter_id: i64) -> CoreResult<ChapterCoverInfo> {
     let row: Option<(Option<String>, Option<i64>, Option<String>)> = conn
         .query_row(
@@ -3282,21 +4015,62 @@ struct RandomCandidate {
     chapter_id: i64,
     work_title: String,
     chapter_title: String,
+    rel_path: String,
+    folder_rel_path: Option<String>,
     read_page: i64,
     page_count: i64,
     is_read: bool,
     is_good_doujin: bool,
 }
 
+/// 按「顶层条目（直属单篇 + 子文件夹）等概率抽取 → 抽中多话文件夹时落到最早未读话（全已读则第 1 话）」策略选出 1 篇。
+fn pick_fair_candidate_in_work(
+    candidates: &[RandomCandidate],
+    rng: &mut impl rand::Rng,
+) -> Option<RandomCandidate> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut by_entry: HashMap<String, Vec<&RandomCandidate>> = HashMap::new();
+    for c in candidates {
+        let key = c
+            .folder_rel_path
+            .clone()
+            .unwrap_or_else(|| format!("ch:{}", c.chapter_id));
+        by_entry.entry(key).or_default().push(c);
+    }
+    let keys: Vec<String> = by_entry.keys().cloned().collect();
+    let picked_key = keys.choose(rng)?;
+    let mut group = by_entry.remove(picked_key)?;
+    if group.len() == 1 {
+        return Some(group[0].clone());
+    }
+    group.sort_by(|a, b| {
+        natural_cmp(&a.rel_path, &b.rel_path).then_with(|| a.chapter_id.cmp(&b.chapter_id))
+    });
+    group
+        .iter()
+        .find(|c| !c.is_read)
+        .copied()
+        .or_else(|| group.first().copied())
+        .cloned()
+}
+
 fn query_in_work_candidates(conn: &Connection, work_id: i64) -> CoreResult<Vec<RandomCandidate>> {
     let mut stmt = conn.prepare(
         "SELECT w.id, c.id,
                 COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title),
-                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title),
+                CASE
+                    WHEN cfld.id IS NOT NULL THEN COALESCE(NULLIF(TRIM(cfld.translated_title), ''), cfld.original_title) || ' · ' || COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title)
+                    ELSE COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title)
+                END,
+                c.rel_path, c.folder_rel_path,
                 c.read_page, c.page_count, c.is_read,
                 CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END
          FROM chapters c
          JOIN works w ON w.id = c.work_id
+         LEFT JOIN chapter_folders cfld
+           ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
          LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
          WHERE w.id = ?1 AND w.deleted_at IS NULL AND c.deleted_at IS NULL",
     )?;
@@ -3307,10 +4081,12 @@ fn query_in_work_candidates(conn: &Connection, work_id: i64) -> CoreResult<Vec<R
                 chapter_id: row.get(1)?,
                 work_title: row.get(2)?,
                 chapter_title: row.get(3)?,
-                read_page: row.get(4)?,
-                page_count: row.get(5)?,
-                is_read: row.get::<_, i64>(6)? != 0,
-                is_good_doujin: row.get::<_, i64>(7)? != 0,
+                rel_path: row.get(4)?,
+                folder_rel_path: row.get(5)?,
+                read_page: row.get(6)?,
+                page_count: row.get(7)?,
+                is_read: row.get::<_, i64>(8)? != 0,
+                is_good_doujin: row.get::<_, i64>(9)? != 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -3331,11 +4107,17 @@ fn query_good_doujin_candidates(
     let sql = format!(
         "SELECT w.id, c.id,
                 COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title),
-                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title),
+                CASE
+                    WHEN cfld.id IS NOT NULL THEN COALESCE(NULLIF(TRIM(cfld.translated_title), ''), cfld.original_title) || ' · ' || COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title)
+                    ELSE COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title)
+                END,
+                c.rel_path, c.folder_rel_path,
                 c.read_page, c.page_count, c.is_read,
                 CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END
          FROM works w
          JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
+         LEFT JOIN chapter_folders cfld
+           ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
          LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
          WHERE w.deleted_at IS NULL AND w.hidden_at IS NULL {where_root}
            AND EXISTS (
@@ -3352,10 +4134,12 @@ fn query_good_doujin_candidates(
                 chapter_id: row.get(1)?,
                 work_title: row.get(2)?,
                 chapter_title: row.get(3)?,
-                read_page: row.get(4)?,
-                page_count: row.get(5)?,
-                is_read: row.get::<_, i64>(6)? != 0,
-                is_good_doujin: row.get::<_, i64>(7)? != 0,
+                rel_path: row.get(4)?,
+                folder_rel_path: row.get(5)?,
+                read_page: row.get(6)?,
+                page_count: row.get(7)?,
+                is_read: row.get::<_, i64>(8)? != 0,
+                is_good_doujin: row.get::<_, i64>(9)? != 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -3466,11 +4250,17 @@ fn query_filtered_candidates(
     let sql = format!(
         "{cte}
          SELECT cl.id, c.id, cl.display_title,
-                COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title),
+                CASE
+                    WHEN cfld.id IS NOT NULL THEN COALESCE(NULLIF(TRIM(cfld.translated_title), ''), cfld.original_title) || ' · ' || COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title)
+                    ELSE COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title)
+                END,
+                c.rel_path, c.folder_rel_path,
                 c.read_page, c.page_count, c.is_read,
                 CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END
          FROM classified cl
          JOIN chapters c ON c.work_id = cl.id AND c.deleted_at IS NULL
+         LEFT JOIN chapter_folders cfld
+           ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
          LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
          LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
          WHERE 1 = 1 {status_clause} {chapter_read_clause} {chapter_mark_clause} {personal_list_clause}"
@@ -3483,10 +4273,12 @@ fn query_filtered_candidates(
                 chapter_id: row.get(1)?,
                 work_title: row.get(2)?,
                 chapter_title: row.get(3)?,
-                read_page: row.get(4)?,
-                page_count: row.get(5)?,
-                is_read: row.get::<_, i64>(6)? != 0,
-                is_good_doujin: row.get::<_, i64>(7)? != 0,
+                rel_path: row.get(4)?,
+                folder_rel_path: row.get(5)?,
+                read_page: row.get(6)?,
+                page_count: row.get(7)?,
+                is_read: row.get::<_, i64>(8)? != 0,
+                is_good_doujin: row.get::<_, i64>(9)? != 0,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -3572,9 +4364,7 @@ pub fn pick_random_chapter(
             unread_only
         };
         let mut rng = rand::rng();
-        let picked = final_choices
-            .choose(&mut rng)
-            .cloned()
+        let picked = pick_fair_candidate_in_work(&final_choices, &mut rng)
             .ok_or_else(|| CoreError::NotFound("没有可抽取的篇目".to_string()))?;
         return Ok(RandomPickResponse {
             pool: RandomPoolKind::InWork,
@@ -3716,7 +4506,7 @@ pub fn pick_random_chapter(
         }
     }
 
-    // 6) 两级等概率抽取：先抽作品，再在作品内抽篇目
+    // 6) 三段公平抽取：先抽作者作品 → 再等概率抽顶层条目（直属单篇/文件夹）→ 文件夹内自动落到最早未读话
     let candidate_works = available_works.len();
     let mut rng = rand::rng();
     let picked_work_id = *available_works
@@ -3724,8 +4514,7 @@ pub fn pick_random_chapter(
         .ok_or_else(|| CoreError::NotFound("没有可抽取的候选作品".to_string()))?;
     let picked = by_work
         .get(&picked_work_id)
-        .and_then(|chs| chs.choose(&mut rng))
-        .cloned()
+        .and_then(|chs| pick_fair_candidate_in_work(chs, &mut rng))
         .ok_or_else(|| CoreError::NotFound("没有可抽取的候选篇目".to_string()))?;
 
     // 7) 作品级 UPSERT 写入冷却池并维持最新 50 部上限
@@ -4308,5 +5097,174 @@ mod tests {
         let reset = reset_work_chapter_order(&mut conn, wid).unwrap();
         assert_eq!(reset.work.chapter_sort_mode, "alphabet");
         assert!(reset.chapters.iter().all(|c| c.custom_order == 0));
+    }
+
+    #[test]
+    fn three_tier_folders_top_level_counts_search_fair_random_and_reorder() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(&dir.path().join("mienna.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES (?1, 'R', 1, ?2, ?2)",
+            params![dir.path().to_str().unwrap(), now],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+
+        // 1 个作者下：1 个直属单篇 + 1 个含 10 话的子文件夹
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, artist, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistF', 0, 'ArtistF', 'ArtistF', ?3, ?3)",
+            params![new_sync_uid(), root_id, now],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO chapter_folders (sync_uid, work_id, rel_path, original_title, translated_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistF/LongSeries', 'LongSeries', '超长连载中文名', ?3, ?3)",
+            params![new_sync_uid(), wid, now],
+        )
+        .unwrap();
+        let fid = conn.last_insert_rowid();
+
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, folder_rel_path, source_type, original_title, page_count, read_page, is_read, file_mtime, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistF/OneShot.cbz', NULL, 'zip', 'OneShot', 20, 0, 0, 200, ?3, ?3)",
+            params![new_sync_uid(), wid, now],
+        )
+        .unwrap();
+        let oneshot_id = conn.last_insert_rowid();
+
+        let mut ep_ids = Vec::new();
+        for idx in 1..=10 {
+            let is_read = if idx == 1 { 1 } else { 0 };
+            let read_page = if idx == 1 { 19 } else { 0 };
+            conn.execute(
+                "INSERT INTO chapters (sync_uid, work_id, rel_path, folder_rel_path, source_type, original_title, page_count, read_page, is_read, file_mtime, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'ArtistF/LongSeries', 'zip', ?4, 20, ?5, ?6, 100, ?7, ?7)",
+                params![
+                    new_sync_uid(),
+                    wid,
+                    format!("ArtistF/LongSeries/{idx:03}_Ep{idx}.cbz"),
+                    format!("{idx:03}_Ep{idx}"),
+                    read_page,
+                    is_read,
+                    now
+                ],
+            )
+            .unwrap();
+            ep_ids.push(conn.last_insert_rowid());
+        }
+
+        // 1) 顶层计数：直属单篇 + 文件夹 = 2 本，未读 = 2 本（因文件夹仍有未读话）
+        let detail = get_work_detail(&conn, wid).unwrap();
+        assert_eq!(detail.work.chapter_count, 2);
+        assert_eq!(detail.work.read_chapter_count, 0);
+        assert_eq!(detail.folders.len(), 1);
+        assert_eq!(detail.folders[0].id, fid);
+        assert_eq!(detail.folders[0].episode_count, 10);
+        assert_eq!(detail.folders[0].read_episode_count, 1);
+        assert_eq!(detail.folders[0].unread_episode_count, 9);
+        assert_eq!(detail.folders[0].display_title, "超长连载中文名");
+
+        // 2) list_works 筛选计数与详情严格同源，且按文件夹中文译名可命中搜索
+        let listed = list_works(
+            &conn,
+            &WorksQuery {
+                q: Some("超长连载".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].chapter_count, 2);
+        assert_eq!(listed.items[0].read_chapter_count, 0);
+        assert_eq!(
+            listed.items[0].matched_chapter_title.as_deref(),
+            Some("超长连载中文名")
+        );
+
+        // 3) 整组标已读 -> 顶层已读数升至 1；再标回未读恢复
+        let after_read = batch_folder_action(
+            &mut conn,
+            fid,
+            &BatchFolderRequest {
+                action: "set_read_state".to_string(),
+                is_read: Some(true),
+                active: None,
+                list_ids: vec![],
+                note: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(after_read.work.read_chapter_count, 1);
+        assert_eq!(after_read.folders[0].read_episode_count, 10);
+
+        // 重置为第 1 话已读、第 2~10 话未读
+        batch_folder_action(
+            &mut conn,
+            fid,
+            &BatchFolderRequest {
+                action: "set_read_state".to_string(),
+                is_read: Some(false),
+                active: None,
+                list_ids: vec![],
+                note: None,
+            },
+        )
+        .unwrap();
+        conn.execute("UPDATE chapters SET is_read = 1, read_page = 19 WHERE id = ?1", [ep_ids[0]])
+            .unwrap();
+
+        // 4) 三段公平随机：抽中文件夹必须落到最早未读话（Ep2，而非随机落到 Ep7），且单篇不会因连载 10 话而被 1:10 边缘化
+        let mut hit_oneshot = 0usize;
+        let mut hit_ep2 = 0usize;
+        let mut hit_other_ep = 0usize;
+        for _ in 0..80 {
+            let pick = pick_random_chapter(
+                &mut conn,
+                &RandomPickRequest::default(),
+            )
+            .unwrap();
+            if pick.chapter_id == oneshot_id {
+                hit_oneshot += 1;
+            } else if pick.chapter_id == ep_ids[1] {
+                hit_ep2 += 1;
+            } else {
+                hit_other_ep += 1;
+            }
+        }
+        assert_eq!(hit_other_ep, 0, "抽中文件夹必须落到最早未读话 Ep2");
+        assert!(hit_oneshot > 10 && hit_ep2 > 10, "单篇与多话文件夹应接近 1:1 公平概率，实际 oneshot={hit_oneshot}, ep2={hit_ep2}");
+
+        // 5) 顶层混合排序：把文件夹排在单篇之前，阅读器连续队列应先出文件夹全部分话、再出单篇
+        let reordered = reorder_work_top_entries(
+            &mut conn,
+            wid,
+            &[
+                ReorderWorkEntry {
+                    kind: "folder".to_string(),
+                    id: fid,
+                },
+                ReorderWorkEntry {
+                    kind: "chapter".to_string(),
+                    id: oneshot_id,
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(reordered.chapters.len(), 11);
+        assert_eq!(reordered.chapters[0].id, ep_ids[0]);
+        assert_eq!(reordered.chapters[10].id, oneshot_id);
+
+        // 6) 文件夹内手动微调排序：把 Ep3 提前到 Ep1 前面
+        let mut custom_ep_order = ep_ids.clone();
+        custom_ep_order.swap(0, 2);
+        let after_folder_reorder = reorder_folder_chapters(&mut conn, fid, &custom_ep_order).unwrap();
+        assert_eq!(after_folder_reorder.chapters[0].id, ep_ids[2]);
+        assert_eq!(after_folder_reorder.chapters[10].id, oneshot_id);
     }
 }

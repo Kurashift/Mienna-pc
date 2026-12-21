@@ -71,6 +71,17 @@ pub async fn merge_sync_handler(
                 tracing::warn!(work_id = wid, error = %err, "局域网同步后落盘作品 cover.jpg 失败");
             }
         }
+        for fid in &resp.cover_changed_folder_ids {
+            if let Err(err) = crate::server::reader::materialize_folder_local_cover_from_db(
+                &conn,
+                &st.thumb_cache,
+                &st.archive_cache,
+                *fid,
+                true,
+            ) {
+                tracing::warn!(folder_id = fid, error = %err, "局域网同步后落盘子文件夹 cover.jpg 失败");
+            }
+        }
         Ok::<_, CoreError>(resp)
     })
     .await??;
@@ -124,6 +135,21 @@ pub async fn put_sync_cover_handler(
                             &st.thumb_cache,
                             &st.archive_cache,
                             wid,
+                            true,
+                        );
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id FROM chapter_folders WHERE custom_cover_hash = ?1 AND deleted_at IS NULL",
+            ) {
+                if let Ok(rows) = stmt.query_map([&stored], |r| r.get::<_, i64>(0)) {
+                    for fid in rows.flatten() {
+                        let _ = crate::server::reader::materialize_folder_local_cover_from_db(
+                            &conn,
+                            &st.thumb_cache,
+                            &st.archive_cache,
+                            fid,
                             true,
                         );
                     }

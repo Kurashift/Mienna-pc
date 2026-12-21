@@ -71,6 +71,14 @@ pub struct PersonalListEntry {
     pub work_rel_path: String,
     pub chapter_id: Option<i64>,
     pub chapter_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_rel_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_display_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_episode_total: Option<i64>,
     pub chapter_read_page: Option<i64>,
     pub chapter_page_count: Option<i64>,
     pub chapter_is_read: Option<bool>,
@@ -396,10 +404,12 @@ pub fn list_personal_list_items(
              OR LOWER(COALESCE(w.translated_title, '')) LIKE ? \
              OR LOWER(COALESCE(c.original_title, '')) LIKE ? \
              OR LOWER(COALESCE(c.translated_title, '')) LIKE ? \
+             OR LOWER(COALESCE(cfld.original_title, '')) LIKE ? \
+             OR LOWER(COALESCE(cfld.translated_title, '')) LIKE ? \
              OR LOWER(i.note) LIKE ?)"
                 .to_string(),
         );
-        for _ in 0..5 {
+        for _ in 0..7 {
             bind.push(rusqlite::types::Value::Text(pat.clone()));
         }
     }
@@ -411,6 +421,9 @@ pub fn list_personal_list_items(
                 MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0)) AS work_cover_version, w.rel_path,
                 i.chapter_id,
                 CASE WHEN c.id IS NOT NULL THEN COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title) ELSE NULL END AS chapter_title,
+                cfld.id AS folder_id,
+                c.folder_rel_path,
+                CASE WHEN cfld.id IS NOT NULL THEN COALESCE(NULLIF(TRIM(cfld.translated_title), ''), cfld.original_title) ELSE NULL END AS folder_display_title,
                 c.read_page, c.page_count, c.is_read,
                 CASE WHEN c.id IS NOT NULL THEN MAX(c.updated_at, COALESCE(c.custom_cover_updated_at, 0)) ELSE NULL END AS chapter_cover_version,
                 i.note, i.added_at
@@ -418,13 +431,15 @@ pub fn list_personal_list_items(
          JOIN personal_lists l ON l.id = i.list_id
          JOIN works w ON w.id = i.work_id
          LEFT JOIN chapters c ON c.id = i.chapter_id
+         LEFT JOIN chapter_folders cfld
+           ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
          WHERE {}
          ORDER BY i.added_at DESC, i.id DESC",
         clauses.join(" AND ")
     );
 
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt
+    let mut rows = stmt
         .query_map(rusqlite::params_from_iter(bind.iter()), |r| {
             Ok(PersonalListEntry {
                 id: r.get(0)?,
@@ -438,15 +453,46 @@ pub fn list_personal_list_items(
                 work_rel_path: r.get(8)?,
                 chapter_id: r.get(9)?,
                 chapter_title: r.get(10)?,
-                chapter_read_page: r.get(11)?,
-                chapter_page_count: r.get(12)?,
-                chapter_is_read: r.get::<_, Option<i64>>(13)?.map(|v| v != 0),
-                chapter_updated_at: r.get(14)?,
-                note: r.get(15)?,
-                added_at: r.get(16)?,
+                folder_id: r.get(11)?,
+                folder_rel_path: r.get(12)?,
+                folder_display_title: r.get(13)?,
+                folder_episode_total: None,
+                chapter_read_page: r.get(14)?,
+                chapter_page_count: r.get(15)?,
+                chapter_is_read: r.get::<_, Option<i64>>(16)?.map(|v| v != 0),
+                chapter_updated_at: r.get(17)?,
+                note: r.get(18)?,
+                added_at: r.get(19)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
+
+    // 批量回填涉及文件夹的总话数（单次 SQL，无 N+1）
+    let folder_rels: HashSet<String> = rows
+        .iter()
+        .filter_map(|e| e.folder_rel_path.clone())
+        .collect();
+    if !folder_rels.is_empty() {
+        let mut counts_by_folder: HashMap<String, i64> = HashMap::new();
+        let mut cstmt = conn.prepare(
+            "SELECT folder_rel_path, COUNT(1)
+             FROM chapters
+             WHERE deleted_at IS NULL AND folder_rel_path IS NOT NULL
+             GROUP BY folder_rel_path",
+        )?;
+        for pair in cstmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+            .flatten()
+        {
+            counts_by_folder.insert(pair.0, pair.1);
+        }
+        for e in &mut rows {
+            if let Some(ref frel) = e.folder_rel_path {
+                e.folder_episode_total = counts_by_folder.get(frel).copied();
+            }
+        }
+    }
+
     Ok(rows)
 }
 
@@ -779,6 +825,8 @@ pub fn list_good_doujin_chapters(conn: &Connection, q: Option<&str>) -> CoreResu
          FROM good_doujins gd
          JOIN chapters c ON c.id = gd.chapter_id AND c.deleted_at IS NULL
          JOIN works w ON w.id = c.work_id AND w.deleted_at IS NULL AND w.hidden_at IS NULL
+         LEFT JOIN chapter_folders cfld
+           ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
          WHERE gd.deleted_at IS NULL",
     );
     let mut bind: Vec<rusqlite::types::Value> = Vec::new();
@@ -786,9 +834,10 @@ pub fn list_good_doujin_chapters(conn: &Connection, q: Option<&str>) -> CoreResu
         let pat = format!("%{}%", kw.to_lowercase());
         ids_sql.push_str(
             " AND (LOWER(w.original_title) LIKE ? OR LOWER(COALESCE(w.translated_title, '')) LIKE ? \
-              OR LOWER(c.original_title) LIKE ? OR LOWER(COALESCE(c.translated_title, '')) LIKE ?)",
+              OR LOWER(c.original_title) LIKE ? OR LOWER(COALESCE(c.translated_title, '')) LIKE ? \
+              OR LOWER(COALESCE(cfld.original_title, '')) LIKE ? OR LOWER(COALESCE(cfld.translated_title, '')) LIKE ?)",
         );
-        for _ in 0..4 {
+        for _ in 0..6 {
             bind.push(rusqlite::types::Value::Text(pat.clone()));
         }
     }
@@ -815,6 +864,8 @@ pub fn list_read_review_chapters(
         "SELECT c.id
          FROM chapters c
          JOIN works w ON w.id = c.work_id AND w.deleted_at IS NULL AND w.hidden_at IS NULL
+         LEFT JOIN chapter_folders cfld
+           ON cfld.work_id = c.work_id AND cfld.rel_path = c.folder_rel_path AND cfld.deleted_at IS NULL
          WHERE c.deleted_at IS NULL AND c.is_read = 1",
     );
     let mut bind: Vec<rusqlite::types::Value> = Vec::new();
@@ -822,9 +873,10 @@ pub fn list_read_review_chapters(
         let pat = format!("%{}%", kw.to_lowercase());
         ids_sql.push_str(
             " AND (LOWER(w.original_title) LIKE ? OR LOWER(COALESCE(w.translated_title, '')) LIKE ? \
-              OR LOWER(c.original_title) LIKE ? OR LOWER(COALESCE(c.translated_title, '')) LIKE ?)",
+              OR LOWER(c.original_title) LIKE ? OR LOWER(COALESCE(c.translated_title, '')) LIKE ? \
+              OR LOWER(COALESCE(cfld.original_title, '')) LIKE ? OR LOWER(COALESCE(cfld.translated_title, '')) LIKE ?)",
         );
-        for _ in 0..4 {
+        for _ in 0..6 {
             bind.push(rusqlite::types::Value::Text(pat.clone()));
         }
     }
@@ -1098,8 +1150,12 @@ pub fn list_unified_history(
         let Ok(ch) = get_chapter_item(conn, cid) else {
             continue;
         };
+        let display_ch_title = match ch.folder_display_title.as_deref() {
+            Some(ft) if !ft.trim().is_empty() => format!("{} · {}", ft.trim(), ch.display_title),
+            _ => ch.display_title.clone(),
+        };
         if let Some(ref kw) = keyword {
-            let hit = ch.display_title.to_lowercase().contains(kw)
+            let hit = display_ch_title.to_lowercase().contains(kw)
                 || ch.work_title.to_lowercase().contains(kw)
                 || ch.original_title.to_lowercase().contains(kw);
             if !hit {
@@ -1111,7 +1167,7 @@ pub fn list_unified_history(
             entry_key: format!("local:{cid}"),
             source_kind: "local".to_string(),
             work_title: ch.work_title.clone(),
-            chapter_title: ch.display_title.clone(),
+            chapter_title: display_ch_title,
             source_id: 0,
             read_at: eff_at,
             read_duration_ms: dur,

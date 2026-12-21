@@ -57,6 +57,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0009_local_cover_sync",
         sql: include_str!("../../migrations/0009_local_cover_sync.sql"),
     },
+    Migration {
+        version: 10,
+        name: "0010_chapter_folders",
+        sql: include_str!("../../migrations/0010_chapter_folders.sql"),
+    },
 ];
 
 fn now_unix_ms() -> i64 {

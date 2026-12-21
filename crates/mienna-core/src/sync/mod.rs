@@ -165,6 +165,32 @@ pub struct WorkSyncRecord {
     pub deleted_at: Option<i64>,
 }
 
+/// 三层本地子文件夹（多话作品壳）增量同步记录（可选扩展字段，100% 向后兼容旧版客户端）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FolderSyncRecord {
+    pub sync_uid: String,
+    pub work_sync_uid: String,
+    pub rel_path: String,
+    pub original_title: String,
+    pub translated_title: Option<String>,
+    #[serde(default)]
+    pub title_updated_at: i64,
+    #[serde(default)]
+    pub custom_cover_hash: Option<String>,
+    #[serde(default)]
+    pub cover_source_chapter_rel: Option<String>,
+    #[serde(default)]
+    pub cover_source_page_index: Option<i64>,
+    #[serde(default)]
+    pub custom_cover_updated_at: i64,
+    #[serde(default)]
+    pub custom_order: i64,
+    #[serde(default)]
+    pub custom_order_updated_at: i64,
+    pub updated_at: i64,
+    pub deleted_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChapterSyncRecord {
     pub sync_uid: String,
@@ -351,6 +377,8 @@ pub struct UnmatchedSyncItem {
 pub struct SyncChangesResponse {
     pub server_time: i64,
     pub works: Vec<WorkSyncRecord>,
+    #[serde(default)]
+    pub folders: Vec<FolderSyncRecord>,
     pub chapters: Vec<ChapterSyncRecord>,
     #[serde(default)]
     pub marks: Vec<MarkSyncRecord>,
@@ -415,6 +443,28 @@ pub struct IncomingWorkSync {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct IncomingFolderSync {
+    pub sync_uid: Option<String>,
+    pub rel_path: Option<String>,
+    pub translated_title: Option<String>,
+    #[serde(default)]
+    pub title_updated_at: Option<i64>,
+    #[serde(default)]
+    pub custom_cover_hash: Option<String>,
+    #[serde(default)]
+    pub cover_source_chapter_rel: Option<String>,
+    #[serde(default)]
+    pub cover_source_page_index: Option<i64>,
+    #[serde(default)]
+    pub custom_cover_updated_at: Option<i64>,
+    #[serde(default)]
+    pub custom_order: Option<i64>,
+    #[serde(default)]
+    pub custom_order_updated_at: Option<i64>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct IncomingChapterSync {
     pub sync_uid: Option<String>,
     pub content_hash: Option<String>,
@@ -448,7 +498,7 @@ pub struct IncomingChapterSync {
     pub updated_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncMergeRequest {
     pub client_id: String,
     #[serde(default = "default_client_name")]
@@ -457,6 +507,8 @@ pub struct SyncMergeRequest {
     pub since: i64,
     #[serde(default)]
     pub works: Vec<IncomingWorkSync>,
+    #[serde(default)]
+    pub folders: Vec<IncomingFolderSync>,
     #[serde(default)]
     pub chapters: Vec<IncomingChapterSync>,
     #[serde(default)]
@@ -485,6 +537,8 @@ fn default_client_name() -> String {
 pub struct SyncMergeResponse {
     pub server_time: i64,
     pub applied_works: usize,
+    #[serde(default)]
+    pub applied_folders: usize,
     pub applied_chapters: usize,
     #[serde(default)]
     pub applied_marks: usize,
@@ -499,10 +553,14 @@ pub struct SyncMergeResponse {
     #[serde(default)]
     pub applied_cooldowns: usize,
     pub unmatched_works: usize,
+    #[serde(default)]
+    pub unmatched_folders: usize,
     pub unmatched_chapters: usize,
     #[serde(default)]
     pub unmatched_details: Vec<UnmatchedSyncItem>,
     pub server_works: Vec<WorkSyncRecord>,
+    #[serde(default)]
+    pub server_folders: Vec<FolderSyncRecord>,
     pub server_chapters: Vec<ChapterSyncRecord>,
     #[serde(default)]
     pub server_marks: Vec<MarkSyncRecord>,
@@ -523,6 +581,9 @@ pub struct SyncMergeResponse {
     /// 本次合流中被远端更新或还原了作品主封面的本地 `work_id` 列表（仅进程内用于落盘目录 `cover.jpg`，不序列化到网络协议）。
     #[serde(skip)]
     pub cover_changed_work_ids: Vec<i64>,
+    /// 本次合流中被远端更新或还原了子文件夹封面的本地 `folder_id` 列表（仅进程内用于落盘 `<作者>/<作品目录>/cover.jpg`）。
+    #[serde(skip)]
+    pub cover_changed_folder_ids: Vec<i64>,
 }
 
 pub fn normalize_rel_path(raw: &str) -> String {
@@ -578,6 +639,38 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
                 chapter_prefs_updated_at: r.get(23)?,
                 updated_at: r.get(24)?,
                 deleted_at: r.get(25)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut f_stmt = conn.prepare(
+        "SELECT f.sync_uid, w.sync_uid, f.rel_path, f.original_title, f.translated_title,
+                f.title_updated_at,
+                f.custom_cover_hash, f.cover_source_chapter_rel, f.cover_source_page_index, f.custom_cover_updated_at,
+                f.custom_order, f.custom_order_updated_at,
+                f.updated_at, f.deleted_at
+         FROM chapter_folders f
+         JOIN works w ON w.id = f.work_id
+         WHERE f.updated_at > ?1
+         ORDER BY f.updated_at ASC",
+    )?;
+    let folders = f_stmt
+        .query_map([since], |r| {
+            Ok(FolderSyncRecord {
+                sync_uid: r.get(0)?,
+                work_sync_uid: r.get(1)?,
+                rel_path: r.get(2)?,
+                original_title: r.get(3)?,
+                translated_title: r.get(4)?,
+                title_updated_at: r.get(5)?,
+                custom_cover_hash: r.get(6)?,
+                cover_source_chapter_rel: r.get(7)?,
+                cover_source_page_index: r.get(8)?,
+                custom_cover_updated_at: r.get(9)?,
+                custom_order: r.get(10)?,
+                custom_order_updated_at: r.get(11)?,
+                updated_at: r.get(12)?,
+                deleted_at: r.get(13)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -821,6 +914,7 @@ pub fn get_sync_changes(conn: &Connection, since: i64) -> CoreResult<SyncChanges
     Ok(SyncChangesResponse {
         server_time,
         works,
+        folders,
         chapters,
         marks,
         collections,
@@ -860,6 +954,38 @@ pub(crate) fn find_local_work_id(
             .optional()?
         {
             return Ok(Some(id));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn find_local_folder_id(
+    conn: &Connection,
+    sync_uid: Option<&str>,
+    rel_path: Option<&str>,
+) -> CoreResult<Option<(i64, i64)>> {
+    if let Some(uid) = sync_uid.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(pair) = conn
+            .query_row(
+                "SELECT id, work_id FROM chapter_folders WHERE sync_uid = ?1 AND deleted_at IS NULL",
+                [uid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(Some(pair));
+        }
+    }
+    if let Some(rel) = rel_path.map(normalize_rel_path).filter(|s| !s.is_empty()) {
+        if let Some(pair) = conn
+            .query_row(
+                "SELECT id, work_id FROM chapter_folders WHERE rel_path = ?1 AND deleted_at IS NULL LIMIT 1",
+                [&rel],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(Some(pair));
         }
     }
     Ok(None)
@@ -917,6 +1043,7 @@ pub fn merge_sync_changes(
 ) -> CoreResult<SyncMergeResponse> {
     let now = now_unix_ms();
     let mut applied_works = 0usize;
+    let mut applied_folders = 0usize;
     let mut applied_chapters = 0usize;
     let mut applied_marks = 0usize;
     let mut applied_collections = 0usize;
@@ -925,9 +1052,11 @@ pub fn merge_sync_changes(
     let mut applied_ledger_records = 0usize;
     let mut applied_cooldowns = 0usize;
     let mut unmatched_works = 0usize;
+    let mut unmatched_folders = 0usize;
     let mut unmatched_chapters = 0usize;
     let mut unmatched_details: Vec<UnmatchedSyncItem> = Vec::new();
     let mut cover_changed_work_ids: Vec<i64> = Vec::new();
+    let mut cover_changed_folder_ids: Vec<i64> = Vec::new();
 
     let tx = conn.transaction()?;
 
@@ -1344,6 +1473,212 @@ pub fn merge_sync_changes(
             applied_works += 1;
             if cover_overwritten_by_remote {
                 cover_changed_work_ids.push(work_id);
+            }
+        }
+    }
+
+    // 1.5) 合并三层本地子文件夹（译名、自定义封面与顶层手动排序 LWW）
+    for inc in &req.folders {
+        let Some((folder_id, _work_id)) =
+            find_local_folder_id(&tx, inc.sync_uid.as_deref(), inc.rel_path.as_deref())?
+        else {
+            unmatched_folders += 1;
+            unmatched_details.push(UnmatchedSyncItem {
+                kind: "folder".to_string(),
+                rel_path: inc.rel_path.clone(),
+                sync_uid: inc.sync_uid.clone(),
+                reason: "本机书库未找到对应相对路径或 sync_uid 的子文件夹".to_string(),
+            });
+            continue;
+        };
+
+        let (
+            local_trans,
+            local_title_updated,
+            local_cover_hash,
+            local_cover_rel,
+            local_cover_page,
+            local_cover_updated,
+            local_custom_order,
+            local_custom_order_updated,
+            local_updated,
+        ): (
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = tx.query_row(
+            "SELECT translated_title, title_updated_at,
+                    custom_cover_hash, cover_source_chapter_rel, cover_source_page_index, custom_cover_updated_at,
+                    custom_order, custom_order_updated_at, updated_at
+             FROM chapter_folders WHERE id = ?1",
+            [folder_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )?;
+
+        let remote_row_ts = clamp_remote_ts(inc.updated_at, now);
+        let remote_title_ts = clamp_remote_ts(
+            inc.title_updated_at.filter(|v| *v > 0).unwrap_or(remote_row_ts),
+            now,
+        );
+        let eff_local_title_ts = if local_title_updated > 0 {
+            local_title_updated
+        } else {
+            local_updated
+        };
+        let mut changed = false;
+
+        let (merged_trans, merged_title_ts) = match (
+            local_trans.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            inc.translated_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (None, Some(rt)) => {
+                changed = true;
+                (Some(rt.to_string()), eff_local_title_ts.max(remote_title_ts))
+            }
+            (Some(lt), Some(rt)) if remote_title_ts > eff_local_title_ts && lt != rt => {
+                changed = true;
+                (Some(rt.to_string()), remote_title_ts)
+            }
+            _ => (local_trans, eff_local_title_ts),
+        };
+
+        let remote_cover_hash = inc
+            .custom_cover_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let remote_cover_rel = inc
+            .cover_source_chapter_rel
+            .as_deref()
+            .map(normalize_rel_path)
+            .filter(|s| !s.is_empty());
+        let remote_cover_page = inc.cover_source_page_index.filter(|&p| p >= 0);
+        let remote_cover_ts = clamp_remote_ts(inc.custom_cover_updated_at.unwrap_or(0), now);
+        let has_remote_cover = remote_cover_hash.is_some()
+            || (remote_cover_rel.is_some() && remote_cover_page.is_some());
+        let local_has_cover = local_cover_hash.is_some()
+            || local_cover_rel.is_some()
+            || local_cover_page.is_some();
+
+        let mut cover_overwritten_by_remote = false;
+        let (merged_cover_hash, merged_cover_rel, merged_cover_page, merged_cover_updated) =
+            if has_remote_cover && remote_cover_ts > local_cover_updated {
+                if remote_cover_hash != local_cover_hash
+                    || remote_cover_rel != local_cover_rel
+                    || remote_cover_page != local_cover_page
+                {
+                    changed = true;
+                    cover_overwritten_by_remote = true;
+                }
+                (
+                    remote_cover_hash,
+                    remote_cover_rel,
+                    remote_cover_page,
+                    remote_cover_ts,
+                )
+            } else if !has_remote_cover && remote_cover_ts > 0 && remote_cover_ts > local_cover_updated {
+                if local_has_cover || local_cover_updated > 0 {
+                    changed = true;
+                    cover_overwritten_by_remote = true;
+                    (None, None, None, remote_cover_ts)
+                } else {
+                    (None, None, None, local_cover_updated)
+                }
+            } else if local_cover_hash.is_some()
+                && remote_cover_hash == local_cover_hash
+                && local_cover_rel.is_none()
+                && remote_cover_rel.is_some()
+                && remote_cover_page.is_some()
+            {
+                changed = true;
+                (
+                    local_cover_hash,
+                    remote_cover_rel,
+                    remote_cover_page,
+                    local_cover_updated.max(remote_cover_ts),
+                )
+            } else {
+                (
+                    local_cover_hash,
+                    local_cover_rel,
+                    local_cover_page,
+                    local_cover_updated,
+                )
+            };
+
+        let remote_co_ts = clamp_remote_ts(inc.custom_order_updated_at.unwrap_or(0), now);
+        let (merged_custom_order, merged_custom_order_updated) = match inc.custom_order {
+            Some(rco) if remote_co_ts > local_custom_order_updated => {
+                if rco != local_custom_order {
+                    changed = true;
+                }
+                (rco, remote_co_ts)
+            }
+            Some(rco) if rco > 0 && local_custom_order == 0 && local_custom_order_updated == 0 => {
+                changed = true;
+                (rco, remote_co_ts.max(remote_row_ts))
+            }
+            _ => (local_custom_order, local_custom_order_updated),
+        };
+
+        if changed {
+            let new_ts = local_updated
+                .max(remote_row_ts)
+                .max(merged_title_ts)
+                .max(merged_cover_updated)
+                .max(merged_custom_order_updated);
+            tx.execute(
+                "UPDATE chapter_folders
+                 SET translated_title = ?1,
+                     title_updated_at = ?2,
+                     custom_cover_hash = ?3,
+                     cover_source_chapter_rel = ?4,
+                     cover_source_page_index = ?5,
+                     custom_cover_updated_at = ?6,
+                     custom_cover_path = CASE WHEN ?7 = 1 THEN NULL ELSE custom_cover_path END,
+                     custom_order = ?8,
+                     custom_order_updated_at = ?9,
+                     updated_at = ?10
+                 WHERE id = ?11",
+                params![
+                    merged_trans,
+                    merged_title_ts,
+                    merged_cover_hash,
+                    merged_cover_rel,
+                    merged_cover_page,
+                    merged_cover_updated,
+                    i64::from(cover_overwritten_by_remote),
+                    merged_custom_order,
+                    merged_custom_order_updated,
+                    new_ts,
+                    folder_id,
+                ],
+            )?;
+            applied_folders += 1;
+            if cover_overwritten_by_remote {
+                cover_changed_folder_ids.push(folder_id);
             }
         }
     }
@@ -2277,6 +2612,7 @@ pub fn merge_sync_changes(
     Ok(SyncMergeResponse {
         server_time: delta.server_time,
         applied_works,
+        applied_folders,
         applied_chapters,
         applied_marks,
         applied_collections,
@@ -2285,9 +2621,11 @@ pub fn merge_sync_changes(
         applied_ledger_records,
         applied_cooldowns,
         unmatched_works,
+        unmatched_folders,
         unmatched_chapters,
         unmatched_details,
         server_works: delta.works,
+        server_folders: delta.folders,
         server_chapters: delta.chapters,
         server_marks: delta.marks,
         server_collections: delta.collections,
@@ -2298,6 +2636,7 @@ pub fn merge_sync_changes(
         server_ledger_records: delta.ledger_records,
         server_random_cooldowns: delta.random_cooldowns,
         cover_changed_work_ids,
+        cover_changed_folder_ids,
     })
 }
 
@@ -2401,6 +2740,7 @@ mod tests {
                 personal_list_items: vec![],
                 ledger_records: vec![],
                 random_cooldowns: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2446,6 +2786,7 @@ mod tests {
                 personal_list_items: vec![],
                 ledger_records: vec![],
                 random_cooldowns: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2553,6 +2894,7 @@ mod tests {
                     work_rel_path: Some("ArtistX".to_string()),
                     picked_at: t1,
                 }],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2645,6 +2987,7 @@ mod tests {
                 personal_list_items: vec![],
                 ledger_records: vec![],
                 random_cooldowns: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2686,6 +3029,7 @@ mod tests {
                 personal_list_items: vec![],
                 ledger_records: vec![],
                 random_cooldowns: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2782,6 +3126,7 @@ mod tests {
                 personal_list_items: vec![],
                 ledger_records: vec![],
                 random_cooldowns: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2873,6 +3218,7 @@ mod tests {
                 personal_list_items: vec![],
                 ledger_records: vec![],
                 random_cooldowns: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2932,6 +3278,7 @@ mod tests {
                 personal_list_items: vec![],
                 ledger_records: vec![],
                 random_cooldowns: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3010,6 +3357,7 @@ mod tests {
                 personal_list_items: vec![],
                 ledger_records: vec![],
                 random_cooldowns: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3048,6 +3396,7 @@ mod tests {
                 personal_list_items: vec![],
                 ledger_records: vec![],
                 random_cooldowns: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3091,6 +3440,7 @@ mod tests {
                 personal_list_items: vec![],
                 ledger_records: vec![],
                 random_cooldowns: vec![],
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3115,5 +3465,103 @@ mod tests {
             .unwrap();
         assert!(ch_reset.is_none());
         assert_eq!(cts_reset, ts_reset);
+    }
+
+    #[test]
+    fn sync_merges_folders_translation_cover_and_order_with_lww() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms() - 10_000;
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/Lib', 'Lib', 1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        let w_uid = new_sync_uid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistF', 0, 'ArtistF', ?3, ?3)",
+            params![w_uid, root_id, now],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+        let f_uid = new_sync_uid();
+        conn.execute(
+            "INSERT INTO chapter_folders (sync_uid, work_id, rel_path, original_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistF/SeriesX', 'SeriesX', ?3, ?3)",
+            params![f_uid, wid, now],
+        )
+        .unwrap();
+        let fid = conn.last_insert_rowid();
+
+        let ts1 = now + 2000;
+        let hash1 = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+        let resp1 = merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                folders: vec![IncomingFolderSync {
+                    sync_uid: None,
+                    rel_path: Some("ArtistF/SeriesX".to_string()),
+                    translated_title: Some("同步文件夹译名".to_string()),
+                    title_updated_at: Some(ts1),
+                    custom_cover_hash: Some(hash1.to_string()),
+                    cover_source_chapter_rel: Some("ArtistF/SeriesX/001.cbz".to_string()),
+                    cover_source_page_index: Some(3),
+                    custom_cover_updated_at: Some(ts1),
+                    custom_order: Some(2),
+                    custom_order_updated_at: Some(ts1),
+                    updated_at: ts1,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resp1.applied_folders, 1);
+        assert_eq!(resp1.cover_changed_folder_ids, vec![fid]);
+        assert_eq!(resp1.server_folders.len(), 1);
+        assert_eq!(
+            resp1.server_folders[0].translated_title.as_deref(),
+            Some("同步文件夹译名")
+        );
+
+        // 远端显式还原文件夹封面
+        let ts2 = now + 4000;
+        let resp2 = merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                folders: vec![IncomingFolderSync {
+                    sync_uid: Some(f_uid),
+                    rel_path: Some("ArtistF/SeriesX".to_string()),
+                    custom_cover_hash: None,
+                    cover_source_chapter_rel: None,
+                    cover_source_page_index: None,
+                    custom_cover_updated_at: Some(ts2),
+                    updated_at: ts2,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(resp2.applied_folders, 1);
+        assert_eq!(resp2.cover_changed_folder_ids, vec![fid]);
+        let cov_after: Option<String> = conn
+            .query_row(
+                "SELECT custom_cover_hash FROM chapter_folders WHERE id = ?1",
+                [fid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(cov_after.is_none());
     }
 }

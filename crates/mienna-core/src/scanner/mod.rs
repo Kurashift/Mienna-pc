@@ -174,10 +174,18 @@ impl ScanCoordinator {
 struct DiscoveredChapter {
     abs_path: PathBuf,
     rel_path: String,
+    folder_rel_path: Option<String>,
     source_type: SourceType,
     file_size: i64,
     file_mtime: i64,
     initial_page_count: i64,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredFolder {
+    rel_path: String,
+    original_title: String,
+    local_cover_path: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -187,6 +195,7 @@ struct DiscoveredWork {
     original_title: String,
     artist: Option<String>,
     local_cover_path: Option<String>,
+    folders: Vec<DiscoveredFolder>,
     chapters: Vec<DiscoveredChapter>,
 }
 
@@ -213,11 +222,25 @@ struct ExistingChapter {
     id: i64,
     work_id: i64,
     rel_path: String,
+    folder_rel_path: Option<String>,
     source_type: String,
     content_hash: Option<String>,
     file_size: i64,
     file_mtime: i64,
     page_count: i64,
+    deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+struct ExistingFolder {
+    id: i64,
+    work_id: i64,
+    rel_path: String,
+    original_title: String,
+    local_cover_path: Option<String>,
+    local_cover_mtime: i64,
+    custom_cover_hash: Option<String>,
+    custom_cover_updated_at: i64,
     deleted_at: Option<i64>,
 }
 
@@ -228,13 +251,6 @@ fn normalize_rel_path(root: &Path, path: &Path) -> Option<String> {
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
     Some(parts.join("/"))
-}
-
-fn parent_rel(rel: &str) -> &str {
-    match rel.rsplit_once('/') {
-        Some((parent, _)) => parent,
-        None => "",
-    }
 }
 
 fn leaf_name(rel: &str) -> &str {
@@ -319,6 +335,7 @@ fn discover_library(root_path: &Path) -> CoreResult<DiscoveredLibrary> {
                     chapters.push(DiscoveredChapter {
                         abs_path: path.to_path_buf(),
                         rel_path,
+                        folder_rel_path: None,
                         source_type,
                         file_size,
                         file_mtime,
@@ -378,6 +395,7 @@ fn discover_library(root_path: &Path) -> CoreResult<DiscoveredLibrary> {
                 chapters.push(DiscoveredChapter {
                     abs_path: dir_path.clone(),
                     rel_path,
+                    folder_rel_path: None,
                     source_type: SourceType::Dir,
                     file_size,
                     file_mtime: file_mtime_secs(&dir_path),
@@ -409,80 +427,90 @@ fn discover_library(root_path: &Path) -> CoreResult<DiscoveredLibrary> {
     })
 }
 
-/// 按两层映射与 Mihon Local Source 规范将篇目归组为作品：
+/// 从规范化相对路径推导 `(work_rel, folder_rel_path)`（三层封顶模型，兼容 2 层与 3 层 Mihon LocalSource）：
+/// - 1 段（如 `Solo.cbz` / `SoloDir`）：根目录裸放单篇 → `(rel_path, None)`；
+/// - 2 段（如 `Author/Book.cbz` 或 `Author/BookDir`）：直属单篇 → `(Author, None)`；
+/// - ≥3 段（如 `Author/Series/Ep1.cbz` 或更深嵌套）：`Author` 为 Work，`Author/Series` 为唯一一层子文件夹，超深路径兜底归入该子文件夹。
+pub fn split_work_and_folder_rel(chapter_rel_path: &str) -> (String, Option<String>) {
+    let mut segs = chapter_rel_path.split('/').filter(|s| !s.is_empty());
+    let Some(first) = segs.next() else {
+        return (chapter_rel_path.to_string(), None);
+    };
+    let Some(second) = segs.next() else {
+        // 根目录直接裸放的单篇归档或散图目录
+        return (first.to_string(), None);
+    };
+    if segs.next().is_some() {
+        // ≥3 层：第一层为作者/合集 Work，第二层为子文件夹
+        (first.to_string(), Some(format!("{first}/{second}")))
+    } else {
+        // 标准 2 层：第一层为作者/合集 Work，第二层为直属篇目
+        (first.to_string(), None)
+    }
+}
+
+/// 按三层封顶模型与 Mihon Local Source 规范将篇目归组为作品（作者）与可选子文件夹：
 /// - 根目录直接裸放的归档/散图目录各自为单篇作品；
-/// - 根目录下的作品容器目录（多篇，或含 cover.* / 单归档的 Mihon 作品目录）统一归为 1 部作品，杜绝重复；
-/// - 归组结束后统一按实际章节数计算 `is_single_chapter`，绝不遗留脏标志。
+/// - 根目录下的第一层目录统一作为 Work（作者/合集），其下支持直属篇目与 1 层子文件夹共存；
+/// - 仅当无子文件夹且仅含 1 篇时 `is_single_chapter = true`，避免越过子文件夹直接打开。
 fn group_chapters_into_works(
     chapters: Vec<DiscoveredChapter>,
     dir_covers: &HashMap<String, String>,
 ) -> Vec<DiscoveredWork> {
-    let mut subtree_counts: HashMap<String, usize> = HashMap::new();
-    for ch in &chapters {
-        let mut cursor = parent_rel(&ch.rel_path);
-        while !cursor.is_empty() {
-            *subtree_counts.entry(cursor.to_string()).or_insert(0) += 1;
-            cursor = parent_rel(cursor);
-        }
-    }
-
     let mut work_map: HashMap<String, DiscoveredWork> = HashMap::new();
+    let mut work_folder_sets: HashMap<String, HashSet<String>> = HashMap::new();
 
-    for ch in chapters {
-        let mut group_dir: Option<String> = None;
-        let direct_parent = parent_rel(&ch.rel_path);
-        let mut cursor = direct_parent;
-        while !cursor.is_empty() {
-            if subtree_counts.get(cursor).copied().unwrap_or(0) > 1 {
-                group_dir = Some(cursor.to_string());
-                break;
-            }
-            cursor = parent_rel(cursor);
-        }
-
-        // Mihon Local Source 兼容：单篇目录（如 `<root>/<作者或作品目录>/cover.jpg + 1个.cbz`）
-        // 直接以该作品目录为 Work，不再丢弃目录名或产生孤立重复条目。
-        if group_dir.is_none() && !direct_parent.is_empty() {
-            let is_top_level_dir = !direct_parent.contains('/');
-            if dir_covers.contains_key(direct_parent)
-                || (is_top_level_dir && ch.source_type != SourceType::Dir)
-            {
-                group_dir = Some(direct_parent.to_string());
-            }
-        }
-
-        if let Some(dir_rel) = group_dir {
-            let dir_title = leaf_name(&dir_rel).to_string();
-            let local_cover = dir_covers.get(&dir_rel).cloned();
-            let entry = work_map.entry(dir_rel.clone()).or_insert_with(|| DiscoveredWork {
-                rel_path: dir_rel,
-                is_single_chapter: false,
-                original_title: dir_title.clone(),
-                artist: Some(dir_title),
-                local_cover_path: local_cover,
-                chapters: Vec::new(),
-            });
-            entry.chapters.push(ch);
-        } else {
+    for mut ch in chapters {
+        let has_slash = ch.rel_path.contains('/');
+        if !has_slash {
             let work_title = title_from_chapter(&ch.rel_path, ch.source_type);
             let work_rel = ch.rel_path.clone();
             let local_cover = dir_covers.get(&work_rel).cloned();
+            ch.folder_rel_path = None;
             let entry = work_map.entry(work_rel.clone()).or_insert_with(|| DiscoveredWork {
                 rel_path: work_rel,
                 is_single_chapter: true,
                 original_title: work_title,
                 artist: None,
                 local_cover_path: local_cover,
+                folders: Vec::new(),
                 chapters: Vec::new(),
             });
             entry.chapters.push(ch);
+            continue;
         }
+
+        let (work_rel, folder_rel) = split_work_and_folder_rel(&ch.rel_path);
+        ch.folder_rel_path = folder_rel.clone();
+        let dir_title = leaf_name(&work_rel).to_string();
+        let local_cover = dir_covers.get(&work_rel).cloned();
+        let entry = work_map.entry(work_rel.clone()).or_insert_with(|| DiscoveredWork {
+            rel_path: work_rel.clone(),
+            is_single_chapter: false,
+            original_title: dir_title.clone(),
+            artist: Some(dir_title),
+            local_cover_path: local_cover,
+            folders: Vec::new(),
+            chapters: Vec::new(),
+        });
+        if let Some(frel) = folder_rel {
+            let seen = work_folder_sets.entry(work_rel).or_default();
+            if seen.insert(frel.clone()) {
+                entry.folders.push(DiscoveredFolder {
+                    original_title: leaf_name(&frel).to_string(),
+                    local_cover_path: dir_covers.get(&frel).cloned(),
+                    rel_path: frel,
+                });
+            }
+        }
+        entry.chapters.push(ch);
     }
 
     let mut works: Vec<DiscoveredWork> = work_map.into_values().collect();
     for w in &mut works {
         w.chapters.sort_by(|a, b| natural_cmp(&a.rel_path, &b.rel_path));
-        w.is_single_chapter = w.chapters.len() == 1;
+        w.folders.sort_by(|a, b| natural_cmp(&a.rel_path, &b.rel_path));
+        w.is_single_chapter = w.chapters.len() == 1 && w.folders.is_empty();
         if w.local_cover_path.is_none() {
             w.local_cover_path = dir_covers.get(&w.rel_path).cloned();
         }
@@ -540,7 +568,7 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
 
     let existing_chapters: Vec<ExistingChapter> = {
         let mut stmt = conn.prepare(
-            "SELECT c.id, c.work_id, c.rel_path, c.source_type, c.content_hash,
+            "SELECT c.id, c.work_id, c.rel_path, c.folder_rel_path, c.source_type, c.content_hash,
                     c.file_size, c.file_mtime, c.page_count, c.deleted_at
              FROM chapters c
              JOIN works w ON w.id = c.work_id
@@ -552,17 +580,56 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                     id: row.get(0)?,
                     work_id: row.get(1)?,
                     rel_path: row.get(2)?,
-                    source_type: row.get(3)?,
-                    content_hash: row.get(4)?,
-                    file_size: row.get(5)?,
-                    file_mtime: row.get(6)?,
-                    page_count: row.get(7)?,
+                    folder_rel_path: row.get(3)?,
+                    source_type: row.get(4)?,
+                    content_hash: row.get(5)?,
+                    file_size: row.get(6)?,
+                    file_mtime: row.get(7)?,
+                    page_count: row.get(8)?,
+                    deleted_at: row.get(9)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+
+    let existing_folders: Vec<ExistingFolder> = {
+        let mut stmt = conn.prepare(
+            "SELECT f.id, f.work_id, f.rel_path, f.original_title, f.local_cover_path,
+                    f.local_cover_mtime, f.custom_cover_hash, f.custom_cover_updated_at, f.deleted_at
+             FROM chapter_folders f
+             JOIN works w ON w.id = f.work_id
+             WHERE w.root_id = ?1",
+        )?;
+        let rows = stmt
+            .query_map([root_id], |row| {
+                Ok(ExistingFolder {
+                    id: row.get(0)?,
+                    work_id: row.get(1)?,
+                    rel_path: row.get(2)?,
+                    original_title: row.get(3)?,
+                    local_cover_path: row.get(4)?,
+                    local_cover_mtime: row.get(5)?,
+                    custom_cover_hash: row.get(6)?,
+                    custom_cover_updated_at: row.get(7)?,
                     deleted_at: row.get(8)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
+
+    let mut folder_by_rel: HashMap<String, ExistingFolder> = HashMap::new();
+    for f in &existing_folders {
+        folder_by_rel
+            .entry(f.rel_path.clone())
+            .and_modify(|curr| {
+                if curr.deleted_at.is_some() && f.deleted_at.is_none() {
+                    *curr = f.clone();
+                }
+            })
+            .or_insert_with(|| f.clone());
+    }
 
     let work_by_id: HashMap<i64, ExistingWork> =
         existing_works.iter().cloned().map(|w| (w.id, w)).collect();
@@ -648,7 +715,11 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
 
     let mut active_work_ids: HashSet<i64> = HashSet::new();
     let mut active_chapter_ids: HashSet<i64> = HashSet::new();
+    let mut active_folder_ids: HashSet<i64> = HashSet::new();
     let mut reclaimed_chapter_ids: HashSet<i64> = HashSet::new();
+    let mut reclaimed_folder_ids: HashSet<i64> = HashSet::new();
+    let mut folder_reclaim_votes: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut pending_folders: Vec<(i64, DiscoveredFolder)> = Vec::new();
     let mut chapters_added = 0usize;
     let mut chapters_reclaimed = 0usize;
 
@@ -820,6 +891,9 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
         };
 
         active_work_ids.insert(work_id);
+        for f in &w.folders {
+            pending_folders.push((work_id, f.clone()));
+        }
         let mut work_had_new_chapter = false;
 
         // 2) 解析或认领每个 Chapter
@@ -837,6 +911,7 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                     existing_ch.page_count
                 };
                 let changed = existing_ch.work_id != work_id
+                    || existing_ch.folder_rel_path != ch.folder_rel_path
                     || existing_ch.source_type != ch.source_type.as_str()
                     || existing_ch.file_size != ch.file_size
                     || existing_ch.file_mtime != ch.file_mtime
@@ -848,17 +923,19 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                     tx.execute(
                         "UPDATE chapters
                          SET work_id = ?1,
-                             source_type = ?2,
-                             content_hash = ?3,
-                             original_title = ?4,
-                             page_count = ?5,
-                             file_size = ?6,
-                             file_mtime = ?7,
+                             folder_rel_path = ?2,
+                             source_type = ?3,
+                             content_hash = ?4,
+                             original_title = ?5,
+                             page_count = ?6,
+                             file_size = ?7,
+                             file_mtime = ?8,
                              deleted_at = NULL,
-                             updated_at = ?8
-                         WHERE id = ?9",
+                             updated_at = ?9
+                         WHERE id = ?10",
                         params![
                             work_id,
+                            &ch.folder_rel_path,
                             ch.source_type.as_str(),
                             content_hash,
                             &ch_title,
@@ -869,7 +946,7 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                             existing_ch.id
                         ],
                     )?;
-                    // 同步迁移该篇目挂在旧 work_id 下的好本子 / 标记归属，避免合集重组后标记失效
+                    // 同步迁移该篇目挂在旧 work_id 下的好本子 / 标记 / 个人清单归属，避免合集重组后标记失效
                     if existing_ch.work_id != work_id {
                         tx.execute(
                             "UPDATE good_doujins SET work_id = ?1 WHERE chapter_id = ?2",
@@ -877,6 +954,10 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                         )?;
                         tx.execute(
                             "UPDATE chapter_flags SET work_id = ?1 WHERE chapter_id = ?2",
+                            params![work_id, existing_ch.id],
+                        )?;
+                        tx.execute(
+                            "UPDATE personal_list_items SET work_id = ?1 WHERE chapter_id = ?2",
                             params![work_id, existing_ch.id],
                         )?;
                     }
@@ -906,6 +987,17 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                 if let Some(old_ch) = reclaimed {
                     reclaimed_chapter_ids.insert(old_ch.id);
                     chapters_reclaimed += 1;
+                    if let (Some(old_f), Some(new_f)) =
+                        (&old_ch.folder_rel_path, &ch.folder_rel_path)
+                    {
+                        if old_f != new_f {
+                            *folder_reclaim_votes
+                                .entry(new_f.clone())
+                                .or_default()
+                                .entry(old_f.clone())
+                                .or_insert(0) += 1;
+                        }
+                    }
                     let page_count = if ch.initial_page_count > 0 {
                         ch.initial_page_count
                     } else {
@@ -915,17 +1007,19 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                         "UPDATE chapters
                          SET work_id = ?1,
                              rel_path = ?2,
-                             source_type = ?3,
-                             original_title = ?4,
-                             page_count = ?5,
-                             file_size = ?6,
-                             file_mtime = ?7,
+                             folder_rel_path = ?3,
+                             source_type = ?4,
+                             original_title = ?5,
+                             page_count = ?6,
+                             file_size = ?7,
+                             file_mtime = ?8,
                              deleted_at = NULL,
-                             updated_at = ?8
-                         WHERE id = ?9",
+                             updated_at = ?9
+                         WHERE id = ?10",
                         params![
                             work_id,
                             &ch.rel_path,
+                            &ch.folder_rel_path,
                             ch.source_type.as_str(),
                             &ch_title,
                             page_count,
@@ -944,6 +1038,10 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                             "UPDATE chapter_flags SET work_id = ?1 WHERE chapter_id = ?2",
                             params![work_id, old_ch.id],
                         )?;
+                        tx.execute(
+                            "UPDATE personal_list_items SET work_id = ?1 WHERE chapter_id = ?2",
+                            params![work_id, old_ch.id],
+                        )?;
                     }
                     active_chapter_ids.insert(old_ch.id);
                 } else {
@@ -951,14 +1049,15 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                     let content_hash = computed_hashes.get(&ch.rel_path).cloned();
                     tx.execute(
                         "INSERT INTO chapters (
-                            sync_uid, work_id, rel_path, source_type, content_hash,
+                            sync_uid, work_id, rel_path, folder_rel_path, source_type, content_hash,
                             original_title, page_count, file_size, file_mtime,
                             created_at, updated_at
-                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)",
+                        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
                         params![
                             sync_uid,
                             work_id,
                             &ch.rel_path,
+                            &ch.folder_rel_path,
                             ch.source_type.as_str(),
                             content_hash,
                             &ch_title,
@@ -982,7 +1081,160 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
         }
     }
 
-    // 3) 软标记已消失的 chapter 与无活跃 chapter 的 work
+    // 2.5) 同步与认领 chapter_folders（保留文件夹译名、自定义封面、外部 cover.* 双向感知与排序）
+    let discovered_folder_rels: HashSet<String> = pending_folders
+        .iter()
+        .map(|(_, f)| f.rel_path.clone())
+        .collect();
+    for (work_id, folder) in &pending_folders {
+        let disk_cover_mtime = folder
+            .local_cover_path
+            .as_deref()
+            .map(|p| crate::archive::local_cover::file_mtime_ms(Path::new(p)))
+            .unwrap_or(0);
+
+        if let Some(existing_f) = folder_by_rel.get(&folder.rel_path) {
+            let external_cover_updated = disk_cover_mtime > 0
+                && ((existing_f.local_cover_mtime > 0
+                    && disk_cover_mtime > existing_f.local_cover_mtime)
+                    || (existing_f.local_cover_path.is_none()
+                        && (existing_f.custom_cover_updated_at == 0
+                            || disk_cover_mtime > existing_f.custom_cover_updated_at + 1000))
+                    || (existing_f.local_cover_mtime == 0
+                        && existing_f.custom_cover_updated_at > 0
+                        && disk_cover_mtime > existing_f.custom_cover_updated_at + 1000));
+
+            if external_cover_updated {
+                tx.execute(
+                    "UPDATE chapter_folders
+                     SET work_id = ?1,
+                         original_title = ?2,
+                         local_cover_path = ?3,
+                         local_cover_mtime = ?4,
+                         custom_cover_hash = NULL,
+                         custom_cover_path = NULL,
+                         cover_source_chapter_rel = NULL,
+                         cover_source_page_index = NULL,
+                         custom_cover_updated_at = ?5,
+                         deleted_at = NULL,
+                         updated_at = ?5
+                     WHERE id = ?6",
+                    params![
+                        work_id,
+                        &folder.original_title,
+                        &folder.local_cover_path,
+                        disk_cover_mtime,
+                        now,
+                        existing_f.id
+                    ],
+                )?;
+            } else {
+                let next_local_mtime = if disk_cover_mtime == 0 {
+                    0
+                } else if existing_f.local_cover_mtime > 0 {
+                    existing_f.local_cover_mtime
+                } else if existing_f.custom_cover_hash.is_none() {
+                    disk_cover_mtime
+                } else {
+                    0
+                };
+                let changed = existing_f.work_id != *work_id
+                    || existing_f.original_title != folder.original_title
+                    || existing_f.local_cover_path != folder.local_cover_path
+                    || existing_f.local_cover_mtime != next_local_mtime
+                    || existing_f.deleted_at.is_some();
+                if changed {
+                    tx.execute(
+                        "UPDATE chapter_folders
+                         SET work_id = ?1,
+                             original_title = ?2,
+                             local_cover_path = ?3,
+                             local_cover_mtime = ?4,
+                             deleted_at = NULL,
+                             updated_at = ?5
+                         WHERE id = ?6",
+                        params![
+                            work_id,
+                            &folder.original_title,
+                            &folder.local_cover_path,
+                            next_local_mtime,
+                            now,
+                            existing_f.id
+                        ],
+                    )?;
+                }
+            }
+            active_folder_ids.insert(existing_f.id);
+        } else {
+            // 若该新子目录的分话多数认领自某个已消失的旧子目录，则原位认领旧 chapter_folders 以保住译名与封面
+            let reclaimed_old_folder = folder_reclaim_votes
+                .get(&folder.rel_path)
+                .and_then(|votes| {
+                    votes
+                        .iter()
+                        .filter(|(old_rel, _)| !discovered_folder_rels.contains(*old_rel))
+                        .max_by_key(|(_, cnt)| *cnt)
+                        .and_then(|(old_rel, _)| folder_by_rel.get(old_rel))
+                        .filter(|of| !reclaimed_folder_ids.contains(&of.id))
+                        .cloned()
+                });
+
+            if let Some(old_f) = reclaimed_old_folder {
+                reclaimed_folder_ids.insert(old_f.id);
+                let next_local_mtime = if disk_cover_mtime == 0 {
+                    0
+                } else if old_f.local_cover_mtime > 0 {
+                    old_f.local_cover_mtime
+                } else if old_f.custom_cover_hash.is_none() {
+                    disk_cover_mtime
+                } else {
+                    0
+                };
+                tx.execute(
+                    "UPDATE chapter_folders
+                     SET work_id = ?1,
+                         rel_path = ?2,
+                         original_title = ?3,
+                         local_cover_path = ?4,
+                         local_cover_mtime = ?5,
+                         deleted_at = NULL,
+                         updated_at = ?6
+                     WHERE id = ?7",
+                    params![
+                        work_id,
+                        &folder.rel_path,
+                        &folder.original_title,
+                        &folder.local_cover_path,
+                        next_local_mtime,
+                        now,
+                        old_f.id
+                    ],
+                )?;
+                active_folder_ids.insert(old_f.id);
+            } else {
+                let sync_uid = new_sync_uid();
+                tx.execute(
+                    "INSERT INTO chapter_folders (
+                        sync_uid, work_id, rel_path, original_title,
+                        local_cover_path, local_cover_mtime,
+                        created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                    params![
+                        sync_uid,
+                        work_id,
+                        &folder.rel_path,
+                        &folder.original_title,
+                        &folder.local_cover_path,
+                        disk_cover_mtime,
+                        now
+                    ],
+                )?;
+                active_folder_ids.insert(tx.last_insert_rowid());
+            }
+        }
+    }
+
+    // 3) 软标记已消失的 chapter、chapter_folders 与无活跃 chapter 的 work
     let mut chapters_removed = 0usize;
     for old_ch in &existing_chapters {
         if old_ch.deleted_at.is_none() && !active_chapter_ids.contains(&old_ch.id) {
@@ -991,6 +1243,15 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                 params![now, old_ch.id],
             )?;
             chapters_removed += 1;
+        }
+    }
+
+    for old_f in &existing_folders {
+        if old_f.deleted_at.is_none() && !active_folder_ids.contains(&old_f.id) {
+            tx.execute(
+                "UPDATE chapter_folders SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, old_f.id],
+            )?;
         }
     }
 
@@ -1254,5 +1515,132 @@ mod tests {
         assert_eq!(works[1].1, 1, "单篇目录应保持唯一作品且 is_single_chapter = 1");
         assert!(works[1].2.as_deref().unwrap_or("").ends_with("cover.webp"));
         assert_eq!(works[1].3, 1);
+    }
+
+    #[test]
+    fn maps_three_tier_subfolders_and_reclaims_folder_metadata_on_rename() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("local");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let author = root.join("Airandou");
+        std::fs::create_dir_all(&author).unwrap();
+        // 1) 直属单篇 CBZ（2 层）
+        write_cbz(
+            &author.join("SingleBook.cbz"),
+            &[("01.png", make_png(600, 900, [10, 20, 30]))],
+        );
+        // 2) 传统 2 层散图目录（应保留为直属单篇，folder_rel_path IS NULL）
+        let img_ch = author.join("LooseSingleDir");
+        std::fs::create_dir_all(&img_ch).unwrap();
+        std::fs::write(img_ch.join("cover.jpg"), make_png(600, 900, [5, 5, 5])).unwrap();
+        std::fs::write(img_ch.join("01.png"), make_png(600, 900, [15, 25, 35])).unwrap();
+        // 3) 3 层多话子文件夹（含 cover.jpg 与 2 个分话 CBZ）
+        let series_dir = author.join("IslandSeries");
+        std::fs::create_dir_all(&series_dir).unwrap();
+        std::fs::write(
+            series_dir.join("cover.jpg"),
+            make_png(600, 900, [200, 100, 50]),
+        )
+        .unwrap();
+        write_cbz(
+            &series_dir.join("001_第1話.cbz"),
+            &[("01.png", make_png(600, 900, [111, 22, 33]))],
+        );
+        write_cbz(
+            &series_dir.join("002_第2話.cbz"),
+            &[("01.png", make_png(600, 900, [44, 55, 166]))],
+        );
+        // 4) 超深 4 层兜底（应归入 Author/DeepSeries 文件夹，不拆出独立 Work）
+        write_cbz(
+            &author.join("DeepSeries").join("PartA").join("01.cbz"),
+            &[("01.png", make_png(600, 900, [99, 88, 77]))],
+        );
+
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let root_id: i64 = {
+            let conn = db.get_conn().unwrap();
+            let now = now_unix_ms();
+            conn.execute(
+                "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+                 VALUES (?1, 'local', 1, ?2, ?2)",
+                params![root.display().to_string(), now],
+            )
+            .unwrap();
+            conn.last_insert_rowid()
+        };
+
+        let r1 = scan_root(&db, root_id).unwrap();
+        assert_eq!(r1.works_total, 1, "全部应归属唯一顶层作者 Work Airandou");
+        assert_eq!(r1.chapters_total, 5);
+
+        let conn = db.get_conn().unwrap();
+        // 验证 2 层单篇与 2 层散图目录的 folder_rel_path 均为 NULL
+        let direct_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chapters WHERE deleted_at IS NULL AND folder_rel_path IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(direct_count, 2);
+
+        // 验证 chapter_folders 正确建出 2 个文件夹（IslandSeries + DeepSeries）
+        let (orig_fid, orig_fuid, f_cover): (i64, String, Option<String>) = conn
+            .query_row(
+                "SELECT id, sync_uid, local_cover_path FROM chapter_folders
+                 WHERE rel_path = 'Airandou/IslandSeries' AND deleted_at IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert!(f_cover.as_deref().unwrap_or("").ends_with("cover.jpg"));
+
+        // 给文件夹写中文译名与排序，并给第 1 话写进度
+        conn.execute(
+            "UPDATE chapter_folders SET translated_title = '海岛物语', custom_order = 7 WHERE id = ?1",
+            [orig_fid],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE chapters SET read_page = 3, is_read = 1 WHERE rel_path = 'Airandou/IslandSeries/001_第1話.cbz'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 外部重命名该多话文件夹：IslandSeries -> IslandSeries_v2
+        std::fs::rename(&series_dir, author.join("IslandSeries_v2")).unwrap();
+
+        let r2 = scan_root(&db, root_id).unwrap();
+        assert_eq!(r2.works_total, 1);
+        assert_eq!(r2.chapters_total, 5);
+        assert_eq!(r2.chapters_reclaimed, 2);
+        assert_eq!(r2.chapters_removed, 0);
+
+        // 验证文件夹 id、sync_uid、中文译名、排序以及分话进度全部原位保留！
+        let conn = db.get_conn().unwrap();
+        let (new_fid, new_fuid, trans, ord): (i64, String, Option<String>, i64) = conn
+            .query_row(
+                "SELECT id, sync_uid, translated_title, custom_order FROM chapter_folders
+                 WHERE rel_path = 'Airandou/IslandSeries_v2' AND deleted_at IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(new_fid, orig_fid);
+        assert_eq!(new_fuid, orig_fuid);
+        assert_eq!(trans.as_deref(), Some("海岛物语"));
+        assert_eq!(ord, 7);
+
+        let (ep1_read, ep1_page): (i64, i64) = conn
+            .query_row(
+                "SELECT is_read, read_page FROM chapters
+                 WHERE rel_path = 'Airandou/IslandSeries_v2/001_第1話.cbz' AND deleted_at IS NULL",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((ep1_read, ep1_page), (1, 3));
     }
 }

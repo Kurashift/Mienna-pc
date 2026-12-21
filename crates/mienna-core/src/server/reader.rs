@@ -439,6 +439,83 @@ pub async fn set_cover_handler(
         let webp = encode_thumbnail_webp(&raw, 480, 720)?;
 
         match req.target.as_str() {
+            "folder" => {
+                let ts = now_unix_ms();
+                let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
+                let (folder_id, folder_dir) = {
+                    let conn = st.db.get_conn()?;
+                    let ch_item = queries::get_chapter_item(&conn, chapter_id)?;
+                    let fid = ch_item.folder_id.ok_or_else(|| {
+                        CoreError::InvalidInput("当前篇目不属于子文件夹，无法设为文件夹封面".to_string())
+                    })?;
+                    let dir = queries::get_folder_cover_dir(&conn, fid)?;
+                    (fid, dir)
+                };
+                let local_written = match folder_dir {
+                    Some(ref dir) => match local_cover::write_work_local_cover(dir, &raw) {
+                        Ok((p, mtime_ms)) => Some((p.display().to_string(), mtime_ms)),
+                        Err(err) => {
+                            tracing::warn!(
+                                folder_id = folder_id,
+                                error = %err,
+                                "写入子文件夹 cover.jpg 失败，已回退内部缓存"
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                let conn = st.db.get_conn()?;
+                if let Some((ref cover_path, cover_mtime)) = local_written {
+                    conn.execute(
+                        "UPDATE chapter_folders
+                         SET custom_cover_hash = ?1,
+                             custom_cover_path = NULL,
+                             cover_source_chapter_rel = ?2,
+                             cover_source_page_index = ?3,
+                             local_cover_path = ?4,
+                             local_cover_mtime = ?5,
+                             custom_cover_updated_at = ?6,
+                             updated_at = ?6
+                         WHERE id = ?7 AND deleted_at IS NULL",
+                        rusqlite::params![
+                            hash,
+                            &loc.rel_path,
+                            req.page_index as i64,
+                            cover_path,
+                            cover_mtime,
+                            ts,
+                            folder_id
+                        ],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE chapter_folders
+                         SET custom_cover_hash = ?1,
+                             custom_cover_path = NULL,
+                             cover_source_chapter_rel = ?2,
+                             cover_source_page_index = ?3,
+                             custom_cover_updated_at = ?4,
+                             updated_at = ?4
+                         WHERE id = ?5 AND deleted_at IS NULL",
+                        rusqlite::params![
+                            hash,
+                            &loc.rel_path,
+                            req.page_index as i64,
+                            ts,
+                            folder_id
+                        ],
+                    )?;
+                }
+                st.sync.mark_dirty();
+                Ok::<_, CoreError>(serde_json::json!({
+                    "target": "folder",
+                    "folder_id": folder_id,
+                    "cover_hash": hash,
+                    "local_cover_written": local_written.is_some(),
+                    "updated_at": ts
+                }))
+            }
             "chapter" => {
                 let key = format!("ch_{chapter_id}_custom");
                 let path = st.thumb_cache.cover_cache_path(&key);
@@ -1032,6 +1109,375 @@ pub async fn get_work_cover_handler(
     Ok(image_response(bytes, "image/webp", "public, max-age=3600"))
 }
 
+/// 获取多话子文件夹封面（5 级优先级，与作品封面同源：外部 cover.* 感知 → sync_covers → 页指针 → 磁盘 cover.* → 首话封面）。
+pub async fn get_folder_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+) -> CoreResult<Response> {
+    let st = Arc::clone(&state);
+    let bytes = tokio::task::spawn_blocking(move || {
+        let info = {
+            let conn = st.db.get_conn()?;
+            queries::get_folder_cover_info(&conn, folder_id)?
+        };
+
+        // 0) 外部改动自动感知：子文件夹 cover.* 被外部更新时自动刷新同步缓存
+        if let Some(ref local_cover) = info.local_cover_path {
+            let p = std::path::PathBuf::from(local_cover);
+            if p.exists() && p.is_file() {
+                let disk_mtime_ms = local_cover::file_mtime_ms(&p);
+                let external_newer = disk_mtime_ms > 0
+                    && ((info.local_cover_mtime > 0 && disk_mtime_ms > info.local_cover_mtime)
+                        || (info.local_cover_mtime == 0
+                            && info.custom_cover_updated_at > 0
+                            && disk_mtime_ms > info.custom_cover_updated_at + 1000));
+                if external_newer {
+                    if let Ok(raw) = std::fs::read(&p) {
+                        if let Ok(webp) = encode_thumbnail_webp(&raw, 480, 720) {
+                            if !webp.is_empty() {
+                                if let Ok(new_hash) =
+                                    crate::sync::store_sync_cover(&st.thumb_cache, &webp)
+                                {
+                                    let now = now_unix_ms();
+                                    if let Ok(conn) = st.db.get_conn() {
+                                        let _ = conn.execute(
+                                            "UPDATE chapter_folders
+                                             SET custom_cover_hash = ?1,
+                                                 custom_cover_path = NULL,
+                                                 cover_source_chapter_rel = NULL,
+                                                 cover_source_page_index = NULL,
+                                                 local_cover_mtime = ?2,
+                                                 custom_cover_updated_at = ?3,
+                                                 updated_at = ?3
+                                             WHERE id = ?4 AND deleted_at IS NULL",
+                                            rusqlite::params![
+                                                &new_hash,
+                                                disk_mtime_ms,
+                                                now,
+                                                folder_id
+                                            ],
+                                        );
+                                        st.sync.mark_dirty();
+                                    }
+                                }
+                                return Ok(webp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1) 跨端同步自定义封面哈希
+        if let Some(ref hash) = info.custom_cover_hash {
+            if let Ok(Some(bytes)) = crate::sync::load_sync_cover(&st.thumb_cache, hash) {
+                if !bytes.is_empty() {
+                    return Ok(bytes);
+                }
+            }
+        }
+
+        // 2) 零字节页指针
+        if let (Some(ch_rel), Some(page_idx)) = (
+            info.cover_source_chapter_rel.as_ref(),
+            info.cover_source_page_index.filter(|&p| p >= 0),
+        ) {
+            let target_ch = {
+                let conn = st.db.get_conn()?;
+                queries::find_chapter_id_by_rel_path(&conn, info.work_id, ch_rel)?
+            };
+            if let Some(ch_id) = target_ch {
+                if let Ok(webp) = load_chapter_page_cover_webp(&st, ch_id, page_idx as usize) {
+                    if !webp.is_empty() {
+                        return Ok(webp);
+                    }
+                }
+            }
+        }
+
+        // 3) 本地历史自定义封面路径
+        if let Some(custom) = info.custom_cover_path {
+            let p = std::path::PathBuf::from(custom);
+            if p.exists() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if !bytes.is_empty() {
+                        return Ok(bytes);
+                    }
+                }
+            }
+        }
+
+        // 4) 子文件夹内自带的 cover.* 文件
+        if let Some(local_cover) = info.local_cover_path {
+            let p = std::path::PathBuf::from(&local_cover);
+            if p.exists() && p.is_file() {
+                let mtime_ms = local_cover::file_mtime_ms(&p);
+                let cache_key = format!("folder_local_{folder_id}_{mtime_ms}");
+                let cache_path = st.thumb_cache.cover_cache_path(&cache_key);
+                if let Ok(webp) = st.thumb_cache.get_or_generate(&cache_path, 380, 570, || {
+                    let raw = std::fs::read(&p)?;
+                    Ok(raw)
+                }) {
+                    if !webp.is_empty() {
+                        return Ok(webp);
+                    }
+                }
+            }
+        }
+
+        // 5) 兜底：该文件夹首话封面
+        let chapter_id = info
+            .first_chapter_id
+            .ok_or_else(|| CoreError::NotFound(format!("文件夹 id={folder_id} 没有可用分话封面")))?;
+        load_chapter_cover_webp(&st, chapter_id)
+    })
+    .await??;
+
+    Ok(image_response(bytes, "image/webp", "public, max-age=3600"))
+}
+
+/// 上传/拖放本地图片替换子文件夹封面（同步落盘 `<作者>/<作品目录>/cover.jpg`）。
+pub async fn upload_folder_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    body: Bytes,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let result = tokio::task::spawn_blocking(move || {
+        let raw_bytes = resolve_uploaded_cover_bytes(&body)?;
+        let webp = encode_thumbnail_webp(&raw_bytes, 480, 720)?;
+        let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
+        let folder_dir = {
+            let conn = st.db.get_conn()?;
+            queries::get_folder_cover_dir(&conn, folder_id)?
+        };
+        let local_written = match folder_dir {
+            Some(ref dir) => match local_cover::write_work_local_cover(dir, &raw_bytes) {
+                Ok((p, mtime_ms)) => Some((p.display().to_string(), mtime_ms)),
+                Err(err) => {
+                    tracing::warn!(
+                        folder_id = folder_id,
+                        error = %err,
+                        "上传文件夹封面写入 cover.jpg 失败，已回退内部缓存"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+        let now = now_unix_ms();
+        let conn = st.db.get_conn()?;
+        let affected = if let Some((ref cover_path, cover_mtime)) = local_written {
+            conn.execute(
+                "UPDATE chapter_folders
+                 SET custom_cover_hash = ?1,
+                     custom_cover_path = NULL,
+                     cover_source_chapter_rel = NULL,
+                     cover_source_page_index = NULL,
+                     local_cover_path = ?2,
+                     local_cover_mtime = ?3,
+                     custom_cover_updated_at = ?4,
+                     updated_at = ?4
+                 WHERE id = ?5 AND deleted_at IS NULL",
+                rusqlite::params![&hash, cover_path, cover_mtime, now, folder_id],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE chapter_folders
+                 SET custom_cover_hash = ?1,
+                     custom_cover_path = NULL,
+                     cover_source_chapter_rel = NULL,
+                     cover_source_page_index = NULL,
+                     custom_cover_updated_at = ?2,
+                     updated_at = ?2
+                 WHERE id = ?3 AND deleted_at IS NULL",
+                rusqlite::params![&hash, now, folder_id],
+            )?
+        };
+        if affected == 0 {
+            return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}")));
+        }
+        st.sync.mark_dirty();
+        Ok::<_, CoreError>(serde_json::json!({
+            "target": "folder",
+            "folder_id": folder_id,
+            "cover_hash": hash,
+            "local_cover_written": local_written.is_some(),
+            "updated_at": now
+        }))
+    })
+    .await??;
+    Ok(Json(result))
+}
+
+/// 一键将文件夹内指定分话的当前封面设为文件夹主封面（落盘 `<作者>/<作品目录>/cover.jpg`）。
+pub async fn set_folder_cover_from_chapter_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    Json(req): Json<SetWorkCoverFromChapterRequest>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let chapter_id = req.chapter_id;
+    let result = tokio::task::spawn_blocking(move || {
+        let (loc, ch_info, folder_dir) = {
+            let conn = st.db.get_conn()?;
+            let ch_item = queries::get_chapter_item(&conn, chapter_id)?;
+            if ch_item.folder_id != Some(folder_id) {
+                return Err(CoreError::InvalidInput(format!(
+                    "篇目 id={chapter_id} 不属于文件夹 id={folder_id}"
+                )));
+            }
+            let loc = queries::get_chapter_disk_location(&conn, chapter_id)?;
+            let ch_info = queries::get_chapter_cover_info(&conn, chapter_id)?;
+            let folder_dir = queries::get_folder_cover_dir(&conn, folder_id)?;
+            (loc, ch_info, folder_dir)
+        };
+
+        let webp = load_chapter_cover_webp(&st, chapter_id)?;
+        let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
+        let has_uploaded_override = ch_info.cover_source_page_index.is_none()
+            && (ch_info.custom_cover_hash.is_some() || ch_info.custom_cover_path.is_some());
+        let (source_rel, source_page): (Option<String>, Option<i64>) = if has_uploaded_override {
+            (None, None)
+        } else {
+            (
+                Some(loc.rel_path.clone()),
+                Some(ch_info.cover_source_page_index.unwrap_or(0)),
+            )
+        };
+
+        let local_written = match folder_dir {
+            Some(ref dir) => {
+                let raw_for_disk = if let Some(pidx) = source_page.filter(|&p| p >= 0) {
+                    read_chapter_page_raw(&st, chapter_id, pidx as usize)
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                } else {
+                    None
+                };
+                let disk_bytes = raw_for_disk.as_deref().unwrap_or(&webp);
+                match local_cover::write_work_local_cover(dir, disk_bytes) {
+                    Ok((p, mtime_ms)) => Some((p.display().to_string(), mtime_ms)),
+                    Err(err) => {
+                        tracing::warn!(
+                            folder_id = folder_id,
+                            error = %err,
+                            "分话设为文件夹封面写入 cover.jpg 失败，已回退内部缓存"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let now = now_unix_ms();
+        let conn = st.db.get_conn()?;
+        if let Some((ref cover_path, cover_mtime)) = local_written {
+            conn.execute(
+                "UPDATE chapter_folders
+                 SET custom_cover_hash = ?1,
+                     custom_cover_path = NULL,
+                     cover_source_chapter_rel = ?2,
+                     cover_source_page_index = ?3,
+                     local_cover_path = ?4,
+                     local_cover_mtime = ?5,
+                     custom_cover_updated_at = ?6,
+                     updated_at = ?6
+                 WHERE id = ?7 AND deleted_at IS NULL",
+                rusqlite::params![
+                    &hash,
+                    source_rel,
+                    source_page,
+                    cover_path,
+                    cover_mtime,
+                    now,
+                    folder_id
+                ],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE chapter_folders
+                 SET custom_cover_hash = ?1,
+                     custom_cover_path = NULL,
+                     cover_source_chapter_rel = ?2,
+                     cover_source_page_index = ?3,
+                     custom_cover_updated_at = ?4,
+                     updated_at = ?4
+                 WHERE id = ?5 AND deleted_at IS NULL",
+                rusqlite::params![&hash, source_rel, source_page, now, folder_id],
+            )?;
+        }
+        st.sync.mark_dirty();
+        Ok::<_, CoreError>(serde_json::json!({
+            "target": "folder",
+            "folder_id": folder_id,
+            "chapter_id": chapter_id,
+            "cover_hash": hash,
+            "local_cover_written": local_written.is_some(),
+            "updated_at": now
+        }))
+    })
+    .await??;
+    Ok(Json(result))
+}
+
+/// 还原文件夹封面为默认（移入回收站目录 cover.* 并清空自定义字段，回退首话封面）。
+pub async fn reset_folder_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let result = tokio::task::spawn_blocking(move || {
+        let folder_dir = {
+            let conn = st.db.get_conn()?;
+            queries::get_folder_cover_dir(&conn, folder_id)?
+        };
+        let removed_local = match folder_dir {
+            Some(ref dir) => match local_cover::remove_work_local_cover(dir) {
+                Ok(n) => n,
+                Err(err) => {
+                    tracing::warn!(
+                        folder_id = folder_id,
+                        error = %err,
+                        "还原文件夹封面时移除 cover.* 失败"
+                    );
+                    0
+                }
+            },
+            None => 0,
+        };
+        let now = now_unix_ms();
+        let conn = st.db.get_conn()?;
+        let affected = conn.execute(
+            "UPDATE chapter_folders
+             SET custom_cover_hash = NULL,
+                 custom_cover_path = NULL,
+                 cover_source_chapter_rel = NULL,
+                 cover_source_page_index = NULL,
+                 local_cover_path = NULL,
+                 local_cover_mtime = 0,
+                 custom_cover_updated_at = ?1,
+                 updated_at = ?1
+             WHERE id = ?2 AND deleted_at IS NULL",
+            rusqlite::params![now, folder_id],
+        )?;
+        if affected == 0 {
+            return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}")));
+        }
+        st.sync.mark_dirty();
+        Ok::<_, CoreError>(serde_json::json!({
+            "target": "folder",
+            "folder_id": folder_id,
+            "reset": true,
+            "removed_local_covers": removed_local,
+            "updated_at": now
+        }))
+    })
+    .await??;
+    Ok(Json(result))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaterializeWorkCoverOutcome {
     Written,
@@ -1151,6 +1597,113 @@ pub fn materialize_work_local_cover_from_db(
          SET local_cover_path = ?1, local_cover_mtime = ?2
          WHERE id = ?3 AND deleted_at IS NULL",
         rusqlite::params![written_path.display().to_string(), mtime_ms, work_id],
+    )?;
+    Ok(MaterializeWorkCoverOutcome::Written)
+}
+
+/// 根据数据库当前子文件夹自定义封面状态，将其同步落盘到 `<作者>/<作品目录>/cover.jpg`（或显式还原时移除 `cover.*`）。
+pub fn materialize_folder_local_cover_from_db(
+    conn: &rusqlite::Connection,
+    thumb_cache: &ThumbnailCache,
+    archive_cache: &ArchiveMemoryCache,
+    folder_id: i64,
+    force_overwrite: bool,
+) -> CoreResult<MaterializeWorkCoverOutcome> {
+    let Some(folder_dir) = queries::get_folder_cover_dir(conn, folder_id)? else {
+        return Ok(MaterializeWorkCoverOutcome::SkippedNoDir);
+    };
+    let info = queries::get_folder_cover_info(conn, folder_id)?;
+    let has_custom = info.custom_cover_hash.is_some()
+        || info.custom_cover_path.is_some()
+        || (info.cover_source_chapter_rel.is_some()
+            && info.cover_source_page_index.is_some_and(|p| p >= 0));
+
+    if !has_custom {
+        if info.custom_cover_updated_at > 0 {
+            let removed = local_cover::remove_work_local_cover(&folder_dir)?;
+            if removed > 0 || info.local_cover_path.is_some() || info.local_cover_mtime != 0 {
+                conn.execute(
+                    "UPDATE chapter_folders
+                     SET local_cover_path = NULL, local_cover_mtime = 0
+                     WHERE id = ?1 AND deleted_at IS NULL",
+                    [folder_id],
+                )?;
+                return Ok(MaterializeWorkCoverOutcome::Removed);
+            }
+        }
+        return Ok(MaterializeWorkCoverOutcome::AlreadySynced);
+    }
+
+    if !force_overwrite && info.local_cover_mtime > 0 {
+        if let Some(ref lp) = info.local_cover_path {
+            let p = std::path::PathBuf::from(lp);
+            if p.exists() && p.is_file() && local_cover::file_mtime_ms(&p) == info.local_cover_mtime
+            {
+                return Ok(MaterializeWorkCoverOutcome::AlreadySynced);
+            }
+        }
+    }
+
+    let mut source_bytes: Option<Vec<u8>> = None;
+    if let (Some(ch_rel), Some(page_idx)) = (
+        info.cover_source_chapter_rel.as_deref(),
+        info.cover_source_page_index.filter(|&p| p >= 0),
+    ) {
+        if let Ok(Some(ch_id)) = queries::find_chapter_id_by_rel_path(conn, info.work_id, ch_rel) {
+            if let Ok(loc) = queries::get_chapter_disk_location(conn, ch_id) {
+                if let Ok(pages) = probe_chapter_pages(&loc.abs_path, loc.source_type, archive_cache)
+                {
+                    if let Some(page) = pages.get(page_idx as usize) {
+                        if let Ok((raw, _)) = read_page_bytes(
+                            &loc.abs_path,
+                            loc.source_type,
+                            page.page_index,
+                            &page.entry_name,
+                            archive_cache,
+                        ) {
+                            if !raw.is_empty() {
+                                source_bytes = Some(raw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if source_bytes.is_none() {
+        if let Some(ref hash) = info.custom_cover_hash {
+            if let Ok(Some(bytes)) = crate::sync::load_sync_cover(thumb_cache, hash) {
+                if !bytes.is_empty() {
+                    source_bytes = Some(bytes);
+                }
+            }
+        }
+    }
+
+    if source_bytes.is_none() {
+        if let Some(ref cp) = info.custom_cover_path {
+            let p = std::path::PathBuf::from(cp);
+            if p.exists() && p.is_file() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if !bytes.is_empty() {
+                        source_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(raw) = source_bytes else {
+        return Ok(MaterializeWorkCoverOutcome::NoSourceBytes);
+    };
+
+    let (written_path, mtime_ms) = local_cover::write_work_local_cover(&folder_dir, &raw)?;
+    conn.execute(
+        "UPDATE chapter_folders
+         SET local_cover_path = ?1, local_cover_mtime = ?2
+         WHERE id = ?3 AND deleted_at IS NULL",
+        rusqlite::params![written_path.display().to_string(), mtime_ms, folder_id],
     )?;
     Ok(MaterializeWorkCoverOutcome::Written)
 }

@@ -10,8 +10,8 @@ use crate::{
     error::{CoreError, CoreResult},
     library_ops::{
         self, DuplicateGroup, ImportPathsRequest, ImportPathsResponse, MergeDuplicatesRequest,
-        MergeDuplicatesResponse, MoveChaptersRequest, MoveChaptersResponse, OpJournalEntry,
-        PackCbzResponse, RenameRequest, RenameResponse, TrashResponse,
+        MergeDuplicatesResponse, MoveChaptersRequest, MoveChaptersResponse, MoveFolderRequest,
+        OpJournalEntry, PackCbzResponse, RenameRequest, RenameResponse, TrashResponse,
     },
     server::AppState,
 };
@@ -141,6 +141,42 @@ pub async fn trash_chapter_handler(
     let db = state.db.clone();
     let resp =
         tokio::task::spawn_blocking(move || library_ops::trash_chapter(&db, chapter_id)).await??;
+    Ok(Json(resp))
+}
+
+pub async fn rename_folder_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    Json(req): Json<RenameRequest>,
+) -> CoreResult<Json<RenameResponse>> {
+    let db = state.db.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        library_ops::rename_folder_on_disk(&db, folder_id, &req.new_name)
+    })
+    .await??;
+    Ok(Json(resp))
+}
+
+pub async fn move_folder_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    Json(req): Json<MoveFolderRequest>,
+) -> CoreResult<Json<MoveChaptersResponse>> {
+    let db = state.db.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        library_ops::move_folder_to_work(&db, folder_id, req.target_work_id)
+    })
+    .await??;
+    Ok(Json(resp))
+}
+
+pub async fn trash_folder_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+) -> CoreResult<Json<TrashResponse>> {
+    let db = state.db.clone();
+    let resp =
+        tokio::task::spawn_blocking(move || library_ops::trash_folder(&db, folder_id)).await??;
     Ok(Json(resp))
 }
 

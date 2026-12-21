@@ -79,6 +79,11 @@ pub struct MoveChaptersRequest {
     pub target_work_id: i64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct MoveFolderRequest {
+    pub target_work_id: i64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct MoveChaptersResponse {
     pub journal_id: i64,
@@ -1290,22 +1295,46 @@ pub fn rename_work_on_disk(
             params![&new_rel, &clean_name, now, work_id],
         )?;
 
-        let chapters: Vec<(i64, String)> = {
+        let chapters: Vec<(i64, String, Option<String>)> = {
             let mut stmt = tx.prepare(
-                "SELECT id, rel_path FROM chapters WHERE work_id = ?1 AND deleted_at IS NULL",
+                "SELECT id, rel_path, folder_rel_path FROM chapters WHERE work_id = ?1 AND deleted_at IS NULL",
+            )?;
+            let rows = stmt
+                .query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        for (cid, ch_rel, folder_rel) in chapters {
+            if let Some(rest) = ch_rel.strip_prefix(&old_prefix) {
+                let updated_ch_rel = format!("{new_rel}/{rest}");
+                let updated_folder_rel = folder_rel
+                    .as_deref()
+                    .and_then(|f| f.strip_prefix(&old_prefix))
+                    .map(|frest| format!("{new_rel}/{frest}"))
+                    .or(folder_rel);
+                tx.execute(
+                    "UPDATE chapters SET rel_path = ?1, folder_rel_path = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![updated_ch_rel, updated_folder_rel, now, cid],
+                )?;
+            }
+        }
+
+        let folders: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, rel_path FROM chapter_folders WHERE work_id = ?1 AND deleted_at IS NULL",
             )?;
             let rows = stmt
                 .query_map([work_id], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
-
-        for (cid, ch_rel) in chapters {
-            if let Some(rest) = ch_rel.strip_prefix(&old_prefix) {
-                let updated_ch_rel = format!("{new_rel}/{rest}");
+        for (fid, f_rel) in folders {
+            if let Some(rest) = f_rel.strip_prefix(&old_prefix) {
+                let updated_f_rel = format!("{new_rel}/{rest}");
                 tx.execute(
-                    "UPDATE chapters SET rel_path = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![updated_ch_rel, now, cid],
+                    "UPDATE chapter_folders SET rel_path = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![updated_f_rel, now, fid],
                 )?;
             }
         }
@@ -1368,6 +1397,9 @@ pub fn find_duplicates(conn: &Connection) -> CoreResult<Vec<DuplicateGroup>> {
                     root_id: row.get(3)?,
                     work_title: row.get(4)?,
                     rel_path: row.get(5)?,
+                    folder_id: None,
+                    folder_rel_path: None,
+                    folder_display_title: None,
                     source_type: row.get(6)?,
                     original_title: row.get(7)?,
                     translated_title: row.get(8)?,
@@ -1733,6 +1765,10 @@ pub fn trash_work(db: &Database, work_id: i64) -> CoreResult<TrashResponse> {
             params![now, work_id],
         )?;
         tx.execute(
+            "UPDATE chapter_folders SET deleted_at = ?1, updated_at = ?1 WHERE work_id = ?2 AND deleted_at IS NULL",
+            params![now, work_id],
+        )?;
+        tx.execute(
             "UPDATE works SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
             params![now, work_id],
         )?;
@@ -1755,6 +1791,479 @@ pub fn trash_work(db: &Database, work_id: i64) -> CoreResult<TrashResponse> {
         trashed_path: abs_path.display().to_string(),
         removed_chapters: ch_count,
     })
+}
+
+pub fn trash_folder(db: &Database, folder_id: i64) -> CoreResult<TrashResponse> {
+    let (work_id, root_path, rel_path, ch_count): (i64, PathBuf, String, usize) = {
+        let conn = db.get_conn()?;
+        let row: Option<(i64, String, String, i64)> = conn
+            .query_row(
+                "SELECT f.work_id, r.path, f.rel_path,
+                        (SELECT COUNT(1) FROM chapters c WHERE c.work_id = f.work_id AND c.folder_rel_path = f.rel_path AND c.deleted_at IS NULL)
+                 FROM chapter_folders f
+                 JOIN works w ON w.id = f.work_id
+                 JOIN library_roots r ON r.id = w.root_id
+                 WHERE f.id = ?1 AND f.deleted_at IS NULL AND w.deleted_at IS NULL",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        match row {
+            Some(r) => (r.0, PathBuf::from(r.1), r.2, r.3.max(0) as usize),
+            None => return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}"))),
+        }
+    };
+
+    let mut abs_path = root_path;
+    for seg in rel_path.split('/') {
+        if !seg.is_empty() {
+            abs_path.push(seg);
+        }
+    }
+
+    let journal_id = {
+        let conn = db.get_conn()?;
+        begin_journal(
+            &conn,
+            "trash_folder",
+            &serde_json::json!({
+                "folder_id": folder_id,
+                "work_id": work_id,
+                "abs_path": abs_path.display().to_string(),
+            }),
+        )?
+    };
+
+    if let Err(err) = move_to_recycle_bin(&abs_path) {
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "failed", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    let now = now_unix_ms();
+    let db_res: CoreResult<()> = (|| {
+        let mut conn = db.get_conn()?;
+        let tx = conn.transaction()?;
+        let ch_ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM chapters WHERE work_id = ?1 AND folder_rel_path = ?2 AND deleted_at IS NULL",
+            )?;
+            let rows = stmt
+                .query_map(params![work_id, &rel_path], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        tx.execute(
+            "UPDATE chapters SET deleted_at = ?1, updated_at = ?1
+             WHERE work_id = ?2 AND folder_rel_path = ?3 AND deleted_at IS NULL",
+            params![now, work_id, &rel_path],
+        )?;
+        tx.execute(
+            "UPDATE chapter_folders SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+            params![now, folder_id],
+        )?;
+        for cid in ch_ids {
+            tx.execute("DELETE FROM good_doujins WHERE chapter_id = ?1", [cid])?;
+            tx.execute("DELETE FROM chapter_flags WHERE chapter_id = ?1", [cid])?;
+            tx.execute(
+                "UPDATE personal_list_items SET deleted_at = ?1, updated_at = ?1 WHERE chapter_key = ?2 AND deleted_at IS NULL",
+                params![now, cid],
+            )?;
+        }
+        // 若所属作品已无任何活跃篇目，一并软删该空作品
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM chapters WHERE work_id = ?1 AND deleted_at IS NULL",
+            [work_id],
+            |r| r.get(0),
+        )?;
+        if remaining == 0 {
+            tx.execute(
+                "UPDATE works SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, work_id],
+            )?;
+        }
+        finish_journal(&tx, journal_id, "committed", None)?;
+        tx.commit()?;
+        Ok(())
+    })();
+
+    if let Err(err) = db_res {
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "failed", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    Ok(TrashResponse {
+        journal_id,
+        trashed_path: abs_path.display().to_string(),
+        removed_chapters: ch_count,
+    })
+}
+
+pub fn rename_folder_on_disk(
+    db: &Database,
+    folder_id: i64,
+    new_name: &str,
+) -> CoreResult<RenameResponse> {
+    let clean_name = validate_single_name(new_name)?;
+    let (work_id, root_path, old_rel): (i64, PathBuf, String) = {
+        let conn = db.get_conn()?;
+        let row: Option<(i64, String, String)> = conn
+            .query_row(
+                "SELECT f.work_id, r.path, f.rel_path
+                 FROM chapter_folders f
+                 JOIN works w ON w.id = f.work_id
+                 JOIN library_roots r ON r.id = w.root_id
+                 WHERE f.id = ?1 AND f.deleted_at IS NULL AND w.deleted_at IS NULL",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some(r) => (r.0, PathBuf::from(r.1), r.2),
+            None => return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}"))),
+        }
+    };
+
+    let mut old_abs = root_path.clone();
+    for seg in old_rel.split('/') {
+        if !seg.is_empty() {
+            old_abs.push(seg);
+        }
+    }
+    if !old_abs.exists() || !old_abs.is_dir() {
+        return Err(CoreError::NotFound("原文件夹目录不存在".to_string()));
+    }
+    let parent_dir = old_abs
+        .parent()
+        .ok_or_else(|| CoreError::InvalidInput("无法解析文件夹父目录".to_string()))?;
+    let new_abs = parent_dir.join(&clean_name);
+    if new_abs == old_abs {
+        return Ok(RenameResponse {
+            journal_id: 0,
+            new_rel_path: old_rel,
+            new_original_title: clean_name,
+        });
+    }
+    if new_abs.exists() {
+        return Err(CoreError::Conflict("同作者目录下已存在同名文件或文件夹".to_string()));
+    }
+
+    let new_rel = new_abs
+        .strip_prefix(&root_path)
+        .map_err(|_| CoreError::InvalidInput("无法计算新相对路径".to_string()))?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+
+    let journal_id = {
+        let conn = db.get_conn()?;
+        begin_journal(
+            &conn,
+            "rename_folder",
+            &serde_json::json!({
+                "folder_id": folder_id,
+                "work_id": work_id,
+                "old_abs": old_abs.display().to_string(),
+                "new_abs": new_abs.display().to_string(),
+            }),
+        )?
+    };
+
+    if let Err(err) = std::fs::rename(&old_abs, &new_abs) {
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+        }
+        return Err(CoreError::Io(err));
+    }
+
+    let now = now_unix_ms();
+    let old_prefix = format!("{old_rel}/");
+    let db_res: CoreResult<()> = (|| {
+        let mut conn = db.get_conn()?;
+        let tx = conn.transaction()?;
+
+        let new_local_cover = crate::archive::local_cover::find_work_local_cover(&new_abs)
+            .map(|(p, _)| p.display().to_string());
+        tx.execute(
+            "UPDATE chapter_folders
+             SET rel_path = ?1,
+                 original_title = ?2,
+                 local_cover_path = ?3,
+                 cover_source_chapter_rel = CASE
+                     WHEN cover_source_chapter_rel LIKE ?4 THEN ?5 || SUBSTR(cover_source_chapter_rel, ?6)
+                     ELSE cover_source_chapter_rel
+                 END,
+                 updated_at = ?7
+             WHERE id = ?8",
+            params![
+                &new_rel,
+                &clean_name,
+                new_local_cover,
+                format!("{old_prefix}%"),
+                format!("{new_rel}/"),
+                (old_prefix.chars().count() + 1) as i64,
+                now,
+                folder_id
+            ],
+        )?;
+
+        let chapters: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, rel_path FROM chapters
+                 WHERE work_id = ?1 AND folder_rel_path = ?2 AND deleted_at IS NULL",
+            )?;
+            let rows = stmt
+                .query_map(params![work_id, &old_rel], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (cid, ch_rel) in chapters {
+            if let Some(rest) = ch_rel.strip_prefix(&old_prefix) {
+                let updated_ch_rel = format!("{new_rel}/{rest}");
+                tx.execute(
+                    "UPDATE chapters SET rel_path = ?1, folder_rel_path = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![updated_ch_rel, &new_rel, now, cid],
+                )?;
+            }
+        }
+
+        finish_journal(&tx, journal_id, "committed", None)?;
+        tx.commit()?;
+        Ok(())
+    })();
+
+    if let Err(err) = db_res {
+        let _ = std::fs::rename(&new_abs, &old_abs);
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    Ok(RenameResponse {
+        journal_id,
+        new_rel_path: new_rel,
+        new_original_title: clean_name,
+    })
+}
+
+pub fn move_folder_to_work(
+    db: &Database,
+    folder_id: i64,
+    target_work_id: i64,
+) -> CoreResult<MoveChaptersResponse> {
+    let (src_work_id, src_root_path, old_rel, folder_name): (i64, PathBuf, String, String) = {
+        let conn = db.get_conn()?;
+        let row: Option<(i64, String, String, String)> = conn
+            .query_row(
+                "SELECT f.work_id, r.path, f.rel_path, f.original_title
+                 FROM chapter_folders f
+                 JOIN works w ON w.id = f.work_id
+                 JOIN library_roots r ON r.id = w.root_id
+                 WHERE f.id = ?1 AND f.deleted_at IS NULL AND w.deleted_at IS NULL",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        match row {
+            Some(r) => (r.0, PathBuf::from(r.1), r.2, r.3),
+            None => return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}"))),
+        }
+    };
+
+    if src_work_id == target_work_id {
+        return Ok(MoveChaptersResponse {
+            journal_id: 0,
+            moved_count: 0,
+            target_work_id,
+        });
+    }
+
+    let (target_root_path, target_work_rel): (PathBuf, String) = {
+        let conn = db.get_conn()?;
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT r.path, w.rel_path
+                 FROM works w
+                 JOIN library_roots r ON r.id = w.root_id
+                 WHERE w.id = ?1 AND w.deleted_at IS NULL",
+                [target_work_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some(r) => (PathBuf::from(r.0), r.1),
+            None => return Err(CoreError::NotFound(format!("未找到目标作品 id={target_work_id}"))),
+        }
+    };
+
+    let mut old_abs = src_root_path;
+    for seg in old_rel.split('/') {
+        if !seg.is_empty() {
+            old_abs.push(seg);
+        }
+    }
+    if !old_abs.exists() || !old_abs.is_dir() {
+        return Err(CoreError::NotFound("原文件夹目录不存在".to_string()));
+    }
+
+    let mut target_work_abs = target_root_path.clone();
+    for seg in target_work_rel.split('/') {
+        if !seg.is_empty() {
+            target_work_abs.push(seg);
+        }
+    }
+    if !target_work_abs.exists() || !target_work_abs.is_dir() {
+        return Err(CoreError::InvalidInput("目标作品不是有效目录，无法移入子文件夹".to_string()));
+    }
+
+    let dst_abs = target_work_abs.join(&folder_name);
+    if dst_abs.exists() {
+        return Err(CoreError::Conflict("目标作者目录下已存在同名子文件夹".to_string()));
+    }
+    let new_rel = dst_abs
+        .strip_prefix(&target_root_path)
+        .map_err(|_| CoreError::InvalidInput("无法计算目标相对路径".to_string()))?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+
+    let journal_id = {
+        let conn = db.get_conn()?;
+        begin_journal(
+            &conn,
+            "move_folder",
+            &serde_json::json!({
+                "folder_id": folder_id,
+                "src_work_id": src_work_id,
+                "target_work_id": target_work_id,
+                "old_abs": old_abs.display().to_string(),
+                "dst_abs": dst_abs.display().to_string(),
+            }),
+        )?
+    };
+
+    // 同盘直接 rename，跨盘退化为复制 + 回收旧目录
+    let moved_by_rename = match std::fs::rename(&old_abs, &dst_abs) {
+        Ok(()) => true,
+        Err(_) => {
+            copy_dir_recursive_verified(&old_abs, &dst_abs)?;
+            false
+        }
+    };
+
+    let now = now_unix_ms();
+    let old_prefix = format!("{old_rel}/");
+    let db_res: CoreResult<usize> = (|| {
+        let mut conn = db.get_conn()?;
+        let tx = conn.transaction()?;
+        let new_local_cover = crate::archive::local_cover::find_work_local_cover(&dst_abs)
+            .map(|(p, _)| p.display().to_string());
+        tx.execute(
+            "UPDATE chapter_folders
+             SET work_id = ?1,
+                 rel_path = ?2,
+                 local_cover_path = ?3,
+                 cover_source_chapter_rel = CASE
+                     WHEN cover_source_chapter_rel LIKE ?4 THEN ?5 || SUBSTR(cover_source_chapter_rel, ?6)
+                     ELSE cover_source_chapter_rel
+                 END,
+                 updated_at = ?7
+             WHERE id = ?8",
+            params![
+                target_work_id,
+                &new_rel,
+                new_local_cover,
+                format!("{old_prefix}%"),
+                format!("{new_rel}/"),
+                (old_prefix.chars().count() + 1) as i64,
+                now,
+                folder_id
+            ],
+        )?;
+
+        let chapters: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, rel_path FROM chapters
+                 WHERE work_id = ?1 AND folder_rel_path = ?2 AND deleted_at IS NULL",
+            )?;
+            let rows = stmt
+                .query_map(params![src_work_id, &old_rel], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let moved_count = chapters.len();
+        for (cid, ch_rel) in chapters {
+            if let Some(rest) = ch_rel.strip_prefix(&old_prefix) {
+                let updated_ch_rel = format!("{new_rel}/{rest}");
+                tx.execute(
+                    "UPDATE chapters
+                     SET work_id = ?1, rel_path = ?2, folder_rel_path = ?3, updated_at = ?4
+                     WHERE id = ?5",
+                    params![target_work_id, updated_ch_rel, &new_rel, now, cid],
+                )?;
+                tx.execute(
+                    "UPDATE good_doujins SET work_id = ?1 WHERE chapter_id = ?2",
+                    params![target_work_id, cid],
+                )?;
+                tx.execute(
+                    "UPDATE chapter_flags SET work_id = ?1 WHERE chapter_id = ?2",
+                    params![target_work_id, cid],
+                )?;
+                tx.execute(
+                    "UPDATE personal_list_items SET work_id = ?1 WHERE chapter_id = ?2",
+                    params![target_work_id, cid],
+                )?;
+            }
+        }
+        tx.execute(
+            "UPDATE works SET is_single_chapter = 0, date_added = ?1, updated_at = ?1 WHERE id = ?2",
+            params![now, target_work_id],
+        )?;
+        let src_remaining: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM chapters WHERE work_id = ?1 AND deleted_at IS NULL",
+            [src_work_id],
+            |r| r.get(0),
+        )?;
+        if src_remaining == 0 {
+            tx.execute(
+                "UPDATE works SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, src_work_id],
+            )?;
+        }
+        finish_journal(&tx, journal_id, "committed", None)?;
+        tx.commit()?;
+        Ok(moved_count)
+    })();
+
+    match db_res {
+        Ok(moved_count) => {
+            if !moved_by_rename {
+                let _ = move_to_recycle_bin(&old_abs);
+            }
+            Ok(MoveChaptersResponse {
+                journal_id,
+                moved_count,
+                target_work_id,
+            })
+        }
+        Err(err) => {
+            if moved_by_rename {
+                let _ = std::fs::rename(&dst_abs, &old_abs);
+            } else {
+                let _ = std::fs::remove_dir_all(&dst_abs);
+            }
+            if let Ok(conn) = db.get_conn() {
+                let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+            }
+            Err(err)
+        }
+    }
 }
 
 pub fn trash_chapter(db: &Database, chapter_id: i64) -> CoreResult<TrashResponse> {

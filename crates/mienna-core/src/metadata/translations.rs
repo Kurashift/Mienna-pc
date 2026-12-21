@@ -11,7 +11,7 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranslationEntry {
-    pub scope: String, // "work" | "chapter"
+    pub scope: String, // "work" | "folder" | "chapter"
     pub sync_uid: String,
     #[serde(default)]
     pub content_hash: Option<String>,
@@ -62,6 +62,7 @@ fn default_auto_format() -> String {
 pub struct TranslationImportReport {
     pub total_rows: usize,
     pub matched_works: usize,
+    pub matched_folders: usize,
     pub matched_chapters: usize,
     pub skipped_empty: usize,
     pub skipped_reference: usize,
@@ -81,6 +82,7 @@ pub fn build_translation_export_entries(
     let mut entries = Vec::new();
     let mut artists_needing_ref: HashSet<String> = HashSet::new();
     let mut exported_work_uids: HashSet<String> = HashSet::new();
+    let mut exported_folder_uids: HashSet<String> = HashSet::new();
     let mut exported_chapter_uids: HashSet<String> = HashSet::new();
 
     // 1) 查询目标作品
@@ -128,6 +130,50 @@ pub fn build_translation_export_entries(
         .iter()
         .map(|(id, _, _, artist, _, _)| (*id, artist.clone()))
         .collect();
+
+    // 1.5) 查询目标子文件夹（3 层多话作品壳）
+    let folder_sql = if work_id.is_some() {
+        "SELECT f.work_id, f.sync_uid, f.rel_path, f.original_title, COALESCE(f.translated_title, '')
+         FROM chapter_folders f
+         JOIN works w ON w.id = f.work_id
+         WHERE f.deleted_at IS NULL AND w.deleted_at IS NULL AND f.work_id = ?1
+         ORDER BY f.rel_path ASC"
+    } else {
+        "SELECT f.work_id, f.sync_uid, f.rel_path, f.original_title, COALESCE(f.translated_title, '')
+         FROM chapter_folders f
+         JOIN works w ON w.id = f.work_id
+         WHERE f.deleted_at IS NULL AND w.deleted_at IS NULL
+         ORDER BY f.rel_path ASC"
+    };
+    struct FolderTransRow {
+        work_id: i64,
+        sync_uid: String,
+        rel_path: String,
+        original_title: String,
+        translated_title: String,
+    }
+    let mut folder_rows: Vec<FolderTransRow> = Vec::new();
+    {
+        let mut stmt = conn.prepare(folder_sql)?;
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok(FolderTransRow {
+                work_id: row.get(0)?,
+                sync_uid: row.get(1)?,
+                rel_path: row.get(2)?,
+                original_title: row.get(3)?,
+                translated_title: row.get(4)?,
+            })
+        };
+        if let Some(wid) = work_id {
+            for r in stmt.query_map([wid], map_row)? {
+                folder_rows.push(r?);
+            }
+        } else {
+            for r in stmt.query_map([], map_row)? {
+                folder_rows.push(r?);
+            }
+        }
+    }
 
     // 2) 查询目标篇目
     let chapter_sql = if work_id.is_some() {
@@ -202,6 +248,30 @@ pub fn build_translation_export_entries(
         });
     }
 
+    for row in &folder_rows {
+        let is_empty = row.translated_title.trim().is_empty();
+        if only_untranslated && !is_empty {
+            continue;
+        }
+        let artist = work_artist_map.get(&row.work_id).cloned().flatten();
+        if is_empty {
+            if let Some(a) = artist.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                artists_needing_ref.insert(a.to_string());
+            }
+        }
+        exported_folder_uids.insert(row.sync_uid.clone());
+        entries.push(TranslationEntry {
+            scope: "folder".to_string(),
+            sync_uid: row.sync_uid.clone(),
+            content_hash: None,
+            rel_path: row.rel_path.clone(),
+            artist,
+            original_title: row.original_title.clone(),
+            translated_title: row.translated_title.clone(),
+            reference_only: false,
+        });
+    }
+
     for row in &chapter_rows {
         let is_empty = row.translated_title.trim().is_empty();
         if only_untranslated && !is_empty {
@@ -237,6 +307,16 @@ pub fn build_translation_export_entries(
                AND artist = ?1
              ORDER BY rel_path ASC",
         )?;
+        let mut ref_folder_stmt = conn.prepare(
+            "SELECT f.sync_uid, f.rel_path, w.artist, f.original_title, f.translated_title
+             FROM chapter_folders f
+             JOIN works w ON w.id = f.work_id
+             WHERE f.deleted_at IS NULL AND w.deleted_at IS NULL
+               AND f.translated_title IS NOT NULL
+               AND TRIM(f.translated_title) != ''
+               AND w.artist = ?1
+             ORDER BY f.rel_path ASC",
+        )?;
         let mut ref_ch_stmt = conn.prepare(
             "SELECT c.sync_uid, c.content_hash, c.rel_path, w.artist,
                     c.original_title, c.translated_title
@@ -264,6 +344,24 @@ pub fn build_translation_export_entries(
             })?;
             for item in w_iter.flatten() {
                 if exported_work_uids.insert(item.sync_uid.clone()) {
+                    entries.push(item);
+                }
+            }
+
+            let f_iter = ref_folder_stmt.query_map([artist], |row| {
+                Ok(TranslationEntry {
+                    scope: "folder".to_string(),
+                    sync_uid: row.get(0)?,
+                    content_hash: None,
+                    rel_path: row.get(1)?,
+                    artist: row.get(2)?,
+                    original_title: row.get(3)?,
+                    translated_title: row.get(4)?,
+                    reference_only: true,
+                })
+            })?;
+            for item in f_iter.flatten() {
+                if exported_folder_uids.insert(item.sync_uid.clone()) {
                     entries.push(item);
                 }
             }
@@ -512,6 +610,28 @@ pub fn import_translations(
         }
     }
 
+    let mut folder_by_path: HashMap<String, i64> = HashMap::new();
+    let mut folder_by_uid_orig: HashMap<(String, String), i64> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, sync_uid, rel_path, original_title FROM chapter_folders WHERE deleted_at IS NULL",
+        )?;
+        for item in stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?
+            .flatten()
+        {
+            folder_by_path.insert(normalize_rel(&item.2), item.0);
+            folder_by_uid_orig.insert((item.1, item.3), item.0);
+        }
+    }
+
     let mut ch_by_path: HashMap<String, i64> = HashMap::new();
     let mut ch_by_uid_orig: HashMap<(String, String), i64> = HashMap::new();
     let mut ch_by_hash_orig: HashMap<(String, String), i64> = HashMap::new();
@@ -575,8 +695,27 @@ pub fn import_translations(
             None
         };
 
-        let matched_chapter = if row.scope == "chapter"
+        let matched_folder = if row.scope == "folder"
             || (row.scope.is_empty() && matched_work.is_none())
+        {
+            (!rel.is_empty())
+                .then(|| folder_by_path.get(&rel).copied())
+                .flatten()
+                .or_else(|| {
+                    (!row.sync_uid.is_empty() && !orig.is_empty())
+                        .then(|| {
+                            folder_by_uid_orig
+                                .get(&(row.sync_uid.clone(), orig.clone()))
+                                .copied()
+                        })
+                        .flatten()
+                })
+        } else {
+            None
+        };
+
+        let matched_chapter = if row.scope == "chapter"
+            || (row.scope.is_empty() && matched_work.is_none() && matched_folder.is_none())
         {
             (!rel.is_empty())
                 .then(|| ch_by_path.get(&rel).copied())
@@ -605,6 +744,12 @@ pub fn import_translations(
                 params![translated, now, wid],
             )?;
             report.matched_works += 1;
+        } else if let Some(fid) = matched_folder {
+            tx.execute(
+                "UPDATE chapter_folders SET translated_title = ?1, title_updated_at = ?2, updated_at = ?2 WHERE id = ?3",
+                params![translated, now, fid],
+            )?;
+            report.matched_folders += 1;
         } else if let Some(cid) = matched_chapter {
             tx.execute(
                 "UPDATE chapters SET translated_title = ?1, updated_at = ?2 WHERE id = ?3",
@@ -725,5 +870,69 @@ mod tests {
             .unwrap();
         assert_eq!(t1, "已有译名1");
         assert_eq!(t2, "新导入译名2");
+    }
+
+    #[test]
+    fn exports_and_imports_folder_scope_translations_safely() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/Lib', 'Lib', 1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, translated_title, artist, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistF', 0, 'ArtistF', '作者F', 'ArtistF', ?3, ?3)",
+            params![new_sync_uid(), root_id, now],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+        let f_uid = new_sync_uid();
+        conn.execute(
+            "INSERT INTO chapter_folders (sync_uid, work_id, rel_path, original_title, translated_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistF/SeriesOne', 'SeriesOne', NULL, ?3, ?3)",
+            params![f_uid, wid, now],
+        )
+        .unwrap();
+
+        let entries = build_translation_export_entries(&conn, Some(wid), true).unwrap();
+        assert!(entries.iter().any(|e| e.scope == "folder" && e.rel_path == "ArtistF/SeriesOne" && !e.reference_only));
+        assert!(entries.iter().any(|e| e.scope == "work" && e.reference_only));
+
+        let payload = serde_json::json!({
+            "items": [
+                {
+                    "scope": "folder",
+                    "relPath": "ArtistF/SeriesOne",
+                    "originalTitle": "SeriesOne",
+                    "translatedTitle": "系列作品中文译名"
+                }
+            ]
+        })
+        .to_string();
+        let rep = import_translations(
+            &mut conn,
+            &TranslationImportRequest {
+                format: "json".to_string(),
+                content: payload,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.matched_folders, 1);
+
+        let trans: String = conn
+            .query_row(
+                "SELECT translated_title FROM chapter_folders WHERE rel_path = 'ArtistF/SeriesOne'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(trans, "系列作品中文译名");
     }
 }

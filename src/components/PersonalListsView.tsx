@@ -8,7 +8,9 @@ import {
   Circle,
   Clock,
   Edit3,
+  Folder,
   FolderInput,
+  FolderOpen,
   Heart,
   Layers,
   LayoutGrid,
@@ -30,6 +32,7 @@ import {
   fetchPersonalListItems,
   fetchPersonalLists,
   fetchReadReview,
+  folderCoverUrl,
   movePersonalListItems,
   removePersonalListItems,
   setChapterGoodDoujin,
@@ -86,6 +89,104 @@ interface ListEditorState {
   name: string;
   colorKey: PersonalListColorKey;
   iconKey: PersonalListIconKey;
+}
+
+type CollapsedListNode =
+  | { kind: "entry"; entry: PersonalListEntry }
+  | {
+      kind: "folder_group";
+      key: string;
+      folderId: number | null;
+      folderRelPath: string;
+      folderTitle: string;
+      episodeTotal: number | null;
+      workId: number;
+      workTitle: string;
+      entries: PersonalListEntry[];
+    };
+
+type CollapsedChapterNode =
+  | { kind: "chapter"; chapter: ChapterItem }
+  | {
+      kind: "folder_group";
+      key: string;
+      folderId: number | null;
+      folderRelPath: string;
+      folderTitle: string;
+      workId: number;
+      workTitle: string;
+      chapters: ChapterItem[];
+    };
+
+function collapseListEntries(items: PersonalListEntry[]): CollapsedListNode[] {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    if (item.chapter_id !== null && item.folder_rel_path) {
+      counts.set(item.folder_rel_path, (counts.get(item.folder_rel_path) ?? 0) + 1);
+    }
+  }
+  const grouped = new Map<string, PersonalListEntry[]>();
+  const out: CollapsedListNode[] = [];
+  for (const item of items) {
+    const fRel = item.chapter_id !== null ? item.folder_rel_path ?? null : null;
+    if (fRel && (counts.get(fRel) ?? 0) >= 2) {
+      let bucket = grouped.get(fRel);
+      if (!bucket) {
+        bucket = [];
+        grouped.set(fRel, bucket);
+        out.push({
+          kind: "folder_group",
+          key: `fl:${fRel}`,
+          folderId: item.folder_id ?? null,
+          folderRelPath: fRel,
+          folderTitle: item.folder_display_title ?? fRel,
+          episodeTotal: item.folder_episode_total ?? null,
+          workId: item.work_id,
+          workTitle: item.work_title,
+          entries: bucket,
+        });
+      }
+      bucket.push(item);
+    } else {
+      out.push({ kind: "entry", entry: item });
+    }
+  }
+  return out;
+}
+
+function collapseChapters(items: ChapterItem[]): CollapsedChapterNode[] {
+  const counts = new Map<string, number>();
+  for (const ch of items) {
+    if (ch.folder_rel_path) {
+      counts.set(ch.folder_rel_path, (counts.get(ch.folder_rel_path) ?? 0) + 1);
+    }
+  }
+  const grouped = new Map<string, ChapterItem[]>();
+  const out: CollapsedChapterNode[] = [];
+  for (const ch of items) {
+    const fRel = ch.folder_rel_path ?? null;
+    if (fRel && (counts.get(fRel) ?? 0) >= 2) {
+      let bucket = grouped.get(fRel);
+      if (!bucket) {
+        bucket = [];
+        grouped.set(fRel, bucket);
+        out.push({
+          kind: "folder_group",
+          key: `fc:${fRel}`,
+          folderId: ch.folder_id ?? null,
+          folderRelPath: fRel,
+          folderTitle: ch.folder_display_title ?? fRel,
+          workId: ch.work_id,
+          workTitle: ch.work_title,
+          chapters: bucket,
+        });
+      }
+      bucket.push(ch);
+    } else {
+      out.push({ kind: "chapter", chapter: ch });
+    }
+  }
+  return out;
 }
 
 const zhNaturalCollator = new Intl.Collator("zh-CN", {
@@ -188,6 +289,24 @@ export function PersonalListsView({
     y: number;
     chapter: ChapterItem;
   } | null>(null);
+  const [openedFolderModal, setOpenedFolderModal] = useState<
+    | {
+        kind: "list";
+        folderTitle: string;
+        workId: number;
+        workTitle: string;
+        episodeTotal: number | null;
+        entries: PersonalListEntry[];
+      }
+    | {
+        kind: "chapters";
+        folderTitle: string;
+        workId: number;
+        workTitle: string;
+        chapters: ChapterItem[];
+      }
+    | null
+  >(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -315,6 +434,16 @@ export function PersonalListsView({
     return chapterItems;
   }, [chapterItems, sortMode]);
 
+  const collapsedVisibleListNodes = useMemo(
+    () => collapseListEntries(visibleListItems),
+    [visibleListItems],
+  );
+
+  const collapsedSortedChapterNodes = useMemo(
+    () => collapseChapters(sortedChapterItems),
+    [sortedChapterItems],
+  );
+
   const groupedListItems = useMemo(() => {
     if (sortMode !== "group_by_work") return null;
     const map = new Map<
@@ -332,9 +461,9 @@ export function PersonalListsView({
         });
       }
     }
-    return Array.from(map.values()).sort((a, b) =>
-      zhNaturalCollator.compare(a.workTitle, b.workTitle),
-    );
+    return Array.from(map.values())
+      .sort((a, b) => zhNaturalCollator.compare(a.workTitle, b.workTitle))
+      .map((g) => ({ ...g, nodes: collapseListEntries(g.items) }));
   }, [visibleListItems, sortMode]);
 
   const groupedChapterItems = useMemo(() => {
@@ -354,9 +483,9 @@ export function PersonalListsView({
         });
       }
     }
-    return Array.from(map.values()).sort((a, b) =>
-      zhNaturalCollator.compare(a.workTitle, b.workTitle),
-    );
+    return Array.from(map.values())
+      .sort((a, b) => zhNaturalCollator.compare(a.workTitle, b.workTitle))
+      .map((g) => ({ ...g, nodes: collapseChapters(g.items) }));
   }, [sortedChapterItems, sortMode]);
 
   const orderedSelectableIds = useMemo(() => {
@@ -566,7 +695,9 @@ export function PersonalListsView({
         )
       : workCoverUrl(entry.work_id, entry.work_cover_version);
     const title = isChapter
-      ? (entry.chapter_title ?? entry.work_title)
+      ? entry.folder_display_title
+        ? `${entry.folder_display_title} · ${entry.chapter_title ?? entry.work_title}`
+        : (entry.chapter_title ?? entry.work_title)
       : entry.work_title;
     const isSelected = marquee.selectedIds.has(entry.id);
     const prog =
@@ -696,7 +827,9 @@ export function PersonalListsView({
         )
       : workCoverUrl(entry.work_id, entry.work_cover_version);
     const title = isChapter
-      ? (entry.chapter_title ?? entry.work_title)
+      ? entry.folder_display_title
+        ? `${entry.folder_display_title} · ${entry.chapter_title ?? entry.work_title}`
+        : (entry.chapter_title ?? entry.work_title)
       : entry.work_title;
     const isSelected = marquee.selectedIds.has(entry.id);
 
@@ -962,6 +1095,227 @@ export function PersonalListsView({
         <span className="shrink-0 font-mono text-[11px] text-on-surface-variant">
           {formatDateShort(ts)}
         </span>
+      </div>
+    );
+  };
+
+  const renderListNodeCard = (node: CollapsedListNode) => {
+    if (node.kind === "entry") return renderEntryCard(node.entry);
+    const first = node.entries[0];
+    const coverSrc = node.folderId
+      ? folderCoverUrl(node.folderId)
+      : first?.chapter_id
+        ? chapterCoverUrl(first.chapter_id, first.chapter_updated_at ?? undefined)
+        : workCoverUrl(node.workId);
+    const badgeLabel =
+      node.episodeTotal && node.episodeTotal > 0
+        ? `命中 ${node.entries.length}/${node.episodeTotal} 话`
+        : `命中 ${node.entries.length} 话`;
+    return (
+      <article
+        key={node.key}
+        onClick={() =>
+          setOpenedFolderModal({
+            kind: "list",
+            folderTitle: node.folderTitle,
+            workId: node.workId,
+            workTitle: node.workTitle,
+            episodeTotal: node.episodeTotal,
+            entries: node.entries,
+          })
+        }
+        className="group relative flex cursor-pointer flex-col rounded select-none"
+      >
+        <div
+          aria-hidden="true"
+          className="mx-2 h-1 rounded-t bg-surface-container-highest/80"
+        />
+        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+          <CoverImage
+            src={coverSrc}
+            alt={node.folderTitle}
+            className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
+          />
+          <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
+            <Folder className="h-3 w-3 text-primary" />
+          </div>
+          <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
+            {badgeLabel}
+          </div>
+        </div>
+        <h3
+          title={node.folderTitle}
+          className="mt-1.5 line-clamp-2 min-h-[30px] px-0.5 text-[11px] leading-[15px] font-medium text-on-surface"
+        >
+          {node.folderTitle}
+        </h3>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenWork(node.workId);
+          }}
+          className="mt-0.5 cursor-pointer truncate px-0.5 text-left text-[10px] text-on-surface-variant hover:text-primary"
+        >
+          {node.workTitle}
+        </button>
+      </article>
+    );
+  };
+
+  const renderListNodeRow = (node: CollapsedListNode) => {
+    if (node.kind === "entry") return renderEntryRow(node.entry);
+    const first = node.entries[0];
+    const coverSrc = node.folderId
+      ? folderCoverUrl(node.folderId)
+      : first?.chapter_id
+        ? chapterCoverUrl(first.chapter_id, first.chapter_updated_at ?? undefined)
+        : workCoverUrl(node.workId);
+    const badgeLabel =
+      node.episodeTotal && node.episodeTotal > 0
+        ? `命中 ${node.entries.length}/${node.episodeTotal} 话`
+        : `命中 ${node.entries.length} 话`;
+    return (
+      <div
+        key={node.key}
+        onClick={() =>
+          setOpenedFolderModal({
+            kind: "list",
+            folderTitle: node.folderTitle,
+            workId: node.workId,
+            workTitle: node.workTitle,
+            episodeTotal: node.episodeTotal,
+            entries: node.entries,
+          })
+        }
+        className="group flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none hover:bg-surface-container-high"
+      >
+        <CoverImage
+          src={coverSrc}
+          alt={node.folderTitle}
+          className="h-16 w-11 shrink-0 rounded-md"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <Folder className="h-3.5 w-3.5 shrink-0 text-primary" />
+            <span className="truncate text-sm font-medium text-on-surface">
+              {node.folderTitle}
+            </span>
+            <span className="shrink-0 rounded bg-secondary-container px-1.5 py-0.5 font-mono text-[10px] font-medium text-on-secondary-container">
+              {badgeLabel}
+            </span>
+          </div>
+          <div className="mt-0.5 truncate text-xs text-on-surface-variant">
+            {node.workTitle}
+          </div>
+        </div>
+        <ChevronRight className="h-4 w-4 shrink-0 text-on-surface-variant" />
+      </div>
+    );
+  };
+
+  const renderChapterNodeCard = (node: CollapsedChapterNode) => {
+    if (node.kind === "chapter") return renderChapterCard(node.chapter);
+    const first = node.chapters[0];
+    const coverSrc = node.folderId
+      ? folderCoverUrl(node.folderId)
+      : chapterCoverUrl(first.id, first.cover_version);
+    return (
+      <article
+        key={node.key}
+        onClick={() =>
+          setOpenedFolderModal({
+            kind: "chapters",
+            folderTitle: node.folderTitle,
+            workId: node.workId,
+            workTitle: node.workTitle,
+            chapters: node.chapters,
+          })
+        }
+        className="group relative flex cursor-pointer flex-col rounded select-none"
+      >
+        <div
+          aria-hidden="true"
+          className="mx-2 h-1 rounded-t bg-surface-container-highest/80"
+        />
+        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+          <CoverImage
+            src={coverSrc}
+            alt={node.folderTitle}
+            className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
+          />
+          <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
+            <Folder className="h-3 w-3 text-primary" />
+            {activeTab.kind === "good_doujin" && (
+              <Heart className="h-3 w-3 text-good-doujin" fill="currentColor" />
+            )}
+          </div>
+          <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
+            命中 {node.chapters.length} 话
+          </div>
+        </div>
+        <h3
+          title={node.folderTitle}
+          className="mt-1.5 line-clamp-2 min-h-[30px] px-0.5 text-[11px] leading-[15px] font-medium text-on-surface"
+        >
+          {node.folderTitle}
+        </h3>
+        {sortMode !== "group_by_work" && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenWork(node.workId);
+            }}
+            className="mt-0.5 cursor-pointer truncate px-0.5 text-left text-[10px] text-on-surface-variant hover:text-primary"
+          >
+            {node.workTitle}
+          </button>
+        )}
+      </article>
+    );
+  };
+
+  const renderChapterNodeRow = (node: CollapsedChapterNode) => {
+    if (node.kind === "chapter") return renderChapterRow(node.chapter);
+    const first = node.chapters[0];
+    const coverSrc = node.folderId
+      ? folderCoverUrl(node.folderId)
+      : chapterCoverUrl(first.id, first.cover_version);
+    return (
+      <div
+        key={node.key}
+        onClick={() =>
+          setOpenedFolderModal({
+            kind: "chapters",
+            folderTitle: node.folderTitle,
+            workId: node.workId,
+            workTitle: node.workTitle,
+            chapters: node.chapters,
+          })
+        }
+        className="flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none hover:bg-surface-container-high"
+      >
+        <CoverImage
+          src={coverSrc}
+          alt={node.folderTitle}
+          className="h-16 w-11 shrink-0 rounded-md"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <Folder className="h-3.5 w-3.5 shrink-0 text-primary" />
+            <span className="truncate text-sm font-medium text-on-surface">
+              {node.folderTitle}
+            </span>
+            <span className="shrink-0 rounded bg-secondary-container px-1.5 py-0.5 font-mono text-[10px] font-medium text-on-secondary-container">
+              命中 {node.chapters.length} 话
+            </span>
+          </div>
+          <div className="mt-0.5 truncate text-xs text-on-surface-variant">
+            {node.workTitle}
+          </div>
+        </div>
+        <ChevronRight className="h-4 w-4 shrink-0 text-on-surface-variant" />
       </div>
     );
   };
@@ -1250,11 +1604,11 @@ export function PersonalListsView({
 
                   {viewMode === "grid" ? (
                     <div className="grid gap-3" style={gridStyle}>
-                      {group.items.map(renderEntryCard)}
+                      {group.nodes.map(renderListNodeCard)}
                     </div>
                   ) : (
                     <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
-                      {group.items.map(renderEntryRow)}
+                      {group.nodes.map(renderListNodeRow)}
                     </div>
                   )}
                 </section>
@@ -1262,11 +1616,11 @@ export function PersonalListsView({
             </div>
           ) : viewMode === "grid" ? (
             <div className="grid shrink-0 gap-3" style={gridStyle}>
-              {visibleListItems.map(renderEntryCard)}
+              {collapsedVisibleListNodes.map(renderListNodeCard)}
             </div>
           ) : (
             <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
-              {visibleListItems.map(renderEntryRow)}
+              {collapsedVisibleListNodes.map(renderListNodeRow)}
             </div>
           )
         ) : sortedChapterItems.length === 0 ? (
@@ -1295,11 +1649,11 @@ export function PersonalListsView({
 
                 {viewMode === "grid" ? (
                   <div className="grid shrink-0 gap-3" style={gridStyle}>
-                    {group.items.map(renderChapterCard)}
+                    {group.nodes.map(renderChapterNodeCard)}
                   </div>
                 ) : (
                   <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
-                    {group.items.map(renderChapterRow)}
+                    {group.nodes.map(renderChapterNodeRow)}
                   </div>
                 )}
               </section>
@@ -1307,11 +1661,11 @@ export function PersonalListsView({
           </div>
         ) : viewMode === "grid" ? (
           <div className="grid shrink-0 gap-3" style={gridStyle}>
-            {sortedChapterItems.map(renderChapterCard)}
+            {collapsedSortedChapterNodes.map(renderChapterNodeCard)}
           </div>
         ) : (
           <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/50 bg-surface-container-low">
-            {sortedChapterItems.map(renderChapterRow)}
+            {collapsedSortedChapterNodes.map(renderChapterNodeRow)}
           </div>
         )}
       </div>
@@ -1443,6 +1797,182 @@ export function PersonalListsView({
               : undefined
           }
         />
+      )}
+
+      {/* 折叠作品文件夹选话弹窗 */}
+      {openedFolderModal && (
+        <div
+          onClick={() => setOpenedFolderModal(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex max-h-[80vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high shadow-2xl"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-outline-variant/40 px-5 py-3.5">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <FolderOpen className="h-4 w-4 shrink-0 text-primary" />
+                  <h3 className="truncate text-sm font-semibold text-on-surface">
+                    {openedFolderModal.folderTitle}
+                  </h3>
+                </div>
+                <div className="mt-0.5 flex items-center gap-2 text-[11px] text-on-surface-variant">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const wid = openedFolderModal.workId;
+                      setOpenedFolderModal(null);
+                      onOpenWork(wid);
+                    }}
+                    className="cursor-pointer truncate hover:text-primary"
+                  >
+                    {openedFolderModal.workTitle}
+                  </button>
+                  <span className="font-mono">
+                    {openedFolderModal.kind === "list"
+                      ? openedFolderModal.episodeTotal
+                        ? `命中 ${openedFolderModal.entries.length}/${openedFolderModal.episodeTotal} 话`
+                        : `命中 ${openedFolderModal.entries.length} 话`
+                      : `命中 ${openedFolderModal.chapters.length} 话`}
+                  </span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setOpenedFolderModal(null)}
+                className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 divide-y divide-outline-variant/35 overflow-y-auto">
+              {openedFolderModal.kind === "list"
+                ? openedFolderModal.entries.map((entry) => (
+                    <div
+                      key={entry.id}
+                      onClick={() => {
+                        setOpenedFolderModal(null);
+                        if (entry.chapter_id !== null) {
+                          onOpenReader(
+                            entry.chapter_id,
+                            entry.chapter_is_read
+                              ? 0
+                              : (entry.chapter_read_page ?? 0),
+                          );
+                        }
+                      }}
+                      className="flex cursor-pointer items-center gap-3 px-5 py-2.5 transition-colors hover:bg-surface-container-highest/70"
+                    >
+                      {entry.chapter_id !== null && (
+                        <CoverImage
+                          src={chapterCoverUrl(
+                            entry.chapter_id,
+                            entry.chapter_updated_at ?? undefined,
+                          )}
+                          alt={entry.chapter_title ?? ""}
+                          className="h-12 w-8.5 shrink-0 rounded"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-medium text-on-surface">
+                          {entry.chapter_title ?? entry.work_title}
+                        </div>
+                        {entry.note && (
+                          <div className="mt-0.5 truncate text-[11px] text-primary/90">
+                            {entry.note}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        title="从当前清单移出"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void deletePersonalListItem(entry.id)
+                            .then(() => {
+                              setOpenedFolderModal((prev) =>
+                                prev && prev.kind === "list"
+                                  ? prev.entries.length <= 1
+                                    ? null
+                                    : {
+                                        ...prev,
+                                        entries: prev.entries.filter(
+                                          (x) => x.id !== entry.id,
+                                        ),
+                                      }
+                                  : prev,
+                              );
+                              void loadLists();
+                              void loadContent();
+                            })
+                            .catch(() => {});
+                        }}
+                        className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-error-container hover:text-on-error-container"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))
+                : openedFolderModal.chapters.map((ch) => (
+                    <div
+                      key={ch.id}
+                      onClick={() => {
+                        setOpenedFolderModal(null);
+                        onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
+                      }}
+                      className="flex cursor-pointer items-center gap-3 px-5 py-2.5 transition-colors hover:bg-surface-container-highest/70"
+                    >
+                      <CoverImage
+                        src={chapterCoverUrl(ch.id, ch.cover_version)}
+                        alt={ch.display_title}
+                        className="h-12 w-8.5 shrink-0 rounded"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-xs font-medium text-on-surface">
+                          {ch.display_title}
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10px] text-on-surface-variant">
+                          {ch.is_read
+                            ? `已读 · ${ch.page_count}P`
+                            : `${ch.read_page > 0 ? `${ch.read_page + 1}/` : ""}${ch.page_count}P`}
+                        </div>
+                      </div>
+                      {activeTab.kind === "good_doujin" && (
+                        <button
+                          type="button"
+                          title="移出珍藏"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void setChapterGoodDoujin(ch.id, false)
+                              .then(() => {
+                                setOpenedFolderModal((prev) =>
+                                  prev && prev.kind === "chapters"
+                                    ? prev.chapters.length <= 1
+                                      ? null
+                                      : {
+                                          ...prev,
+                                          chapters: prev.chapters.filter(
+                                            (x) => x.id !== ch.id,
+                                          ),
+                                        }
+                                    : prev,
+                                );
+                                void loadContent();
+                              })
+                              .catch(() => {});
+                          }}
+                          className="flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-full text-good-doujin hover:bg-surface-container"
+                        >
+                          <Heart className="h-3.5 w-3.5" fill="currentColor" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* 新建/编辑清单弹窗 */}

@@ -26,9 +26,9 @@ use crate::{
     sync::{
         get_sync_changes, load_sync_cover, merge_sync_changes,
         CollectionItemSyncRecord, CollectionSyncRecord, DurationBucketSyncRecord,
-        IncomingChapterSync, IncomingWorkSync, MarkSyncRecord, PersonalListItemSyncRecord,
-        PersonalListSyncRecord, RandomCooldownSyncRecord, ReadingLedgerSyncRecord,
-        SyncMergeRequest, UnmatchedSyncItem, MAX_FUTURE_SKEW_MS,
+        IncomingChapterSync, IncomingFolderSync, IncomingWorkSync, MarkSyncRecord,
+        PersonalListItemSyncRecord, PersonalListSyncRecord, RandomCooldownSyncRecord,
+        ReadingLedgerSyncRecord, SyncMergeRequest, UnmatchedSyncItem, MAX_FUTURE_SKEW_MS,
     },
 };
 
@@ -134,6 +134,8 @@ pub struct SyncRelayEnvelope {
     #[serde(default)]
     pub works: Vec<IncomingWorkSync>,
     #[serde(default)]
+    pub folders: Vec<IncomingFolderSync>,
+    #[serde(default)]
     pub chapters: Vec<IncomingChapterSync>,
     #[serde(default)]
     pub marks: Vec<MarkSyncRecord>,
@@ -171,6 +173,8 @@ pub struct RelaySyncReport {
     pub clock_skew_ms: Option<i64>,
     pub safety_snapshot_path: Option<String>,
     pub applied_works: usize,
+    #[serde(default)]
+    pub applied_folders: usize,
     pub applied_chapters: usize,
     pub applied_marks: usize,
     pub applied_collections: usize,
@@ -196,6 +200,7 @@ impl RelaySyncReport {
             clock_skew_ms: None,
             safety_snapshot_path: None,
             applied_works: 0,
+            applied_folders: 0,
             applied_chapters: 0,
             applied_marks: 0,
             applied_collections: 0,
@@ -211,6 +216,7 @@ impl RelaySyncReport {
 
     pub fn total_applied(&self) -> usize {
         self.applied_works
+            + self.applied_folders
             + self.applied_chapters
             + self.applied_marks
             + self.applied_collections
@@ -318,6 +324,32 @@ pub fn build_local_envelope(
         })
         .collect();
 
+    let folders: Vec<IncomingFolderSync> = snapshot
+        .folders
+        .into_iter()
+        .filter(|f| f.deleted_at.is_none())
+        .map(|f| {
+            if let Some(ref h) = f.custom_cover_hash {
+                if !h.is_empty() {
+                    cover_hashes.insert(h.clone());
+                }
+            }
+            IncomingFolderSync {
+                sync_uid: Some(f.sync_uid),
+                rel_path: Some(f.rel_path),
+                translated_title: f.translated_title,
+                title_updated_at: Some(f.title_updated_at),
+                custom_cover_hash: f.custom_cover_hash,
+                cover_source_chapter_rel: f.cover_source_chapter_rel,
+                cover_source_page_index: f.cover_source_page_index,
+                custom_cover_updated_at: Some(f.custom_cover_updated_at),
+                custom_order: Some(f.custom_order),
+                custom_order_updated_at: Some(f.custom_order_updated_at),
+                updated_at: f.updated_at,
+            }
+        })
+        .collect();
+
     let chapters: Vec<IncomingChapterSync> = snapshot
         .chapters
         .into_iter()
@@ -358,6 +390,7 @@ pub fn build_local_envelope(
         device_name: device_name.to_string(),
         generated_at: snapshot.server_time,
         works,
+        folders,
         chapters,
         marks: snapshot.marks,
         collections: snapshot.collections,
@@ -402,6 +435,13 @@ fn collect_envelope_cover_hashes(env: &SyncRelayEnvelope) -> Vec<String> {
             }
         }
     }
+    for f in &env.folders {
+        if let Some(ref h) = f.custom_cover_hash {
+            if h.len() >= 16 {
+                set.insert(h.clone());
+            }
+        }
+    }
     for c in &env.chapters {
         if let Some(ref h) = c.custom_cover_hash {
             if h.len() >= 16 {
@@ -419,6 +459,9 @@ fn collect_missing_local_cover_hashes(
 ) -> CoreResult<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT DISTINCT custom_cover_hash FROM works
+         WHERE deleted_at IS NULL AND custom_cover_hash IS NOT NULL AND custom_cover_hash != ''
+         UNION
+         SELECT DISTINCT custom_cover_hash FROM chapter_folders
          WHERE deleted_at IS NULL AND custom_cover_hash IS NOT NULL AND custom_cover_hash != ''
          UNION
          SELECT DISTINCT custom_cover_hash FROM chapters
@@ -448,6 +491,7 @@ fn apply_peer_envelope(
         device_name: env.device_name.clone(),
         since: i64::MAX, // 中转消费不需要拉取服务端变更列表
         works: env.works,
+        folders: env.folders,
         chapters: env.chapters,
         marks: env.marks,
         collections: env.collections,
@@ -461,6 +505,7 @@ fn apply_peer_envelope(
     let merged = merge_sync_changes(conn, &req)?;
     report.peers_merged += 1;
     report.applied_works += merged.applied_works;
+    report.applied_folders += merged.applied_folders;
     report.applied_chapters += merged.applied_chapters;
     report.applied_marks += merged.applied_marks;
     report.applied_collections += merged.applied_collections;
@@ -471,13 +516,20 @@ fn apply_peer_envelope(
     report.unmatched_details.extend(merged.unmatched_details);
 
     if let Some(tc) = thumb_cache {
-        if !merged.cover_changed_work_ids.is_empty() {
+        if !merged.cover_changed_work_ids.is_empty() || !merged.cover_changed_folder_ids.is_empty() {
             let arc_cache = crate::archive::cache::ArchiveMemoryCache::new(64 * 1024 * 1024);
             for wid in &merged.cover_changed_work_ids {
                 if let Err(err) = crate::server::reader::materialize_work_local_cover_from_db(
                     conn, tc, &arc_cache, *wid, true,
                 ) {
                     tracing::warn!(work_id = wid, error = %err, "中转同步后落盘作品 cover.jpg 失败");
+                }
+            }
+            for fid in &merged.cover_changed_folder_ids {
+                if let Err(err) = crate::server::reader::materialize_folder_local_cover_from_db(
+                    conn, tc, &arc_cache, *fid, true,
+                ) {
+                    tracing::warn!(folder_id = fid, error = %err, "中转同步后落盘子文件夹 cover.jpg 失败");
                 }
             }
         }
@@ -2041,6 +2093,7 @@ mod tests {
             device_name: "Xiaomi Phone".to_string(),
             generated_at: now_unix_ms(),
             works: vec![],
+            folders: vec![],
             chapters: vec![],
             marks: vec![],
             collections: vec![],

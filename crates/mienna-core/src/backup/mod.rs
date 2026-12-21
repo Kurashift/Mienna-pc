@@ -12,7 +12,10 @@ use crate::{
     archive::cache::ThumbnailCache,
     error::{CoreError, CoreResult},
     new_sync_uid, now_unix_ms,
-    sync::{find_local_chapter_id, find_local_work_id, load_sync_cover, normalize_rel_path, store_sync_cover},
+    sync::{
+        find_local_chapter_id, find_local_folder_id, find_local_work_id, load_sync_cover,
+        normalize_rel_path, store_sync_cover,
+    },
 };
 
 // ============================================================
@@ -33,6 +36,28 @@ pub struct TachibkBackup {
     pub reading_ledger: Option<TachibkReadingLedger>,
     #[prost(message, repeated, tag = "109")]
     pub backup_personal_lists: Vec<TachibkPersonalList>,
+    #[prost(message, repeated, tag = "110")]
+    pub backup_local_folders: Vec<TachibkLocalFolder>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct TachibkLocalFolder {
+    #[prost(string, tag = "1")]
+    pub manga_url: String,
+    #[prost(string, tag = "2")]
+    pub folder_rel_path: String,
+    #[prost(string, optional, tag = "3")]
+    pub translated_title: Option<String>,
+    #[prost(int64, optional, tag = "4")]
+    pub custom_order: Option<i64>,
+    #[prost(bytes = "vec", optional, tag = "5")]
+    pub custom_cover: Option<Vec<u8>>,
+    #[prost(string, optional, tag = "6")]
+    pub cover_source_chapter_rel: Option<String>,
+    #[prost(int64, optional, tag = "7")]
+    pub cover_source_page_index: Option<i64>,
+    #[prost(int64, tag = "8")]
+    pub updated_at: i64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -257,6 +282,7 @@ pub struct TachibkImportReport {
     pub local_works_in_backup: usize,
     pub skipped_online_works: usize,
     pub matched_works: usize,
+    pub updated_folders: usize,
     pub updated_chapters: usize,
     pub updated_translations: usize,
     pub imported_marks: usize,
@@ -341,6 +367,7 @@ pub fn import_tachibk_bytes(
         local_works_in_backup: 0,
         skipped_online_works: 0,
         matched_works: 0,
+        updated_folders: 0,
         updated_chapters: 0,
         updated_translations: 0,
         imported_marks: 0,
@@ -757,6 +784,106 @@ pub fn import_tachibk_bytes(
         }
     }
 
+    // 3.8) 导入三层本地子文件夹元数据（BackupLocalFolder, tag 110）
+    for folder in &backup.backup_local_folders {
+        let norm_rel = normalize_rel_path(&folder.folder_rel_path);
+        if norm_rel.is_empty() {
+            continue;
+        }
+        let Some((folder_id, _)) = find_local_folder_id(&tx, None, Some(&norm_rel))? else {
+            report.unmatched.push(TachibkUnmatchedItem {
+                kind: "folder".to_string(),
+                rel_path: norm_rel,
+                title: folder.translated_title.clone().unwrap_or_default(),
+                reason: "电脑本机书库未找到对应相对路径的子文件夹".to_string(),
+            });
+            continue;
+        };
+
+        let (local_trans, local_order): (Option<String>, i64) = tx.query_row(
+            "SELECT translated_title, custom_order FROM chapter_folders WHERE id = ?1",
+            [folder_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+
+        let incoming_trans = folder
+            .translated_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut trans_updated = false;
+        let merged_trans = match (
+            local_trans.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            incoming_trans,
+        ) {
+            (None, Some(rt)) => {
+                trans_updated = true;
+                Some(rt.to_string())
+            }
+            (Some(_), _) => local_trans,
+            (None, None) => None,
+        };
+
+        let merged_order = match folder.custom_order {
+            Some(co) if co > 0 && local_order == 0 => co,
+            _ => local_order,
+        };
+
+        let mut cover_path_opt: Option<String> = None;
+        let mut cover_hash_opt: Option<String> = None;
+        if let Some(ref cov_bytes) = folder.custom_cover {
+            if !cov_bytes.is_empty() {
+                if let Ok(hash) = store_sync_cover(thumb_cache, cov_bytes) {
+                    let key = format!("folder_{folder_id}_custom");
+                    let cpath = thumb_cache.cover_cache_path(&key);
+                    if std::fs::write(&cpath, cov_bytes).is_ok() {
+                        cover_path_opt = Some(cpath.display().to_string());
+                        cover_hash_opt = Some(hash);
+                        report.imported_covers += 1;
+                    }
+                }
+            }
+        }
+        let cov_src_rel = folder
+            .cover_source_chapter_rel
+            .as_deref()
+            .map(normalize_rel_path)
+            .filter(|s| !s.is_empty());
+        let cov_src_page = folder.cover_source_page_index.filter(|&p| p >= 0);
+        let has_cov = cover_hash_opt.is_some() || (cov_src_rel.is_some() && cov_src_page.is_some());
+
+        tx.execute(
+            "UPDATE chapter_folders
+             SET translated_title = ?1,
+                 title_updated_at = CASE WHEN ?2 = 1 THEN ?3 ELSE title_updated_at END,
+                 custom_order = ?4,
+                 custom_order_updated_at = CASE WHEN ?4 != custom_order THEN ?3 ELSE custom_order_updated_at END,
+                 custom_cover_path = COALESCE(?5, custom_cover_path),
+                 custom_cover_hash = COALESCE(?6, custom_cover_hash),
+                 cover_source_chapter_rel = COALESCE(?7, cover_source_chapter_rel),
+                 cover_source_page_index = COALESCE(?8, cover_source_page_index),
+                 custom_cover_updated_at = CASE WHEN ?9 = 1 THEN ?3 ELSE custom_cover_updated_at END,
+                 updated_at = MAX(updated_at, ?3)
+             WHERE id = ?10",
+            params![
+                merged_trans,
+                i64::from(trans_updated),
+                now,
+                merged_order,
+                cover_path_opt,
+                cover_hash_opt,
+                cov_src_rel,
+                cov_src_page,
+                i64::from(has_cov),
+                folder_id,
+            ],
+        )?;
+        report.updated_folders += 1;
+        if trans_updated {
+            report.updated_translations += 1;
+        }
+    }
+
     // 4) 导入永久阅读时长账本（BackupReadingLedger）
     if let Some(ledger) = backup.reading_ledger {
         for rec in ledger.records {
@@ -1152,6 +1279,80 @@ pub fn export_tachibk_bytes(
         }
     };
 
+    // 6.5) 导出三层子文件夹元数据（BackupLocalFolder, tag 110）
+    let mut backup_local_folders = Vec::new();
+    {
+        let mut f_stmt = conn.prepare(
+            "SELECT w.rel_path, f.rel_path, f.translated_title, f.custom_order,
+                    f.custom_cover_hash, f.custom_cover_path, f.local_cover_path,
+                    f.cover_source_chapter_rel, f.cover_source_page_index, f.updated_at
+             FROM chapter_folders f
+             JOIN works w ON w.id = f.work_id AND w.deleted_at IS NULL
+             WHERE f.deleted_at IS NULL
+             ORDER BY f.rel_path ASC",
+        )?;
+        let rows = f_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, i64>(9)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (
+                manga_url,
+                folder_rel_path,
+                translated_title,
+                custom_order,
+                cover_hash,
+                custom_cover_path,
+                local_cover_path,
+                cover_source_chapter_rel,
+                cover_source_page_index,
+                updated_at,
+            ) = row;
+            let mut custom_cover = None;
+            if let Some(ref h) = cover_hash {
+                if let Ok(Some(bytes)) = load_sync_cover(thumb_cache, h) {
+                    if !bytes.is_empty() {
+                        custom_cover = Some(bytes);
+                    }
+                }
+            }
+            if custom_cover.is_none() {
+                for p_opt in [&local_cover_path, &custom_cover_path] {
+                    if let Some(p) = p_opt {
+                        if let Ok(bytes) = std::fs::read(p) {
+                            if !bytes.is_empty() {
+                                custom_cover = Some(bytes);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            backup_local_folders.push(TachibkLocalFolder {
+                manga_url,
+                folder_rel_path,
+                translated_title: translated_title
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                custom_order: (custom_order > 0).then_some(custom_order),
+                custom_cover,
+                cover_source_chapter_rel,
+                cover_source_page_index,
+                updated_at,
+            });
+        }
+    }
+
     let backup = TachibkBackup {
         backup_manga,
         backup_categories,
@@ -1162,6 +1363,7 @@ pub fn export_tachibk_bytes(
         backup_marks,
         reading_ledger,
         backup_personal_lists,
+        backup_local_folders,
     };
 
     let mut proto_buf = Vec::new();
@@ -1505,5 +1707,90 @@ mod tests {
         assert_eq!(bucket_cnt, 1);
         let overview = crate::db::personal_lists::get_reading_overview(&conn).unwrap();
         assert_eq!(overview.total_read_duration_ms, 154_587);
+    }
+
+    #[test]
+    fn tachibk_roundtrips_local_folders_tag_110() {
+        let tmp_src = tempdir().unwrap();
+        let tmp_dst = tempdir().unwrap();
+        let db_src = Database::open(tmp_src.path().join("src.db")).unwrap();
+        let db_dst = Database::open(tmp_dst.path().join("dst.db")).unwrap();
+        let cache_src = ThumbnailCache::new(tmp_src.path().join("cache")).unwrap();
+        let cache_dst = ThumbnailCache::new(tmp_dst.path().join("cache")).unwrap();
+        let t0 = 1_700_000_000_000i64;
+
+        for db in [&db_src, &db_dst] {
+            let conn = db.get_conn().unwrap();
+            conn.execute(
+                "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at) VALUES ('D:/M', 'M', 1, ?1, ?1)",
+                [t0],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, created_at, updated_at)
+                 VALUES (?1, ?2, 'ArtistF', 0, 'ArtistF', ?3, ?3)",
+                params![new_sync_uid(), rid, t0],
+            )
+            .unwrap();
+            let wid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chapter_folders (sync_uid, work_id, rel_path, original_title, created_at, updated_at)
+                 VALUES (?1, ?2, 'ArtistF/MultiEp', 'MultiEp', ?3, ?3)",
+                params![new_sync_uid(), wid, t0],
+            )
+            .unwrap();
+        }
+
+        // 在源库写入文件夹译名、自定义排序与封面
+        let cov_bytes = b"RIFF\x18\x00\x00\x00WEBPfakefolderimg";
+        let cov_hash = store_sync_cover(&cache_src, cov_bytes).unwrap();
+        {
+            let conn = db_src.get_conn().unwrap();
+            conn.execute(
+                "UPDATE chapter_folders
+                 SET translated_title = '多话连载译名',
+                     custom_order = 3,
+                     custom_cover_hash = ?1,
+                     cover_source_chapter_rel = 'ArtistF/MultiEp/001.cbz',
+                     cover_source_page_index = 2,
+                     custom_cover_updated_at = ?2,
+                     updated_at = ?2
+                 WHERE rel_path = 'ArtistF/MultiEp'",
+                params![cov_hash, t0 + 5000],
+            )
+            .unwrap();
+        }
+
+        let exported = {
+            let conn = db_src.get_conn().unwrap();
+            export_tachibk_bytes(&conn, &cache_src).unwrap()
+        };
+
+        let mut dst_conn = db_dst.get_conn().unwrap();
+        let rep = import_tachibk_bytes(&mut dst_conn, &cache_dst, &exported).unwrap();
+        assert_eq!(rep.updated_folders, 1);
+        assert_eq!(rep.updated_translations, 1);
+        assert_eq!(rep.imported_covers, 1);
+
+        let (trans, order, ch_rel, page_idx, hash): (
+            Option<String>,
+            i64,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+        ) = dst_conn
+            .query_row(
+                "SELECT translated_title, custom_order, cover_source_chapter_rel, cover_source_page_index, custom_cover_hash
+                 FROM chapter_folders WHERE rel_path = 'ArtistF/MultiEp'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .unwrap();
+        assert_eq!(trans.as_deref(), Some("多话连载译名"));
+        assert_eq!(order, 3);
+        assert_eq!(ch_rel.as_deref(), Some("ArtistF/MultiEp/001.cbz"));
+        assert_eq!(page_idx, Some(2));
+        assert!(hash.is_some());
     }
 }

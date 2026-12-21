@@ -8,6 +8,7 @@ import {
   Copy,
   Download,
   Flag,
+  FolderOpen,
   Grid2x2,
   Heart,
   Image as ImageIcon,
@@ -1065,14 +1066,20 @@ export function ReaderView({
     });
   };
 
-  const handleSetCover = async (target: "work" | "chapter") => {
+  const handleSetCover = async (target: "work" | "folder" | "chapter") => {
     if (!payload || !contextMenu) return;
     const pageIdx = contextMenu.backendIndex;
     setContextMenu(null);
     try {
       await setChapterPageAsCover(payload.chapter.id, pageIdx, target);
       onCoverUpdated();
-      showToast(target === "work" ? "已设为作者封面" : "已设为本篇封面");
+      showToast(
+        target === "work"
+          ? "已设为作者封面"
+          : target === "folder"
+            ? "已设为作品文件夹封面"
+            : "已设为本篇封面",
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : "设置封面失败");
     }
@@ -1315,7 +1322,9 @@ export function ReaderView({
             >
               <div className="min-w-0 flex-1">
                 <div className="truncate text-[13px] leading-snug font-medium text-on-surface">
-                  {payload.chapter.display_title}
+                  {payload.chapter.folder_display_title
+                    ? `${payload.chapter.folder_display_title} · ${payload.chapter.display_title}`
+                    : payload.chapter.display_title}
                 </div>
                 <div className="truncate text-[11px] leading-tight text-on-surface-variant">
                   {payload.chapter.work_title}
@@ -1799,6 +1808,14 @@ export function ReaderView({
               <div className="flex flex-col gap-1.5">
                 {workChapters.map((ch, idx) => {
                   const active = ch.id === chapterId;
+                  const prevFolder =
+                    idx > 0 ? workChapters[idx - 1]?.folder_rel_path ?? null : null;
+                  const curFolder = ch.folder_rel_path ?? null;
+                  const showFolderHeader = Boolean(curFolder && curFolder !== prevFolder);
+                  const folderCount = showFolderHeader
+                    ? workChapters.filter((item) => item.folder_rel_path === curFolder)
+                        .length
+                    : 0;
                   const prog = computeChapterProgressUi(
                     ch.read_page,
                     ch.page_count,
@@ -1806,65 +1823,79 @@ export function ReaderView({
                     Boolean(ch.last_read_at),
                   );
                   return (
-                    <button
-                      key={ch.id}
-                      ref={active ? activeEpisodeRef : undefined}
-                      type="button"
-                      onClick={() => handleSwitchEpisode(ch)}
-                      className={`flex w-full cursor-pointer items-center gap-3 rounded-xl p-2 text-left transition-colors ${
-                        active
-                          ? "bg-secondary-container/80 ring-1 ring-primary"
-                          : "bg-surface-container-low hover:bg-surface-container-high"
-                      }`}
-                    >
-                      <div className="relative h-15 w-10 shrink-0 overflow-hidden rounded">
-                        <CoverImage
-                          src={chapterCoverUrl(ch.id, ch.cover_version)}
-                          alt={ch.display_title}
-                          className={`h-full w-full ${
-                            ch.is_read && !active ? "opacity-55" : ""
-                          }`}
-                        />
-                        <span className="absolute top-0.5 left-0.5 rounded bg-cover-badge-bg px-1 font-mono text-[9px] text-cover-badge-fg">
-                          {idx + 1}
-                        </span>
-                      </div>
-
-                      <div className="min-w-0 flex-1">
-                        <div
-                          className={`line-clamp-2 text-xs leading-snug font-medium ${
-                            ch.is_read && !active
-                              ? "text-on-surface-variant"
-                              : "text-on-surface"
-                          }`}
-                        >
-                          {ch.display_title}
+                    <div key={ch.id} className="flex flex-col gap-1.5">
+                      {showFolderHeader && (
+                        <div className="mt-1.5 flex items-center gap-1.5 px-2 pt-1 text-[11px] font-medium text-on-surface-variant">
+                          <FolderOpen className="h-3.5 w-3.5 shrink-0 text-primary" />
+                          <span className="truncate">
+                            {ch.folder_display_title || curFolder}
+                          </span>
+                          <span className="ml-auto shrink-0 font-mono text-[10px] opacity-75">
+                            {folderCount} 话
+                          </span>
+                        </div>
+                      )}
+                      <button
+                        ref={active ? activeEpisodeRef : undefined}
+                        type="button"
+                        onClick={() => handleSwitchEpisode(ch)}
+                        className={`flex w-full cursor-pointer items-center gap-3 rounded-xl p-2 text-left transition-colors ${
+                          curFolder ? "pl-3" : ""
+                        } ${
+                          active
+                            ? "bg-secondary-container/80 ring-1 ring-primary"
+                            : "bg-surface-container-low hover:bg-surface-container-high"
+                        }`}
+                      >
+                        <div className="relative h-15 w-10 shrink-0 overflow-hidden rounded">
+                          <CoverImage
+                            src={chapterCoverUrl(ch.id, ch.cover_version)}
+                            alt={ch.display_title}
+                            className={`h-full w-full ${
+                              ch.is_read && !active ? "opacity-55" : ""
+                            }`}
+                          />
+                          <span className="absolute top-0.5 left-0.5 rounded bg-cover-badge-bg px-1 font-mono text-[9px] text-cover-badge-fg">
+                            {idx + 1}
+                          </span>
                         </div>
 
-                        <div className="mt-1 flex items-center gap-2 text-[10px] text-on-surface-variant">
-                          {prog && (
-                            <span className="font-mono">
-                              {prog.readPages}/{prog.totalPages}
-                            </span>
-                          )}
-                          {ch.is_read && (
-                            <CheckCircle2 className="h-3 w-3 text-tertiary" />
-                          )}
-                          {ch.is_good_doujin && (
-                            <Heart
-                              className="h-3 w-3 text-good-doujin"
-                              fill="currentColor"
-                            />
-                          )}
-                          {ch.is_flagged && (
-                            <Flag
-                              className="h-3 w-3 text-flag"
-                              fill="currentColor"
-                            />
-                          )}
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={`line-clamp-2 text-xs leading-snug font-medium ${
+                              ch.is_read && !active
+                                ? "text-on-surface-variant"
+                                : "text-on-surface"
+                            }`}
+                          >
+                            {ch.display_title}
+                          </div>
+
+                          <div className="mt-1 flex items-center gap-2 text-[10px] text-on-surface-variant">
+                            {prog && (
+                              <span className="font-mono">
+                                {prog.readPages}/{prog.totalPages}
+                              </span>
+                            )}
+                            {ch.is_read && (
+                              <CheckCircle2 className="h-3 w-3 text-tertiary" />
+                            )}
+                            {ch.is_good_doujin && (
+                              <Heart
+                                className="h-3 w-3 text-good-doujin"
+                                fill="currentColor"
+                              />
+                            )}
+                            {ch.is_flagged && (
+                              <Flag
+                                className="h-3 w-3 text-flag"
+                                fill="currentColor"
+                              />
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    </button>
+                      </button>
+                    </div>
                   );
                 })}
               </div>
@@ -2380,6 +2411,16 @@ export function ReaderView({
             <ImageIcon className="h-3.5 w-3.5 text-primary" />
             设为作者封面
           </button>
+          {payload?.chapter.folder_id && (
+            <button
+              type="button"
+              onClick={() => void handleSetCover("folder")}
+              className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-on-surface hover:bg-surface-container-highest"
+            >
+              <FolderOpen className="h-3.5 w-3.5 text-primary" />
+              设为作品文件夹封面
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void handleSetCover("chapter")}

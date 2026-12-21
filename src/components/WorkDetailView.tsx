@@ -14,10 +14,12 @@ import {
   Check,
   CheckCheck,
   CheckCircle2,
+  ChevronRight,
   Circle,
   Download,
   Edit3,
   Flag,
+  Folder,
   FolderInput,
   FolderOpen,
   Heart,
@@ -38,39 +40,52 @@ import {
 } from "lucide-react";
 import {
   batchChapters,
+  batchFolder,
   chapterCoverUrl,
   fetchPersonalLists,
   fetchWorkDetail,
   fetchWorks,
+  folderCoverUrl,
   getLibrarySourceMode,
   isPhonePeerConfigured,
   moveChaptersToWork,
+  moveFolderToWork,
   patchChapter,
+  patchFolder,
   patchWork,
   pullChapterFromPhone,
   pushChapterToPhone,
+  renameFolderOnDisk,
   renameWorkOnDisk,
+  reorderFolderChapters,
   reorderWorkChapters,
+  reorderWorkTopEntries,
+  resetFolderCover,
   resetWorkChapterOrder,
   resetWorkCover,
   revealInExplorer,
   setChapterGoodDoujin,
+  setFolderCoverFromChapter,
   setWorkCoverFromChapter,
   setWorkReadState,
   trashChapter,
+  trashFolder,
   trashWork,
   updateChapterProgress,
   uploadChapterCover,
   uploadChapterCoverFromPath,
+  uploadFolderCover,
   uploadWorkCover,
   uploadWorkCoverFromPath,
   workCoverUrl,
   type ChapterDisplayMode,
+  type ChapterFolderItem,
   type ChapterItem,
   type ChapterSortMode,
   type MarkFilterMode,
   type PersonalListSummary,
   type RandomPickRequest,
+  type ReorderWorkEntry,
   type SortDirection,
   type TagItem,
   type WorkDetailResponse,
@@ -185,6 +200,9 @@ export function WorkDetailView({
   );
   const [readFilter, setReadFilter] = useState<ChapterReadFilter>("all");
   const [prefsOpen, setPrefsOpen] = useState(false);
+  const [activeFolderRelPath, setActiveFolderRelPath] = useState<string | null>(
+    null,
+  );
 
   // 各种弹窗与右键菜单
   const [moreMenuPos, setMoreMenuPos] = useState<{
@@ -196,20 +214,32 @@ export function WorkDetailView({
     y: number;
     chapter: ChapterItem;
   } | null>(null);
+  const [folderMenu, setFolderMenu] = useState<{
+    x: number;
+    y: number;
+    folder: ChapterFolderItem;
+    chapters: ChapterItem[];
+  } | null>(null);
   const [promptAction, setPromptAction] = useState<
     | { kind: "rename_work"; initial: string }
     | { kind: "translate_chapter"; chapter: ChapterItem }
+    | { kind: "translate_folder"; folder: ChapterFolderItem }
+    | { kind: "rename_folder"; folder: ChapterFolderItem }
     | null
   >(null);
   const [confirmTrash, setConfirmTrash] = useState<
     | { kind: "work"; title: string; path: string }
     | { kind: "chapter"; chapter: ChapterItem; path: string }
+    | { kind: "folder"; folder: ChapterFolderItem; path: string }
     | { kind: "batch_chapters"; chapterIds: number[] }
     | null
   >(null);
 
-  // 移动篇目弹窗（支持单篇与批量）、分类设置弹窗与清单弹窗
+  // 移动篇目/文件夹弹窗（支持单篇、批量与整个作品文件夹）、分类设置弹窗与清单弹窗
   const [movingChapterIds, setMovingChapterIds] = useState<number[] | null>(
+    null,
+  );
+  const [movingFolder, setMovingFolder] = useState<ChapterFolderItem | null>(
     null,
   );
   const [movingTitle, setMovingTitle] = useState("");
@@ -229,6 +259,8 @@ export function WorkDetailView({
     { kind: "work"; id: number } | { kind: "chapter"; id: number } | null
   >(null);
   const workCoverInputRef = useRef<HTMLInputElement>(null);
+  const folderCoverInputRef = useRef<HTMLInputElement>(null);
+  const uploadingFolderIdRef = useRef<number | null>(null);
 
   const chapterScrollRef = useRef<HTMLDivElement>(null);
   const prefsPopoverRef = useRef<HTMLDivElement>(null);
@@ -239,6 +271,7 @@ export function WorkDetailView({
   useEffect(() => {
     setScopeFilter(initialScopeFromMark(initialMarkFilter));
     setReadFilter("all");
+    setActiveFolderRelPath(null);
   }, [initialMarkFilter, workId]);
 
   useEffect(() => {
@@ -333,9 +366,73 @@ export function WorkDetailView({
     };
   }, [workId, load, onNotify]);
 
-  const displayedChapters = useMemo(() => {
-    if (!detail) return [];
-    return detail.chapters.filter((c) => {
+  const folders = useMemo(() => detail?.folders ?? [], [detail]);
+
+  const activeFolder = useMemo(
+    () =>
+      activeFolderRelPath
+        ? folders.find((f) => f.rel_path === activeFolderRelPath) ?? null
+        : null,
+    [activeFolderRelPath, folders],
+  );
+
+  // 若当前钻入的文件夹已被删除或移走，自动退回作者顶层
+  useEffect(() => {
+    if (activeFolderRelPath && detail && !activeFolder) {
+      setActiveFolderRelPath(null);
+    }
+  }, [activeFolderRelPath, detail, activeFolder]);
+
+  // 钻入子文件夹时支持 Esc / 鼠标返回侧键退出子文件夹
+  useEffect(() => {
+    if (!activeFolderRelPath) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === "Escape" &&
+        !prefsOpen &&
+        !moreMenuPos &&
+        !chapterMenu &&
+        !folderMenu &&
+        !promptAction &&
+        !confirmTrash &&
+        !movingChapterIds &&
+        !movingFolder &&
+        !categoryPickerOpen &&
+        !listPickerTarget
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        setActiveFolderRelPath(null);
+      }
+    };
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        setActiveFolderRelPath(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [
+    activeFolderRelPath,
+    prefsOpen,
+    moreMenuPos,
+    chapterMenu,
+    folderMenu,
+    promptAction,
+    confirmTrash,
+    movingChapterIds,
+    movingFolder,
+    categoryPickerOpen,
+    listPickerTarget,
+  ]);
+
+  const matchesFilters = useCallback(
+    (c: ChapterItem) => {
       if (scopeFilter.kind === "good_doujin" && !c.is_good_doujin) return false;
       if (scopeFilter.kind === "flagged" && !c.is_flagged) return false;
       if (
@@ -347,19 +444,107 @@ export function WorkDetailView({
       if (readFilter === "unread" && c.is_read) return false;
       if (readFilter === "read" && !c.is_read) return false;
       return true;
-    });
-  }, [detail, scopeFilter, readFilter]);
+    },
+    [scopeFilter, readFilter],
+  );
 
-  const displayedChapterIds = useMemo(
-    () => displayedChapters.map((c) => c.id),
-    [displayedChapters],
+  // 作者顶层混合条目（直属单篇 + 子文件夹），严格保留后端排好的混排顺序
+  type TopEntryItem =
+    | { kind: "chapter"; gestureId: number; chapter: ChapterItem }
+    | {
+        kind: "folder";
+        gestureId: number;
+        folder: ChapterFolderItem;
+        chapters: ChapterItem[];
+        matchedChapters: ChapterItem[];
+      };
+
+  const folderChaptersMap = useMemo(() => {
+    const map = new Map<string, ChapterItem[]>();
+    if (!detail) return map;
+    for (const c of detail.chapters) {
+      if (c.folder_rel_path) {
+        const list = map.get(c.folder_rel_path);
+        if (list) list.push(c);
+        else map.set(c.folder_rel_path, [c]);
+      }
+    }
+    return map;
+  }, [detail]);
+
+  const topEntries = useMemo<TopEntryItem[]>(() => {
+    if (!detail) return [];
+    const folderByRel = new Map<string, ChapterFolderItem>();
+    for (const f of folders) folderByRel.set(f.rel_path, f);
+    const seenFolders = new Set<string>();
+    const out: TopEntryItem[] = [];
+    const hasFilter = scopeFilter.kind !== "all" || readFilter !== "all";
+
+    for (const c of detail.chapters) {
+      const fRel = c.folder_rel_path;
+      if (fRel) {
+        if (seenFolders.has(fRel)) continue;
+        const folder = folderByRel.get(fRel);
+        if (!folder) {
+          if (matchesFilters(c)) {
+            out.push({ kind: "chapter", gestureId: c.id, chapter: c });
+          }
+          continue;
+        }
+        seenFolders.add(fRel);
+        const allEps = folderChaptersMap.get(fRel) ?? [];
+        const matchedEps = hasFilter ? allEps.filter(matchesFilters) : allEps;
+        if (!hasFilter || matchedEps.length > 0) {
+          out.push({
+            kind: "folder",
+            gestureId: -folder.id,
+            folder,
+            chapters: allEps,
+            matchedChapters: matchedEps,
+          });
+        }
+      } else if (matchesFilters(c)) {
+        out.push({ kind: "chapter", gestureId: c.id, chapter: c });
+      }
+    }
+    return out;
+  }, [detail, folders, folderChaptersMap, scopeFilter, readFilter, matchesFilters]);
+
+  const displayedChapters = useMemo(() => {
+    if (!detail) return [];
+    if (activeFolder) {
+      const eps = folderChaptersMap.get(activeFolder.rel_path) ?? [];
+      return eps.filter(matchesFilters);
+    }
+    return detail.chapters.filter((c) => !c.folder_rel_path && matchesFilters(c));
+  }, [detail, activeFolder, folderChaptersMap, matchesFilters]);
+
+  const visibleGestureIds = useMemo(
+    () =>
+      activeFolder
+        ? displayedChapters.map((c) => c.id)
+        : topEntries.map((e) => e.gestureId),
+    [activeFolder, displayedChapters, topEntries],
   );
 
   const chapterMap = useMemo(() => {
     const map = new Map<number, ChapterItem>();
-    for (const c of displayedChapters) map.set(c.id, c);
+    if (!detail) return map;
+    for (const c of detail.chapters) map.set(c.id, c);
     return map;
-  }, [displayedChapters]);
+  }, [detail]);
+
+  const topEntryMap = useMemo(() => {
+    const map = new Map<number, TopEntryItem>();
+    for (const entry of topEntries) map.set(entry.gestureId, entry);
+    return map;
+  }, [topEntries]);
+
+  const folderByIdMap = useMemo(() => {
+    const map = new Map<number, ChapterFolderItem>();
+    for (const f of folders) map.set(f.id, f);
+    return map;
+  }, [folders]);
 
   const parseNumericId = useCallback((raw: string) => {
     const n = Number(raw);
@@ -377,44 +562,106 @@ export function WorkDetailView({
   // 共享能力：Windows 桌面式空白区框选多选
   const marquee = useMarqueeSelection<number>({
     containerRef: chapterScrollRef,
-    orderedIds: displayedChapterIds,
+    orderedIds: visibleGestureIds,
     parseId: parseNumericId,
   });
 
-  // 左右滑快捷操作回调（含乐观更新）
+  // 切换钻入层级时退出框选
+  useEffect(() => {
+    marquee.clearSelection();
+  }, [activeFolderRelPath]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 左右滑快捷操作回调（支持单篇与整组文件夹）
   const handleSwipeToggleRead = useCallback(
-    (cid: number) => {
-      const ch = chapterMap.get(cid);
+    (gid: number) => {
+      if (gid < 0) {
+        const folder = folderByIdMap.get(-gid);
+        if (!folder) return;
+        const nextRead = folder.unread_episode_count > 0;
+        void batchFolder(folder.id, {
+          action: "set_read_state",
+          is_read: nextRead,
+        })
+          .then((updated) => {
+            setDetail(updated);
+            onNotify(nextRead ? "整组已标为已读" : "整组已标为未读");
+          })
+          .catch(() => {});
+        return;
+      }
+      const ch = chapterMap.get(gid);
       if (!ch) return;
       const nextRead = !ch.is_read;
       const targetPage = nextRead ? Math.max(0, ch.page_count - 1) : 0;
-      void updateChapterProgress(cid, targetPage, { isRead: nextRead })
+      void updateChapterProgress(gid, targetPage, { isRead: nextRead })
         .then(() => {
           onNotify(nextRead ? "已标为已读" : "已标为未读");
           void load();
         })
         .catch(() => {});
     },
-    [chapterMap, load, onNotify],
+    [chapterMap, folderByIdMap, load, onNotify],
   );
 
   const handleSwipeToggleGoodDoujin = useCallback(
-    (cid: number) => {
-      const ch = chapterMap.get(cid);
+    (gid: number) => {
+      if (gid < 0) {
+        const folder = folderByIdMap.get(-gid);
+        if (!folder) return;
+        const next = folder.good_doujin_count < folder.episode_count;
+        void batchFolder(folder.id, {
+          action: "set_good_doujin",
+          active: next,
+        })
+          .then((updated) => {
+            setDetail(updated);
+            onNotify(next ? "整组已加入珍藏" : "整组已移出珍藏");
+          })
+          .catch(() => {});
+        return;
+      }
+      const ch = chapterMap.get(gid);
       if (!ch) return;
       const next = !ch.is_good_doujin;
-      void setChapterGoodDoujin(cid, next)
+      void setChapterGoodDoujin(gid, next)
         .then(() => {
           onNotify(next ? "已加入珍藏" : "已移出珍藏");
           void load();
         })
         .catch(() => {});
     },
-    [chapterMap, load, onNotify],
+    [chapterMap, folderByIdMap, load, onNotify],
   );
 
   const handleCommitChapterOrder = useCallback(
     (newOrderedIds: number[]) => {
+      if (activeFolder) {
+        void reorderFolderChapters(activeFolder.id, newOrderedIds)
+          .then((updated) => {
+            setDetail(updated);
+            onNotify("已保存文件夹内手动排序");
+          })
+          .catch((err) =>
+            onNotify(err instanceof Error ? err.message : "保存排序失败"),
+          );
+        return;
+      }
+      if (folders.length > 0 || newOrderedIds.some((id) => id < 0)) {
+        const entries: ReorderWorkEntry[] = newOrderedIds.map((id) =>
+          id < 0
+            ? { kind: "folder", id: -id }
+            : { kind: "chapter", id },
+        );
+        void reorderWorkTopEntries(workId, entries)
+          .then((updated) => {
+            setDetail(updated);
+            onNotify("已保存手动排序");
+          })
+          .catch((err) =>
+            onNotify(err instanceof Error ? err.message : "保存排序失败"),
+          );
+        return;
+      }
       void reorderWorkChapters(workId, newOrderedIds)
         .then((updated) => {
           setDetail(updated);
@@ -424,29 +671,46 @@ export function WorkDetailView({
           onNotify(err instanceof Error ? err.message : "保存排序失败"),
         );
     },
-    [workId, onNotify],
+    [activeFolder, folders.length, workId, onNotify],
   );
 
   const handleSetWorkCoverFromChapter = useCallback(
-    (chapterId: number) => {
-      void setWorkCoverFromChapter(workId, chapterId)
+    (gid: number) => {
+      const targetChapterId =
+        gid < 0 ? folderByIdMap.get(-gid)?.first_chapter_id : gid;
+      if (!targetChapterId) return;
+      void setWorkCoverFromChapter(workId, targetChapterId)
         .then(() => {
-          onNotify("已将此篇封面设为作品主封面");
+          onNotify("已设为作品主封面");
           void load();
         })
         .catch((err) =>
           onNotify(err instanceof Error ? err.message : "设置主封面失败"),
         );
     },
-    [workId, load, onNotify],
+    [workId, folderByIdMap, load, onNotify],
   );
 
-  // 共享能力：篇目卡片三态零冲突指针状态机（短按阅读 / 左右横滑快捷标记 / 拖拽换位或拖至主封面替换）
+  const handleSetFolderCoverFromChapter = useCallback(
+    (folderId: number, chapterId: number) => {
+      void setFolderCoverFromChapter(folderId, chapterId)
+        .then(() => {
+          onNotify("已设为作品文件夹封面");
+          void load();
+        })
+        .catch((err) =>
+          onNotify(err instanceof Error ? err.message : "设置文件夹封面失败"),
+        );
+    },
+    [load, onNotify],
+  );
+
+  // 共享能力：篇目/文件夹卡片三态零冲突指针状态机（短按打开 / 左右横滑快捷标记 / 拖拽换位或拖至主封面替换）
   const gestures = useChapterGestures({
     containerRef: chapterScrollRef,
-    orderedIds: displayedChapterIds,
+    orderedIds: visibleGestureIds,
     disabled: marquee.selectionMode,
-    reorderEnabled: displayedChapters.length > 1,
+    reorderEnabled: visibleGestureIds.length > 1,
     coverDropEnabled: true,
     onSwipeRight: handleSwipeToggleRead,
     onSwipeLeft: handleSwipeToggleGoodDoujin,
@@ -454,7 +718,7 @@ export function WorkDetailView({
     onDropOnWorkCover: handleSetWorkCoverFromChapter,
   });
 
-  // 拖拽重排时的实时预览列表
+  // 拖拽重排时的实时预览列表（钻入文件夹时为分话列表，作者顶层为单篇+文件夹混排列表）
   const renderedChapters = useMemo(() => {
     if (!gestures.reorderState) return displayedChapters;
     const out: ChapterItem[] = [];
@@ -465,9 +729,23 @@ export function WorkDetailView({
     return out.length === displayedChapters.length ? out : displayedChapters;
   }, [gestures.reorderState, displayedChapters, chapterMap]);
 
+  const renderedTopEntries = useMemo(() => {
+    if (activeFolder) return [];
+    if (!gestures.reorderState) return topEntries;
+    const out: TopEntryItem[] = [];
+    for (const id of gestures.reorderState.previewIds) {
+      const item = topEntryMap.get(id);
+      if (item) out.push(item);
+    }
+    return out.length === topEntries.length ? out : topEntries;
+  }, [activeFolder, gestures.reorderState, topEntries, topEntryMap]);
+
   const renderedOrderSig = useMemo(
-    () => `${chapterView}:${renderedChapters.map((c) => c.id).join(",")}`,
-    [chapterView, renderedChapters],
+    () =>
+      activeFolder
+        ? `folder:${activeFolder.id}:${chapterView}:${renderedChapters.map((c) => c.id).join(",")}`
+        : `top:${chapterView}:${renderedTopEntries.map((e) => e.gestureId).join(",")}`,
+    [activeFolder, chapterView, renderedChapters, renderedTopEntries],
   );
 
   // FLIP 卡片位移动效：拖拽换位/松手时让周围篇目卡片顺滑滑开让位，并清理被中断的 transitionend 防闪跳
@@ -658,7 +936,22 @@ export function WorkDetailView({
     }
   };
 
+  const handleUploadFolderCoverFile = async (folderId: number, file: File) => {
+    if (!file.type.startsWith("image/")) {
+      onNotify("请选择图片文件作为封面");
+      return;
+    }
+    try {
+      await uploadFolderCover(folderId, file);
+      onNotify("已更新作品文件夹封面");
+      void load();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "更换封面失败");
+    }
+  };
+
   const openMoveDialog = async (chapterIds: number[], title: string) => {
+    setMovingFolder(null);
     setMovingChapterIds(chapterIds);
     setMovingTitle(title);
     setMoveSearch("");
@@ -672,8 +965,38 @@ export function WorkDetailView({
     }
   };
 
+  const openMoveFolderDialog = async (folder: ChapterFolderItem) => {
+    setMovingChapterIds(null);
+    setMovingFolder(folder);
+    setMovingTitle(folder.display_title);
+    setMoveSearch("");
+    try {
+      const res = await fetchWorks({ limit: 500 });
+      const candidates = res.items.filter((w) => w.id !== workId);
+      setTargetWorks(candidates);
+      setTargetWorkId(candidates[0]?.id ?? 0);
+    } catch {
+      setTargetWorks([]);
+    }
+  };
+
   const handleConfirmMove = async () => {
-    if (!movingChapterIds || movingChapterIds.length === 0 || !targetWorkId) {
+    if (!targetWorkId) return;
+    if (movingFolder) {
+      try {
+        const res = await moveFolderToWork(movingFolder.id, targetWorkId);
+        setMovingFolder(null);
+        if (activeFolderRelPath === movingFolder.rel_path) {
+          setActiveFolderRelPath(null);
+        }
+        onNotify(`已移动文件夹（含 ${res.moved_count} 话）至目标作品`);
+        void load();
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "移动文件夹失败");
+      }
+      return;
+    }
+    if (!movingChapterIds || movingChapterIds.length === 0) {
       return;
     }
     try {
@@ -721,7 +1044,8 @@ export function WorkDetailView({
   const isFinished = work.read_status === "finished";
   const hasCustomOrder =
     work.chapter_sort_mode === "custom" ||
-    chapters.some((c) => c.custom_order > 0);
+    chapters.some((c) => c.custom_order > 0) ||
+    folders.some((f) => f.custom_order > 0);
   const hasActiveFilter = scopeFilter.kind !== "all" || readFilter !== "all";
   const hasCustomPrefs =
     work.chapter_sort_mode !== "alphabet" ||
@@ -729,12 +1053,130 @@ export function WorkDetailView({
     work.chapter_display_mode !== "translated_only" ||
     hasActiveFilter;
 
-  const selectedChapterList = displayedChapters.filter((c) =>
-    marquee.selectedIds.has(c.id),
-  );
+  // 框选展开：若在作者顶层选中了子文件夹卡片（负 ID），自动展开为其下属全部篇目 ID
+  const selectedExpandedChapterIds = (() => {
+    const out: number[] = [];
+    const seen = new Set<number>();
+    for (const gid of marquee.selectedIds) {
+      if (gid < 0) {
+        const folder = folderByIdMap.get(-gid);
+        if (folder) {
+          for (const ch of folderChaptersMap.get(folder.rel_path) ?? []) {
+            if (!seen.has(ch.id)) {
+              seen.add(ch.id);
+              out.push(ch.id);
+            }
+          }
+        }
+      } else if (!seen.has(gid)) {
+        seen.add(gid);
+        out.push(gid);
+      }
+    }
+    return out;
+  })();
+  const selectedChapterList = selectedExpandedChapterIds
+    .map((id) => chapterMap.get(id))
+    .filter((c): c is ChapterItem => Boolean(c));
   const allSelectedGoodDoujin =
     selectedChapterList.length > 0 &&
     selectedChapterList.every((c) => c.is_good_doujin);
+
+  const renderFolderTitle = (
+    folder: ChapterFolderItem,
+    index: number,
+    layout: "grid" | "list",
+  ) => {
+    const mode = work.chapter_display_mode;
+    const isAllRead =
+      folder.episode_count > 0 &&
+      folder.read_episode_count >= folder.episode_count;
+    const primaryClass = isAllRead
+      ? "text-on-surface-variant"
+      : "text-on-surface";
+
+    if (mode === "chapter_number") {
+      return (
+        <div
+          title={folder.display_title}
+          className={
+            layout === "grid"
+              ? `mt-1.5 min-h-[42px] px-0.5 text-[11px] leading-[14px] ${primaryClass}`
+              : `truncate text-sm font-medium ${primaryClass}`
+          }
+        >
+          <span className="font-mono font-semibold">第 {index + 1} 部</span>
+          {layout === "grid" && (
+            <span className="mt-0.5 block line-clamp-2 text-[10px] font-normal text-on-surface-variant/75">
+              {folder.display_title}
+            </span>
+          )}
+        </div>
+      );
+    }
+
+    if (mode === "original_only") {
+      return layout === "grid" ? (
+        <h3
+          title={folder.original_title}
+          className={`mt-1.5 min-h-[42px] line-clamp-3 px-0.5 text-[11px] leading-[14px] font-medium ${primaryClass}`}
+        >
+          {folder.original_title}
+        </h3>
+      ) : (
+        <span className={`truncate text-sm font-medium ${primaryClass}`}>
+          {folder.original_title}
+        </span>
+      );
+    }
+
+    if (mode === "translated_and_original") {
+      const hasDistinctOrig =
+        Boolean(folder.translated_title) &&
+        folder.display_title !== folder.original_title;
+      return layout === "grid" ? (
+        <div className="mt-1.5 min-h-[42px] px-0.5" title={folder.display_title}>
+          <h3
+            className={`${hasDistinctOrig ? "line-clamp-2" : "line-clamp-3"} text-[11px] leading-[14px] font-medium ${primaryClass}`}
+          >
+            {folder.display_title}
+          </h3>
+          {hasDistinctOrig && (
+            <div
+              title={folder.original_title}
+              className="mt-0.5 truncate text-[10px] leading-[13px] text-on-surface-variant/75"
+            >
+              {folder.original_title}
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="min-w-0">
+          <div className={`truncate text-sm font-medium ${primaryClass}`}>
+            {folder.display_title}
+          </div>
+          {hasDistinctOrig && (
+            <div className="truncate text-[11px] text-on-surface-variant/75">
+              {folder.original_title}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return layout === "grid" ? (
+      <h3
+        title={folder.display_title}
+        className={`mt-1.5 min-h-[42px] line-clamp-3 px-0.5 text-[11px] leading-[14px] font-medium ${primaryClass}`}
+      >
+        {folder.display_title}
+      </h3>
+    ) : (
+      <span className={`truncate text-sm font-medium ${primaryClass}`}>
+        {folder.display_title}
+      </span>
+    );
+  };
 
   const renderChapterTitle = (
     ch: ChapterItem,
@@ -931,10 +1373,22 @@ export function WorkDetailView({
       {
         type: "item",
         id: "set_work_cover",
-        label: "设为作品主封面",
+        label: "设为作者主封面",
         icon: Star,
         onSelect: () => handleSetWorkCoverFromChapter(ch.id),
       },
+      ...(ch.folder_id
+        ? [
+            {
+              type: "item" as const,
+              id: "set_folder_cover",
+              label: "设为作品文件夹封面",
+              icon: ImageIcon,
+              onSelect: () =>
+                handleSetFolderCoverFromChapter(ch.folder_id!, ch.id),
+            },
+          ]
+        : []),
       {
         type: "item",
         id: "move",
@@ -965,9 +1419,943 @@ export function WorkDetailView({
     ];
   };
 
-  const draggedChapter = gestures.reorderState
-    ? chapterMap.get(gestures.reorderState.draggedId) ?? null
-    : null;
+  const buildFolderMenuEntries = (
+    folder: ChapterFolderItem,
+    eps: ChapterItem[],
+  ): ContextMenuEntry[] => {
+    const folderFullPath = joinWinPath(root_path, folder.rel_path);
+    const allRead =
+      folder.episode_count > 0 &&
+      folder.read_episode_count >= folder.episode_count;
+    const allGood =
+      folder.episode_count > 0 &&
+      folder.good_doujin_count >= folder.episode_count;
+    const epIds = eps.map((c) => c.id);
+    const phoneReady = isPhonePeerConfigured() && eps.length > 0;
+    const isRemote = getLibrarySourceMode() === "remote";
+
+    return [
+      {
+        type: "item",
+        id: "open_folder",
+        label: `打开选话（${folder.episode_count} 话）`,
+        icon: FolderOpen,
+        onSelect: () => setActiveFolderRelPath(folder.rel_path),
+      },
+      {
+        type: "item",
+        id: "play_folder",
+        label: folder.last_opened_at ? "继续阅读" : "开始阅读",
+        icon: Play,
+        onSelect: () => {
+          const target = chapterMap.get(folder.resume_chapter_id);
+          onOpenReader(
+            folder.resume_chapter_id,
+            target && !target.is_read ? target.read_page : 0,
+            { anchor_work_id: work.id },
+          );
+        },
+      },
+      { type: "divider", id: "fd1" },
+      {
+        type: "item",
+        id: "folder_read_all",
+        label: allRead ? "整组标为未读" : "整组标为已读",
+        icon: allRead ? Circle : CheckCircle2,
+        onSelect: () => {
+          void batchFolder(folder.id, {
+            action: "set_read_state",
+            is_read: !allRead,
+          })
+            .then((updated) => {
+              setDetail(updated);
+              onNotify(allRead ? "整组已标为未读" : "整组已标为已读");
+            })
+            .catch(() => {});
+        },
+      },
+      {
+        type: "item",
+        id: "folder_good_doujin",
+        label: allGood ? "整组移出珍藏" : "整组标为珍藏",
+        icon: Heart,
+        iconClassName: allGood ? "text-good-doujin" : undefined,
+        onSelect: () => {
+          void batchFolder(folder.id, {
+            action: "set_good_doujin",
+            active: !allGood,
+          })
+            .then((updated) => {
+              setDetail(updated);
+              onNotify(allGood ? "整组已移出珍藏" : "整组已加入珍藏");
+            })
+            .catch(() => {});
+        },
+      },
+      {
+        type: "item",
+        id: "folder_personal_lists",
+        label: "整组加入清单…",
+        icon: ListPlus,
+        disabled: epIds.length === 0,
+        onSelect: () =>
+          setListPickerTarget({
+            kind: "batch_chapters",
+            chapterIds: epIds,
+            title: `${folder.display_title}（${epIds.length} 话）`,
+          }),
+      },
+      { type: "divider", id: "fd2" },
+      {
+        type: "item",
+        id: "translate_folder",
+        label: "编辑作品译名",
+        icon: Edit3,
+        onSelect: () =>
+          setPromptAction({ kind: "translate_folder", folder }),
+      },
+      {
+        type: "item",
+        id: "upload_folder_cover",
+        label: "更换文件夹封面…",
+        icon: ImageIcon,
+        onSelect: () => {
+          uploadingFolderIdRef.current = folder.id;
+          folderCoverInputRef.current?.click();
+        },
+      },
+      {
+        type: "item",
+        id: "reset_folder_cover",
+        label: "还原默认封面",
+        icon: RotateCcw,
+        onSelect: () => {
+          void resetFolderCover(folder.id)
+            .then(() => {
+              onNotify("已还原文件夹默认封面");
+              void load();
+            })
+            .catch(() => {});
+        },
+      },
+      {
+        type: "item",
+        id: "rename_folder",
+        label: "磁盘重命名目录",
+        icon: Edit3,
+        onSelect: () => setPromptAction({ kind: "rename_folder", folder }),
+      },
+      {
+        type: "item",
+        id: "move_folder",
+        label: "移动到其他作者…",
+        icon: FolderInput,
+        onSelect: () => void openMoveFolderDialog(folder),
+      },
+      {
+        type: "item",
+        id: "reveal_folder",
+        label: "在资源管理器中显示",
+        icon: FolderOpen,
+        onSelect: () =>
+          void revealInExplorer(folderFullPath).catch((err) =>
+            onNotify(err instanceof Error ? err.message : "无法打开文件夹"),
+          ),
+      },
+      ...(phoneReady
+        ? [
+            {
+              type: "item" as const,
+              id: "transfer_folder",
+              label: isRemote
+                ? `整组存到电脑（${eps.length} 话）`
+                : `整组推到手机（${eps.length} 话）`,
+              icon: isRemote ? Download : Upload,
+              disabled: transferBusy,
+              onSelect: () => {
+                void (async () => {
+                  setTransferBusy(true);
+                  let okCount = 0;
+                  try {
+                    for (const ch of eps) {
+                      if (isRemote) await pullChapterFromPhone(ch.id);
+                      else await pushChapterToPhone(ch.id);
+                      okCount += 1;
+                    }
+                    onNotify(
+                      isRemote
+                        ? `已将「${folder.display_title}」全部 ${okCount} 话存到电脑`
+                        : `已将「${folder.display_title}」全部 ${okCount} 话推到手机`,
+                    );
+                  } catch (err) {
+                    onNotify(
+                      `传输中断（${okCount}/${eps.length}）：${
+                        err instanceof Error ? err.message : String(err)
+                      }`,
+                    );
+                  } finally {
+                    setTransferBusy(false);
+                  }
+                })();
+              },
+            },
+          ]
+        : []),
+      { type: "divider", id: "fd3" },
+      {
+        type: "item",
+        id: "trash_folder",
+        label: "整组移入回收站…",
+        icon: Trash2,
+        danger: true,
+        onSelect: () =>
+          setConfirmTrash({ kind: "folder", folder, path: folderFullPath }),
+      },
+    ];
+  };
+
+  const draggedChapter =
+    gestures.reorderState && gestures.reorderState.draggedId > 0
+      ? chapterMap.get(gestures.reorderState.draggedId) ?? null
+      : null;
+  const draggedFolder =
+    gestures.reorderState && gestures.reorderState.draggedId < 0
+      ? folderByIdMap.get(-gestures.reorderState.draggedId) ?? null
+      : null;
+
+  const renderChapterGridCard = (ch: ChapterItem, idx: number) => {
+    const prog = computeChapterProgressUi(
+      ch.read_page,
+      ch.page_count,
+      ch.is_read,
+      Boolean(ch.last_read_at),
+    );
+    const visibleListBadges = ch.personal_lists.slice(0, 2);
+    const showFallbackFlag =
+      visibleListBadges.length === 0 && ch.is_flagged;
+    const hasTopLeftBadges =
+      !marquee.selectionMode &&
+      (ch.is_read ||
+        ch.is_good_doujin ||
+        visibleListBadges.length > 0 ||
+        showFallbackFlag);
+
+    const isSelected = marquee.selectedIds.has(ch.id);
+    const swipe =
+      gestures.swipeState?.id === ch.id ? gestures.swipeState : null;
+    const isDragged = gestures.reorderState?.draggedId === ch.id;
+    const isChCoverHover =
+      coverHoverTarget?.kind === "chapter" && coverHoverTarget.id === ch.id;
+
+    return (
+      <article
+        key={`ch-${ch.id}`}
+        draggable={false}
+        data-selectable-card="true"
+        data-selectable-id={ch.id}
+        data-chapter-card-id={ch.id}
+        data-cover-drop-chapter={ch.id}
+        onPointerDown={gestures.createCardPointerDown(ch.id)}
+        onDragStart={(e) => e.preventDefault()}
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types?.includes("Files")) {
+            e.preventDefault();
+            setCoverHoverTarget({ kind: "chapter", id: ch.id });
+          }
+        }}
+        onDragLeave={() => setCoverHoverTarget(null)}
+        onDrop={(e) =>
+          handleHtmlCoverDrop(e, { kind: "chapter", id: ch.id })
+        }
+        onClick={(e) => {
+          if (gestures.shouldSuppressClick()) return;
+          if (marquee.handleItemClick(e, ch.id)) return;
+          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
+            anchor_work_id: work.id,
+          });
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setChapterMenu({
+            x: e.clientX,
+            y: e.clientY,
+            chapter: ch,
+          });
+        }}
+        className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow] duration-150 select-none will-change-transform ${
+          isDragged
+            ? "rounded-lg border-2 border-dashed border-primary/55 bg-primary/8 opacity-40"
+            : isSelected
+              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+              : isChCoverHover
+                ? "ring-2 ring-primary"
+                : ""
+        }`}
+      >
+        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+          {swipe && swipe.dx !== 0 && (
+            <div
+              className={`absolute inset-0 flex items-center px-3 text-xs font-medium ${
+                swipe.dx > 0
+                  ? swipe.armed === "read"
+                    ? "justify-start bg-tertiary text-on-tertiary"
+                    : "justify-start bg-tertiary/20 text-tertiary"
+                  : swipe.armed === "good_doujin"
+                    ? "justify-end bg-good-doujin text-on-primary"
+                    : "justify-end bg-good-doujin/20 text-good-doujin"
+              }`}
+            >
+              {swipe.dx > 0 ? (
+                <span className="flex flex-col items-center gap-1">
+                  {ch.is_read ? (
+                    <Circle className="h-5 w-5" />
+                  ) : (
+                    <CheckCircle2 className="h-5 w-5" />
+                  )}
+                  <span className="text-[10px]">
+                    {ch.is_read ? "标未读" : "标已读"}
+                  </span>
+                </span>
+              ) : (
+                <span className="flex flex-col items-center gap-1">
+                  <Heart
+                    className="h-5 w-5"
+                    fill={ch.is_good_doujin ? "none" : "currentColor"}
+                  />
+                  <span className="text-[10px]">
+                    {ch.is_good_doujin ? "移出" : "珍藏"}
+                  </span>
+                </span>
+              )}
+            </div>
+          )}
+
+          <div
+            className="relative h-full w-full"
+            style={
+              swipe
+                ? { transform: `translateX(${swipe.dx}px)` }
+                : { transition: "transform 160ms ease-out" }
+            }
+          >
+            <CoverImage
+              src={chapterCoverUrl(ch.id, ch.cover_version)}
+              alt={ch.display_title}
+              eager={idx < 30}
+              className={`h-full w-full transition-transform duration-300 group-hover:scale-[1.03] ${
+                ch.is_read ? "opacity-55" : ""
+              }`}
+            />
+
+            {isChCoverHover && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-surface-container-lowest/80 text-[11px] font-medium text-primary backdrop-blur-xs">
+                <ImageIcon className="h-4 w-4" />
+                <span>替换封面</span>
+              </div>
+            )}
+
+            {marquee.selectionMode && (
+              <div
+                className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition-colors ${
+                  isSelected
+                    ? "border-primary bg-primary text-on-primary"
+                    : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+                }`}
+              >
+                {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
+              </div>
+            )}
+
+            {hasTopLeftBadges && (
+              <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
+                {ch.is_read && (
+                  <CheckCircle2 className="h-3 w-3 text-tertiary" />
+                )}
+                {ch.is_good_doujin && (
+                  <Heart
+                    className="h-3 w-3 text-good-doujin"
+                    fill="currentColor"
+                  />
+                )}
+                {visibleListBadges.map((pl) => {
+                  const Icon = getPersonalListIcon(pl.icon_key);
+                  const color = getPersonalListColor(pl.color_key);
+                  return (
+                    <span key={pl.id} title={pl.name} className="flex">
+                      <Icon className={`h-3 w-3 ${color.textClass}`} />
+                    </span>
+                  );
+                })}
+                {showFallbackFlag && (
+                  <Flag className="h-3 w-3 text-flag" fill="currentColor" />
+                )}
+              </div>
+            )}
+
+            {prog && (
+              <div className="absolute top-0 right-0 rounded-none rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
+                {prog.readPages > 0
+                  ? `${prog.readPages}/${prog.totalPages}`
+                  : `${prog.totalPages}P`}
+              </div>
+            )}
+
+            {prog && prog.percent > 0 && (
+              <div className="absolute right-0 bottom-0 left-0 h-1 bg-cover-badge-bg">
+                <div
+                  className={`h-full ${
+                    ch.is_read ? "bg-tertiary" : "bg-primary"
+                  }`}
+                  style={{ width: `${prog.percent}%` }}
+                />
+              </div>
+            )}
+          </div>
+        </div>
+
+        {renderChapterTitle(ch, idx, "grid")}
+      </article>
+    );
+  };
+
+  const renderFolderGridCard = (
+    entry: Extract<TopEntryItem, { kind: "folder" }>,
+    idx: number,
+  ) => {
+    const { folder, chapters: eps, matchedChapters } = entry;
+    const gid = entry.gestureId;
+    const allRead =
+      folder.episode_count > 0 &&
+      folder.read_episode_count >= folder.episode_count;
+    const allGood =
+      folder.episode_count > 0 &&
+      folder.good_doujin_count >= folder.episode_count;
+    const percent =
+      folder.episode_count > 0
+        ? Math.round((folder.read_episode_count / folder.episode_count) * 100)
+        : 0;
+    const visibleListBadges = folder.personal_lists.slice(0, 2);
+    const isSelected = marquee.selectedIds.has(gid);
+    const swipe = gestures.swipeState?.id === gid ? gestures.swipeState : null;
+    const isDragged = gestures.reorderState?.draggedId === gid;
+
+    return (
+      <article
+        key={`fld-${folder.id}`}
+        draggable={false}
+        data-selectable-card="true"
+        data-selectable-id={gid}
+        data-chapter-card-id={gid}
+        onPointerDown={gestures.createCardPointerDown(gid)}
+        onDragStart={(e) => e.preventDefault()}
+        onClick={(e) => {
+          if (gestures.shouldSuppressClick()) return;
+          if (marquee.handleItemClick(e, gid)) return;
+          setActiveFolderRelPath(folder.rel_path);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setFolderMenu({
+            x: e.clientX,
+            y: e.clientY,
+            folder,
+            chapters: eps,
+          });
+        }}
+        className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow] duration-150 select-none will-change-transform ${
+          isDragged
+            ? "rounded-lg border-2 border-dashed border-primary/55 bg-primary/8 opacity-40"
+            : isSelected
+              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+              : ""
+        }`}
+      >
+        {/* 轻微叠卡卡背线，克制表达多话文件夹 */}
+        <div
+          aria-hidden="true"
+          className="mx-2 h-1 rounded-t bg-surface-container-highest/80"
+        />
+        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+          {swipe && swipe.dx !== 0 && (
+            <div
+              className={`absolute inset-0 flex items-center px-3 text-xs font-medium ${
+                swipe.dx > 0
+                  ? swipe.armed === "read"
+                    ? "justify-start bg-tertiary text-on-tertiary"
+                    : "justify-start bg-tertiary/20 text-tertiary"
+                  : swipe.armed === "good_doujin"
+                    ? "justify-end bg-good-doujin text-on-primary"
+                    : "justify-end bg-good-doujin/20 text-good-doujin"
+              }`}
+            >
+              {swipe.dx > 0 ? (
+                <span className="flex flex-col items-center gap-1">
+                  {allRead ? (
+                    <Circle className="h-5 w-5" />
+                  ) : (
+                    <CheckCircle2 className="h-5 w-5" />
+                  )}
+                  <span className="text-[10px]">
+                    {allRead ? "整组未读" : "整组已读"}
+                  </span>
+                </span>
+              ) : (
+                <span className="flex flex-col items-center gap-1">
+                  <Heart
+                    className="h-5 w-5"
+                    fill={allGood ? "none" : "currentColor"}
+                  />
+                  <span className="text-[10px]">
+                    {allGood ? "整组移出" : "整组珍藏"}
+                  </span>
+                </span>
+              )}
+            </div>
+          )}
+
+          <div
+            className="relative h-full w-full"
+            style={
+              swipe
+                ? { transform: `translateX(${swipe.dx}px)` }
+                : { transition: "transform 160ms ease-out" }
+            }
+          >
+            <CoverImage
+              src={folderCoverUrl(folder.id, folder.cover_version)}
+              alt={folder.display_title}
+              eager={idx < 30}
+              className={`h-full w-full transition-transform duration-300 group-hover:scale-[1.03] ${
+                allRead ? "opacity-55" : ""
+              }`}
+            />
+
+            {marquee.selectionMode ? (
+              <div
+                className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition-colors ${
+                  isSelected
+                    ? "border-primary bg-primary text-on-primary"
+                    : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+                }`}
+              >
+                {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
+              </div>
+            ) : (
+              <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
+                <Folder className="h-3 w-3 text-primary" />
+                {allRead && <CheckCircle2 className="h-3 w-3 text-tertiary" />}
+                {folder.good_doujin_count > 0 && (
+                  <Heart
+                    className="h-3 w-3 text-good-doujin"
+                    fill="currentColor"
+                  />
+                )}
+                {visibleListBadges.map((pl) => {
+                  const Icon = getPersonalListIcon(pl.icon_key);
+                  const color = getPersonalListColor(pl.color_key);
+                  return (
+                    <span key={pl.id} title={pl.name} className="flex">
+                      <Icon className={`h-3 w-3 ${color.textClass}`} />
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="absolute top-0 right-0 rounded-none rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
+              {hasActiveFilter && matchedChapters.length < folder.episode_count
+                ? `命中 ${matchedChapters.length}/${folder.episode_count} 话`
+                : folder.read_episode_count > 0
+                  ? `${folder.read_episode_count}/${folder.episode_count} 话`
+                  : `${folder.episode_count} 话`}
+            </div>
+
+            {percent > 0 && (
+              <div className="absolute right-0 bottom-0 left-0 h-1 bg-cover-badge-bg">
+                <div
+                  className={`h-full ${allRead ? "bg-tertiary" : "bg-primary"}`}
+                  style={{ width: `${percent}%` }}
+                />
+              </div>
+            )}
+          </div>
+        </div>
+
+        {renderFolderTitle(folder, idx, "grid")}
+      </article>
+    );
+  };
+
+  const renderChapterListRow = (ch: ChapterItem, idx: number) => {
+    const prog = computeChapterProgressUi(
+      ch.read_page,
+      ch.page_count,
+      ch.is_read,
+      Boolean(ch.last_read_at),
+    );
+    const isSelected = marquee.selectedIds.has(ch.id);
+    const swipe =
+      gestures.swipeState?.id === ch.id ? gestures.swipeState : null;
+    const isDragged = gestures.reorderState?.draggedId === ch.id;
+
+    return (
+      <div
+        key={`ch-${ch.id}`}
+        draggable={false}
+        data-selectable-card="true"
+        data-selectable-id={ch.id}
+        data-chapter-card-id={ch.id}
+        data-cover-drop-chapter={ch.id}
+        onPointerDown={gestures.createCardPointerDown(ch.id)}
+        onDragStart={(e) => e.preventDefault()}
+        onDragOver={(e) => {
+          if (e.dataTransfer?.types?.includes("Files")) {
+            e.preventDefault();
+            setCoverHoverTarget({ kind: "chapter", id: ch.id });
+          }
+        }}
+        onDragLeave={() => setCoverHoverTarget(null)}
+        onDrop={(e) =>
+          handleHtmlCoverDrop(e, { kind: "chapter", id: ch.id })
+        }
+        onClick={(e) => {
+          if (gestures.shouldSuppressClick()) return;
+          if (marquee.handleItemClick(e, ch.id)) return;
+          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
+            anchor_work_id: work.id,
+          });
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setChapterMenu({
+            x: e.clientX,
+            y: e.clientY,
+            chapter: ch,
+          });
+        }}
+        className={`relative shrink-0 overflow-hidden transition-opacity duration-150 select-none will-change-transform ${
+          isDragged
+            ? "border-y border-dashed border-primary/60 bg-primary/10 opacity-40"
+            : ""
+        }`}
+      >
+        {swipe && swipe.dx !== 0 && (
+          <div
+            className={`absolute inset-0 flex items-center px-5 text-xs font-medium ${
+              swipe.dx > 0
+                ? swipe.armed === "read"
+                  ? "justify-start bg-tertiary text-on-tertiary"
+                  : "justify-start bg-tertiary/20 text-tertiary"
+                : swipe.armed === "good_doujin"
+                  ? "justify-end bg-good-doujin text-on-primary"
+                  : "justify-end bg-good-doujin/20 text-good-doujin"
+            }`}
+          >
+            {swipe.dx > 0 ? (
+              <span className="flex items-center gap-1.5">
+                {ch.is_read ? (
+                  <Circle className="h-4 w-4" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4" />
+                )}
+                {ch.is_read ? "标为未读" : "标为已读"}
+              </span>
+            ) : (
+              <span className="flex items-center gap-1.5">
+                <Heart
+                  className="h-4 w-4"
+                  fill={ch.is_good_doujin ? "none" : "currentColor"}
+                />
+                {ch.is_good_doujin ? "移出珍藏" : "加入珍藏"}
+              </span>
+            )}
+          </div>
+        )}
+
+        <div
+          style={
+            swipe
+              ? { transform: `translateX(${swipe.dx}px)` }
+              : { transition: "transform 160ms ease-out" }
+          }
+          className={`group flex cursor-pointer items-center gap-3.5 px-4 py-2.5 transition-colors ${
+            isSelected
+              ? "bg-secondary-container/65"
+              : "bg-surface-container-low hover:bg-surface-container-high"
+          }`}
+        >
+          {marquee.selectionMode && (
+            <span
+              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                isSelected
+                  ? "border-primary bg-primary text-on-primary"
+                  : "border-outline-variant"
+              }`}
+            >
+              {isSelected && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
+            </span>
+          )}
+
+          <CoverImage
+            src={chapterCoverUrl(ch.id, ch.cover_version)}
+            alt={ch.display_title}
+            eager={idx < 24}
+            className={`h-14 w-10 shrink-0 rounded ${
+              ch.is_read ? "opacity-55" : ""
+            }`}
+          />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <div className="min-w-0 flex-1">
+                {renderChapterTitle(ch, idx, "list")}
+              </div>
+              {ch.is_good_doujin && (
+                <Heart
+                  className="h-3.5 w-3.5 shrink-0 text-good-doujin"
+                  fill="currentColor"
+                />
+              )}
+              {ch.personal_lists.slice(0, 2).map((pl) => {
+                const Icon = getPersonalListIcon(pl.icon_key);
+                const color = getPersonalListColor(pl.color_key);
+                return (
+                  <span key={pl.id} title={pl.name}>
+                    <Icon className={`h-3.5 w-3.5 ${color.textClass}`} />
+                  </span>
+                );
+              })}
+            </div>
+            <div className="mt-0.5 flex items-center gap-2.5 text-[11px] text-on-surface-variant">
+              <span className="uppercase">{ch.source_type}</span>
+              {prog && (
+                <span className="font-mono">
+                  {prog.readPages}/{prog.totalPages} 页
+                </span>
+              )}
+              {ch.file_size > 0 && <span>{formatFileSize(ch.file_size)}</span>}
+            </div>
+            {prog && prog.percent > 0 && (
+              <div className="mt-1.5 h-1 max-w-xs overflow-hidden rounded-full bg-surface-container-highest">
+                <div
+                  className={`h-full ${
+                    ch.is_read ? "bg-tertiary" : "bg-primary"
+                  }`}
+                  style={{ width: `${prog.percent}%` }}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                void setChapterGoodDoujin(ch.id, !ch.is_good_doujin)
+                  .then(() => void load())
+                  .catch(() => {});
+              }}
+              title={ch.is_good_doujin ? "移出珍藏" : "标为珍藏"}
+              className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-full ${
+                ch.is_good_doujin
+                  ? "text-good-doujin"
+                  : "text-on-surface-variant/60 opacity-0 group-hover:opacity-100 hover:bg-surface-container-highest"
+              }`}
+            >
+              <Heart
+                className="h-3.5 w-3.5"
+                fill={ch.is_good_doujin ? "currentColor" : "none"}
+              />
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                const nextRead = !ch.is_read;
+                const targetPage = nextRead
+                  ? Math.max(0, ch.page_count - 1)
+                  : 0;
+                void updateChapterProgress(ch.id, targetPage, {
+                  isRead: nextRead,
+                })
+                  .then(() => void load())
+                  .catch(() => {});
+              }}
+              title={ch.is_read ? "标为未读" : "标为已读"}
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+            >
+              {ch.is_read ? (
+                <CheckCircle2 className="h-4 w-4 text-tertiary" />
+              ) : (
+                <Circle className="h-4 w-4 opacity-60" />
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
+  const renderFolderListRow = (
+    entry: Extract<TopEntryItem, { kind: "folder" }>,
+    idx: number,
+  ) => {
+    const { folder, chapters: eps, matchedChapters } = entry;
+    const gid = entry.gestureId;
+    const allRead =
+      folder.episode_count > 0 &&
+      folder.read_episode_count >= folder.episode_count;
+    const allGood =
+      folder.episode_count > 0 &&
+      folder.good_doujin_count >= folder.episode_count;
+    const percent =
+      folder.episode_count > 0
+        ? Math.round((folder.read_episode_count / folder.episode_count) * 100)
+        : 0;
+    const isSelected = marquee.selectedIds.has(gid);
+    const swipe = gestures.swipeState?.id === gid ? gestures.swipeState : null;
+    const isDragged = gestures.reorderState?.draggedId === gid;
+
+    return (
+      <div
+        key={`fld-${folder.id}`}
+        draggable={false}
+        data-selectable-card="true"
+        data-selectable-id={gid}
+        data-chapter-card-id={gid}
+        onPointerDown={gestures.createCardPointerDown(gid)}
+        onDragStart={(e) => e.preventDefault()}
+        onClick={(e) => {
+          if (gestures.shouldSuppressClick()) return;
+          if (marquee.handleItemClick(e, gid)) return;
+          setActiveFolderRelPath(folder.rel_path);
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setFolderMenu({
+            x: e.clientX,
+            y: e.clientY,
+            folder,
+            chapters: eps,
+          });
+        }}
+        className={`relative shrink-0 overflow-hidden transition-opacity duration-150 select-none will-change-transform ${
+          isDragged
+            ? "border-y border-dashed border-primary/60 bg-primary/10 opacity-40"
+            : ""
+        }`}
+      >
+        {swipe && swipe.dx !== 0 && (
+          <div
+            className={`absolute inset-0 flex items-center px-5 text-xs font-medium ${
+              swipe.dx > 0
+                ? swipe.armed === "read"
+                  ? "justify-start bg-tertiary text-on-tertiary"
+                  : "justify-start bg-tertiary/20 text-tertiary"
+                : swipe.armed === "good_doujin"
+                  ? "justify-end bg-good-doujin text-on-primary"
+                  : "justify-end bg-good-doujin/20 text-good-doujin"
+            }`}
+          >
+            {swipe.dx > 0 ? (
+              <span className="flex items-center gap-1.5">
+                {allRead ? (
+                  <Circle className="h-4 w-4" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4" />
+                )}
+                {allRead ? "整组标为未读" : "整组标为已读"}
+              </span>
+            ) : (
+              <span className="flex items-center gap-1.5">
+                <Heart
+                  className="h-4 w-4"
+                  fill={allGood ? "none" : "currentColor"}
+                />
+                {allGood ? "整组移出珍藏" : "整组加入珍藏"}
+              </span>
+            )}
+          </div>
+        )}
+
+        <div
+          style={
+            swipe
+              ? { transform: `translateX(${swipe.dx}px)` }
+              : { transition: "transform 160ms ease-out" }
+          }
+          className={`group flex cursor-pointer items-center gap-3.5 px-4 py-2.5 transition-colors ${
+            isSelected
+              ? "bg-secondary-container/65"
+              : "bg-surface-container-low hover:bg-surface-container-high"
+          }`}
+        >
+          {marquee.selectionMode && (
+            <span
+              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+                isSelected
+                  ? "border-primary bg-primary text-on-primary"
+                  : "border-outline-variant"
+              }`}
+            >
+              {isSelected && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
+            </span>
+          )}
+
+          <CoverImage
+            src={folderCoverUrl(folder.id, folder.cover_version)}
+            alt={folder.display_title}
+            eager={idx < 24}
+            className={`h-14 w-10 shrink-0 rounded ${
+              allRead ? "opacity-55" : ""
+            }`}
+          />
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <Folder className="h-3.5 w-3.5 shrink-0 text-primary" />
+              <div className="min-w-0 flex-1">
+                {renderFolderTitle(folder, idx, "list")}
+              </div>
+              {folder.good_doujin_count > 0 && (
+                <Heart
+                  className="h-3.5 w-3.5 shrink-0 text-good-doujin"
+                  fill="currentColor"
+                />
+              )}
+              {folder.personal_lists.slice(0, 2).map((pl) => {
+                const Icon = getPersonalListIcon(pl.icon_key);
+                const color = getPersonalListColor(pl.color_key);
+                return (
+                  <span key={pl.id} title={pl.name}>
+                    <Icon className={`h-3.5 w-3.5 ${color.textClass}`} />
+                  </span>
+                );
+              })}
+            </div>
+            <div className="mt-0.5 flex items-center gap-2.5 text-[11px] text-on-surface-variant">
+              <span className="font-mono">
+                {hasActiveFilter && matchedChapters.length < folder.episode_count
+                  ? `命中 ${matchedChapters.length} / ${folder.episode_count} 话`
+                  : `${folder.read_episode_count} / ${folder.episode_count} 话已读`}
+              </span>
+            </div>
+            {percent > 0 && (
+              <div className="mt-1.5 h-1 max-w-xs overflow-hidden rounded-full bg-surface-container-highest">
+                <div
+                  className={`h-full ${allRead ? "bg-tertiary" : "bg-primary"}`}
+                  style={{ width: `${percent}%` }}
+                />
+              </div>
+            )}
+          </div>
+
+          <ChevronRight className="h-4 w-4 shrink-0 text-on-surface-variant/65" />
+        </div>
+      </div>
+    );
+  };
 
   const isChapterDragging = Boolean(gestures.reorderState);
   const isChapterHoveringWorkCover = Boolean(
@@ -987,7 +2375,7 @@ export function WorkDetailView({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      {/* 隐藏文件选择器：主封面直接替换 */}
+      {/* 隐藏文件选择器：主封面与子文件夹封面替换 */}
       <input
         ref={workCoverInputRef}
         type="file"
@@ -999,17 +2387,56 @@ export function WorkDetailView({
           if (f) void handleUploadWorkCoverFile(f);
         }}
       />
+      <input
+        ref={folderCoverInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          const targetId = uploadingFolderIdRef.current;
+          uploadingFolderIdRef.current = null;
+          if (f && targetId !== null) {
+            void handleUploadFolderCoverFile(targetId, f);
+          }
+        }}
+      />
 
-      {/* 极简顶栏 */}
-      <header className="flex h-13 shrink-0 items-center justify-between border-b border-outline-variant/50 bg-surface-container-lowest/80 px-5">
-        <button
-          type="button"
-          onClick={onBack}
-          className="flex cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
-        >
-          <ArrowLeft className="h-4 w-4" />
-          返回藏库
-        </button>
+      {/* 极简顶栏（钻入作品子文件夹时展示面包屑返回作者页） */}
+      <header className="flex h-13 shrink-0 items-center justify-between gap-2 border-b border-outline-variant/50 bg-surface-container-lowest/80 px-5">
+        <div className="flex min-w-0 items-center gap-1.5">
+          {activeFolder ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveFolderRelPath(null)}
+                className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                <span className="max-w-[180px] truncate">
+                  {work.display_title}
+                </span>
+              </button>
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-on-surface-variant/60" />
+              <span
+                title={activeFolder.display_title}
+                className="min-w-0 truncate text-xs font-semibold text-on-surface"
+              >
+                {activeFolder.display_title}
+              </span>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={onBack}
+              className="flex cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              返回藏库
+            </button>
+          )}
+        </div>
 
         <div className="flex items-center gap-1.5">
           {/* 篇目排序 / 显示 / 筛选面板（对齐 Mihon ChapterSettingsDialog） */}
@@ -1598,12 +3025,100 @@ export function WorkDetailView({
           </div>
         </aside>
 
-        {/* 右侧篇目主画廊区（宽屏独立滚动 + 空白区框选 + Ctrl+滚轮密度 + 零冲突滑动/拖拽） */}
+        {/* 右侧篇目主画廊区（宽屏独立滚动 + 空白区框选 + Ctrl+滚轮密度 + 零冲突滑动/拖拽 + 原地三层钻入） */}
         <section
           ref={chapterScrollRef}
           onPointerDown={marquee.onContainerPointerDown}
           className="relative flex min-h-0 flex-1 flex-col gap-3.5 p-5 lg:overflow-y-auto"
         >
+          {/* 钻入作品子文件夹时的紧凑信息与快捷操作条 */}
+          {activeFolder && (
+            <div
+              data-no-marquee="true"
+              className="flex shrink-0 items-center justify-between gap-3 rounded-2xl border border-outline-variant/45 bg-surface-container px-4 py-3"
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="h-14 w-10 shrink-0 overflow-hidden rounded-md bg-surface-container-high ring-1 ring-outline-variant/30">
+                  <CoverImage
+                    src={folderCoverUrl(
+                      activeFolder.id,
+                      activeFolder.cover_version,
+                    )}
+                    alt={activeFolder.display_title}
+                    eager
+                    className="h-full w-full"
+                  />
+                </div>
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <FolderOpen className="h-4 w-4 shrink-0 text-primary" />
+                    <h2 className="truncate text-sm font-semibold text-on-surface select-text">
+                      {activeFolder.display_title}
+                    </h2>
+                  </div>
+                  {activeFolder.translated_title &&
+                    activeFolder.display_title !==
+                      activeFolder.original_title && (
+                      <div className="mt-0.5 truncate text-[11px] text-on-surface-variant/80 select-text">
+                        {activeFolder.original_title}
+                      </div>
+                    )}
+                  <div className="mt-0.5 flex items-center gap-2.5 text-[11px] text-on-surface-variant">
+                    <span className="font-mono">
+                      {activeFolder.read_episode_count} /{" "}
+                      {activeFolder.episode_count} 话已读
+                    </span>
+                    {activeFolder.good_doujin_count > 0 && (
+                      <span className="flex items-center gap-0.5 font-mono text-good-doujin">
+                        <Heart className="h-3 w-3" fill="currentColor" />
+                        {activeFolder.good_doujin_count}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = chapterMap.get(
+                      activeFolder.resume_chapter_id,
+                    );
+                    onOpenReader(
+                      activeFolder.resume_chapter_id,
+                      target && !target.is_read ? target.read_page : 0,
+                      { anchor_work_id: work.id },
+                    );
+                  }}
+                  className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-semibold text-on-primary transition-opacity hover:opacity-90"
+                >
+                  <Play className="h-3.5 w-3.5" fill="currentColor" />
+                  <span>
+                    {activeFolder.last_opened_at ? "继续阅读" : "开始阅读"}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setFolderMenu({
+                      x: rect.right - 208,
+                      y: rect.bottom + 6,
+                      folder: activeFolder,
+                      chapters:
+                        folderChaptersMap.get(activeFolder.rel_path) ?? [],
+                    });
+                  }}
+                  title="文件夹操作"
+                  className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                >
+                  <MoreVertical className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* 筛选激活提示条 */}
           {hasActiveFilter && (
             <div
@@ -1611,7 +3126,9 @@ export function WorkDetailView({
               className="flex shrink-0 items-center justify-between rounded-xl bg-surface-container px-4 py-2 text-xs"
             >
               <span className="text-on-surface-variant">
-                当前筛选显示 {displayedChapters.length} / {chapters.length} 篇
+                {activeFolder
+                  ? `当前筛选显示 ${displayedChapters.length} / ${activeFolder.episode_count} 话`
+                  : `当前筛选显示 ${renderedTopEntries.length} / ${work.chapter_count} 项`}
               </span>
               <button
                 type="button"
@@ -1621,457 +3138,39 @@ export function WorkDetailView({
                 }}
                 className="cursor-pointer rounded-full bg-surface-container-high px-3 py-1 font-medium text-primary hover:bg-surface-container-highest"
               >
-                查看全部 {chapters.length} 篇
+                清除筛选
               </button>
             </div>
           )}
 
-          {renderedChapters.length === 0 ? (
+          {(activeFolder ? renderedChapters.length : renderedTopEntries.length) ===
+          0 ? (
             <div className="flex h-56 shrink-0 items-center justify-center text-xs text-on-surface-variant">
               当前筛选下暂无篇目
             </div>
           ) : chapterView === "grid" ? (
             <div className="grid shrink-0 gap-3" style={gridStyle}>
-              {renderedChapters.map((ch, idx) => {
-                const prog = computeChapterProgressUi(
-                  ch.read_page,
-                  ch.page_count,
-                  ch.is_read,
-                  Boolean(ch.last_read_at),
-                );
-                const visibleListBadges = ch.personal_lists.slice(0, 2);
-                const showFallbackFlag =
-                  visibleListBadges.length === 0 && ch.is_flagged;
-                const hasTopLeftBadges =
-                  !marquee.selectionMode &&
-                  (ch.is_read ||
-                    ch.is_good_doujin ||
-                    visibleListBadges.length > 0 ||
-                    showFallbackFlag);
-
-                const isSelected = marquee.selectedIds.has(ch.id);
-                const swipe =
-                  gestures.swipeState?.id === ch.id
-                    ? gestures.swipeState
-                    : null;
-                const isDragged = gestures.reorderState?.draggedId === ch.id;
-                const isChCoverHover =
-                  coverHoverTarget?.kind === "chapter" &&
-                  coverHoverTarget.id === ch.id;
-
-                return (
-                  <article
-                    key={ch.id}
-                    draggable={false}
-                    data-selectable-card="true"
-                    data-selectable-id={ch.id}
-                    data-chapter-card-id={ch.id}
-                    data-cover-drop-chapter={ch.id}
-                    onPointerDown={gestures.createCardPointerDown(ch.id)}
-                    onDragStart={(e) => e.preventDefault()}
-                    onDragOver={(e) => {
-                      if (e.dataTransfer?.types?.includes("Files")) {
-                        e.preventDefault();
-                        setCoverHoverTarget({ kind: "chapter", id: ch.id });
-                      }
-                    }}
-                    onDragLeave={() => setCoverHoverTarget(null)}
-                    onDrop={(e) =>
-                      handleHtmlCoverDrop(e, { kind: "chapter", id: ch.id })
-                    }
-                    onClick={(e) => {
-                      if (gestures.shouldSuppressClick()) return;
-                      if (marquee.handleItemClick(e, ch.id)) return;
-                      onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
-                        anchor_work_id: work.id,
-                      });
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setChapterMenu({
-                        x: e.clientX,
-                        y: e.clientY,
-                        chapter: ch,
-                      });
-                    }}
-                    className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow] duration-150 select-none will-change-transform ${
-                      isDragged
-                        ? "rounded-lg border-2 border-dashed border-primary/55 bg-primary/8 opacity-40"
-                        : isSelected
-                          ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                          : isChCoverHover
-                            ? "ring-2 ring-primary"
-                            : ""
-                    }`}
-                  >
-                    <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
-                      {/* 左右滑底层语义反馈轨 */}
-                      {swipe && swipe.dx !== 0 && (
-                        <div
-                          className={`absolute inset-0 flex items-center px-3 text-xs font-medium ${
-                            swipe.dx > 0
-                              ? swipe.armed === "read"
-                                ? "justify-start bg-tertiary text-on-tertiary"
-                                : "justify-start bg-tertiary/20 text-tertiary"
-                              : swipe.armed === "good_doujin"
-                                ? "justify-end bg-good-doujin text-on-primary"
-                                : "justify-end bg-good-doujin/20 text-good-doujin"
-                          }`}
-                        >
-                          {swipe.dx > 0 ? (
-                            <span className="flex flex-col items-center gap-1">
-                              {ch.is_read ? (
-                                <Circle className="h-5 w-5" />
-                              ) : (
-                                <CheckCircle2 className="h-5 w-5" />
-                              )}
-                              <span className="text-[10px]">
-                                {ch.is_read ? "标未读" : "标已读"}
-                              </span>
-                            </span>
-                          ) : (
-                            <span className="flex flex-col items-center gap-1">
-                              <Heart
-                                className="h-5 w-5"
-                                fill={ch.is_good_doujin ? "none" : "currentColor"}
-                              />
-                              <span className="text-[10px]">
-                                {ch.is_good_doujin ? "移出" : "珍藏"}
-                              </span>
-                            </span>
-                          )}
-                        </div>
-                      )}
-
-                      <div
-                        className="relative h-full w-full"
-                        style={
-                          swipe
-                            ? {
-                                transform: `translateX(${swipe.dx}px)`,
-                              }
-                            : {
-                                transition: "transform 160ms ease-out",
-                              }
-                        }
-                      >
-                        <CoverImage
-                          src={chapterCoverUrl(ch.id, ch.cover_version)}
-                          alt={ch.display_title}
-                          eager={idx < 30}
-                          className={`h-full w-full transition-transform duration-300 group-hover:scale-[1.03] ${
-                            ch.is_read ? "opacity-55" : ""
-                          }`}
-                        />
-
-                        {isChCoverHover && (
-                          <div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-surface-container-lowest/80 text-[11px] font-medium text-primary backdrop-blur-xs">
-                            <ImageIcon className="h-4 w-4" />
-                            <span>替换封面</span>
-                          </div>
-                        )}
-
-                        {/* 多选勾选角标 */}
-                        {marquee.selectionMode && (
-                          <div
-                            className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition-colors ${
-                              isSelected
-                                ? "border-primary bg-primary text-on-primary"
-                                : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
-                            }`}
-                          >
-                            {isSelected && (
-                              <Check className="h-3 w-3" strokeWidth={3} />
-                            )}
-                          </div>
-                        )}
-
-                        {/* 左上角合体状态徽标 */}
-                        {hasTopLeftBadges && (
-                          <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
-                            {ch.is_read && (
-                              <CheckCircle2 className="h-3 w-3 text-tertiary" />
-                            )}
-                            {ch.is_good_doujin && (
-                              <Heart
-                                className="h-3 w-3 text-good-doujin"
-                                fill="currentColor"
-                              />
-                            )}
-                            {visibleListBadges.map((pl) => {
-                              const Icon = getPersonalListIcon(pl.icon_key);
-                              const color = getPersonalListColor(pl.color_key);
-                              return (
-                                <span
-                                  key={pl.id}
-                                  title={pl.name}
-                                  className="flex"
-                                >
-                                  <Icon
-                                    className={`h-3 w-3 ${color.textClass}`}
-                                  />
-                                </span>
-                              );
-                            })}
-                            {showFallbackFlag && (
-                              <Flag
-                                className="h-3 w-3 text-flag"
-                                fill="currentColor"
-                              />
-                            )}
-                          </div>
-                        )}
-
-                        {/* 右上角紧贴边角页数/进度底板 */}
-                        {prog && (
-                          <div className="absolute top-0 right-0 rounded-none rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
-                            {prog.readPages > 0
-                              ? `${prog.readPages}/${prog.totalPages}`
-                              : `${prog.totalPages}P`}
-                          </div>
-                        )}
-
-                        {prog && prog.percent > 0 && (
-                          <div className="absolute right-0 bottom-0 left-0 h-1 bg-cover-badge-bg">
-                            <div
-                              className={`h-full ${
-                                ch.is_read ? "bg-tertiary" : "bg-primary"
-                              }`}
-                              style={{ width: `${prog.percent}%` }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    {renderChapterTitle(ch, idx, "grid")}
-                  </article>
-                );
-              })}
+              {activeFolder
+                ? renderedChapters.map((ch, idx) =>
+                    renderChapterGridCard(ch, idx),
+                  )
+                : renderedTopEntries.map((entry, idx) =>
+                    entry.kind === "folder"
+                      ? renderFolderGridCard(entry, idx)
+                      : renderChapterGridCard(entry.chapter, idx),
+                  )}
             </div>
           ) : (
             <div className="flex shrink-0 flex-col divide-y divide-outline-variant/35 overflow-hidden rounded-xl border border-outline-variant/45 bg-surface-container-low">
-              {renderedChapters.map((ch, idx) => {
-                const prog = computeChapterProgressUi(
-                  ch.read_page,
-                  ch.page_count,
-                  ch.is_read,
-                  Boolean(ch.last_read_at),
-                );
-                const isSelected = marquee.selectedIds.has(ch.id);
-                const swipe =
-                  gestures.swipeState?.id === ch.id
-                    ? gestures.swipeState
-                    : null;
-                const isDragged = gestures.reorderState?.draggedId === ch.id;
-
-                return (
-                  <div
-                    key={ch.id}
-                    draggable={false}
-                    data-selectable-card="true"
-                    data-selectable-id={ch.id}
-                    data-chapter-card-id={ch.id}
-                    data-cover-drop-chapter={ch.id}
-                    onPointerDown={gestures.createCardPointerDown(ch.id)}
-                    onDragStart={(e) => e.preventDefault()}
-                    onDragOver={(e) => {
-                      if (e.dataTransfer?.types?.includes("Files")) {
-                        e.preventDefault();
-                        setCoverHoverTarget({ kind: "chapter", id: ch.id });
-                      }
-                    }}
-                    onDragLeave={() => setCoverHoverTarget(null)}
-                    onDrop={(e) =>
-                      handleHtmlCoverDrop(e, { kind: "chapter", id: ch.id })
-                    }
-                    onClick={(e) => {
-                      if (gestures.shouldSuppressClick()) return;
-                      if (marquee.handleItemClick(e, ch.id)) return;
-                      onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
-                        anchor_work_id: work.id,
-                      });
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      setChapterMenu({
-                        x: e.clientX,
-                        y: e.clientY,
-                        chapter: ch,
-                      });
-                    }}
-                    className={`relative shrink-0 overflow-hidden transition-opacity duration-150 select-none will-change-transform ${
-                      isDragged
-                        ? "border-y border-dashed border-primary/60 bg-primary/10 opacity-40"
-                        : ""
-                    }`}
-                  >
-                    {swipe && swipe.dx !== 0 && (
-                      <div
-                        className={`absolute inset-0 flex items-center px-5 text-xs font-medium ${
-                          swipe.dx > 0
-                            ? swipe.armed === "read"
-                              ? "justify-start bg-tertiary text-on-tertiary"
-                              : "justify-start bg-tertiary/20 text-tertiary"
-                            : swipe.armed === "good_doujin"
-                              ? "justify-end bg-good-doujin text-on-primary"
-                              : "justify-end bg-good-doujin/20 text-good-doujin"
-                        }`}
-                      >
-                        {swipe.dx > 0 ? (
-                          <span className="flex items-center gap-1.5">
-                            {ch.is_read ? (
-                              <Circle className="h-4 w-4" />
-                            ) : (
-                              <CheckCircle2 className="h-4 w-4" />
-                            )}
-                            {ch.is_read ? "标为未读" : "标为已读"}
-                          </span>
-                        ) : (
-                          <span className="flex items-center gap-1.5">
-                            <Heart
-                              className="h-4 w-4"
-                              fill={ch.is_good_doujin ? "none" : "currentColor"}
-                            />
-                            {ch.is_good_doujin ? "移出珍藏" : "加入珍藏"}
-                          </span>
-                        )}
-                      </div>
-                    )}
-
-                    <div
-                      style={
-                        swipe
-                          ? { transform: `translateX(${swipe.dx}px)` }
-                          : { transition: "transform 160ms ease-out" }
-                      }
-                      className={`group flex cursor-pointer items-center gap-3.5 px-4 py-2.5 transition-colors ${
-                        isSelected
-                          ? "bg-secondary-container/65"
-                          : "bg-surface-container-low hover:bg-surface-container-high"
-                      }`}
-                    >
-                      {marquee.selectionMode && (
-                        <span
-                          className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
-                            isSelected
-                              ? "border-primary bg-primary text-on-primary"
-                              : "border-outline-variant"
-                          }`}
-                        >
-                          {isSelected && (
-                            <Check className="h-2.5 w-2.5" strokeWidth={3} />
-                          )}
-                        </span>
-                      )}
-
-                      <CoverImage
-                        src={chapterCoverUrl(ch.id, ch.cover_version)}
-                        alt={ch.display_title}
-                        eager={idx < 24}
-                        className={`h-14 w-10 shrink-0 rounded ${
-                          ch.is_read ? "opacity-55" : ""
-                        }`}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <div className="min-w-0 flex-1">
-                            {renderChapterTitle(ch, idx, "list")}
-                          </div>
-                          {ch.is_good_doujin && (
-                            <Heart
-                              className="h-3.5 w-3.5 shrink-0 text-good-doujin"
-                              fill="currentColor"
-                            />
-                          )}
-                          {ch.personal_lists.slice(0, 2).map((pl) => {
-                            const Icon = getPersonalListIcon(pl.icon_key);
-                            const color = getPersonalListColor(pl.color_key);
-                            return (
-                              <span key={pl.id} title={pl.name}>
-                                <Icon className={`h-3.5 w-3.5 ${color.textClass}`} />
-                              </span>
-                            );
-                          })}
-                        </div>
-                        <div className="mt-0.5 flex items-center gap-2.5 text-[11px] text-on-surface-variant">
-                          <span className="uppercase">{ch.source_type}</span>
-                          {prog && (
-                            <span className="font-mono">
-                              {prog.readPages}/{prog.totalPages} 页
-                            </span>
-                          )}
-                          {ch.file_size > 0 && (
-                            <span>{formatFileSize(ch.file_size)}</span>
-                          )}
-                        </div>
-                        {prog && prog.percent > 0 && (
-                          <div className="mt-1.5 h-1 max-w-xs overflow-hidden rounded-full bg-surface-container-highest">
-                            <div
-                              className={`h-full ${
-                                ch.is_read ? "bg-tertiary" : "bg-primary"
-                              }`}
-                              style={{ width: `${prog.percent}%` }}
-                            />
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void setChapterGoodDoujin(
-                              ch.id,
-                              !ch.is_good_doujin,
-                            )
-                              .then(() => void load())
-                              .catch(() => {});
-                          }}
-                          title={
-                            ch.is_good_doujin ? "移出珍藏" : "标为珍藏"
-                          }
-                          className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-full ${
-                            ch.is_good_doujin
-                              ? "text-good-doujin"
-                              : "text-on-surface-variant/60 opacity-0 group-hover:opacity-100 hover:bg-surface-container-highest"
-                          }`}
-                        >
-                          <Heart
-                            className="h-3.5 w-3.5"
-                            fill={ch.is_good_doujin ? "currentColor" : "none"}
-                          />
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            const nextRead = !ch.is_read;
-                            const targetPage = nextRead
-                              ? Math.max(0, ch.page_count - 1)
-                              : 0;
-                            void updateChapterProgress(ch.id, targetPage, {
-                              isRead: nextRead,
-                            })
-                              .then(() => void load())
-                              .catch(() => {});
-                          }}
-                          title={ch.is_read ? "标为未读" : "标为已读"}
-                          className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-                        >
-                          {ch.is_read ? (
-                            <CheckCircle2 className="h-4 w-4 text-tertiary" />
-                          ) : (
-                            <Circle className="h-4 w-4 opacity-60" />
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
+              {activeFolder
+                ? renderedChapters.map((ch, idx) =>
+                    renderChapterListRow(ch, idx),
+                  )
+                : renderedTopEntries.map((entry, idx) =>
+                    entry.kind === "folder"
+                      ? renderFolderListRow(entry, idx)
+                      : renderChapterListRow(entry.chapter, idx),
+                  )}
             </div>
           )}
         </section>
@@ -2080,8 +3179,8 @@ export function WorkDetailView({
       {/* 框选矩形遮罩 */}
       <MarqueeOverlay rect={marquee.marqueeRect} />
 
-      {/* 拖拽浮起预览卡（按真实抓点精准起手，零跳变 + 悬浮抬升/吸附主封面动效） */}
-      {gestures.reorderState && draggedChapter && (
+      {/* 拖拽浮起预览卡（同时兼容直属单篇与子文件夹卡片） */}
+      {gestures.reorderState && (draggedChapter || draggedFolder) && (
         chapterView === "list" ? (
           <div
             aria-hidden="true"
@@ -2097,17 +3196,27 @@ export function WorkDetailView({
             }}
           >
             <CoverImage
-              src={chapterCoverUrl(
-                draggedChapter.id,
-                draggedChapter.cover_version,
-              )}
-              alt={draggedChapter.display_title}
+              src={
+                draggedFolder
+                  ? folderCoverUrl(draggedFolder.id, draggedFolder.cover_version)
+                  : chapterCoverUrl(
+                      draggedChapter!.id,
+                      draggedChapter!.cover_version,
+                    )
+              }
+              alt={
+                draggedFolder
+                  ? draggedFolder.display_title
+                  : draggedChapter!.display_title
+              }
               eager
               className="h-12 w-9 shrink-0 rounded"
             />
             <div className="min-w-0 flex-1">
               <div className="truncate text-xs font-semibold text-on-surface">
-                {draggedChapter.display_title}
+                {draggedFolder
+                  ? draggedFolder.display_title
+                  : draggedChapter!.display_title}
               </div>
               {gestures.reorderState.hoveringWorkCover && (
                 <div className="mt-0.5 text-[11px] font-medium text-primary">
@@ -2132,11 +3241,22 @@ export function WorkDetailView({
           >
             <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg">
               <CoverImage
-                src={chapterCoverUrl(
-                  draggedChapter.id,
-                  draggedChapter.cover_version,
-                )}
-                alt={draggedChapter.display_title}
+                src={
+                  draggedFolder
+                    ? folderCoverUrl(
+                        draggedFolder.id,
+                        draggedFolder.cover_version,
+                      )
+                    : chapterCoverUrl(
+                        draggedChapter!.id,
+                        draggedChapter!.cover_version,
+                      )
+                }
+                alt={
+                  draggedFolder
+                    ? draggedFolder.display_title
+                    : draggedChapter!.display_title
+                }
                 eager
                 className="h-full w-full"
               />
@@ -2147,7 +3267,9 @@ export function WorkDetailView({
               )}
             </div>
             <div className="mt-1 truncate px-0.5 text-[11px] font-medium text-on-surface">
-              {draggedChapter.display_title}
+              {draggedFolder
+                ? draggedFolder.display_title
+                : draggedChapter!.display_title}
             </div>
           </div>
         )
@@ -2160,10 +3282,10 @@ export function WorkDetailView({
         </div>
       )}
 
-      {/* 多选底部悬浮批量操作条 */}
+      {/* 多选底部悬浮批量操作条（自动展开选中的子文件夹至其下属全部篇目） */}
       {marquee.selectionMode && (
         <SelectionActionBar
-          selectedCount={marquee.selectedCount}
+          selectedCount={selectedExpandedChapterIds.length}
           unitLabel="篇"
           onSelectAll={marquee.selectAll}
           onInvertSelection={marquee.invertSelection}
@@ -2180,7 +3302,7 @@ export function WorkDetailView({
                 />
               ),
               onClick: () => {
-                const ids = Array.from(marquee.selectedIds);
+                const ids = selectedExpandedChapterIds;
                 void batchChapters({
                   chapter_ids: ids,
                   action: "set_good_doujin",
@@ -2205,8 +3327,8 @@ export function WorkDetailView({
               onClick: () =>
                 setListPickerTarget({
                   kind: "batch_chapters",
-                  chapterIds: Array.from(marquee.selectedIds),
-                  title: `已选 ${marquee.selectedCount} 篇`,
+                  chapterIds: selectedExpandedChapterIds,
+                  title: `已选 ${selectedExpandedChapterIds.length} 篇`,
                 }),
             },
             {
@@ -2215,8 +3337,8 @@ export function WorkDetailView({
               icon: <FolderInput className="h-3.5 w-3.5" />,
               onClick: () =>
                 void openMoveDialog(
-                  Array.from(marquee.selectedIds),
-                  `已选 ${marquee.selectedCount} 篇`,
+                  selectedExpandedChapterIds,
+                  `已选 ${selectedExpandedChapterIds.length} 篇`,
                 ),
             },
           ]}
@@ -2231,7 +3353,7 @@ export function WorkDetailView({
                   label: "标为已读",
                   icon: <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />,
                   onClick: () => {
-                    const ids = Array.from(marquee.selectedIds);
+                    const ids = selectedExpandedChapterIds;
                     void batchChapters({
                       chapter_ids: ids,
                       action: "set_read_state",
@@ -2250,7 +3372,7 @@ export function WorkDetailView({
                   label: "标为未读",
                   icon: <Circle className="h-3.5 w-3.5" />,
                   onClick: () => {
-                    const ids = Array.from(marquee.selectedIds);
+                    const ids = selectedExpandedChapterIds;
                     void batchChapters({
                       chapter_ids: ids,
                       action: "set_read_state",
@@ -2269,17 +3391,19 @@ export function WorkDetailView({
                   label: "此前全部标为已读",
                   icon: <CheckCheck className="h-3.5 w-3.5" />,
                   onClick: () => {
+                    const list = activeFolder
+                      ? displayedChapters
+                      : detail.chapters;
                     let maxIdx = -1;
-                    displayedChapters.forEach((c, i) => {
-                      if (marquee.selectedIds.has(c.id)) maxIdx = i;
+                    const selSet = new Set(selectedExpandedChapterIds);
+                    list.forEach((c, i) => {
+                      if (selSet.has(c.id)) maxIdx = i;
                     });
                     if (maxIdx <= 0) {
                       onNotify("前面没有其他篇目");
                       return;
                     }
-                    const prevIds = displayedChapters
-                      .slice(0, maxIdx)
-                      .map((c) => c.id);
+                    const prevIds = list.slice(0, maxIdx).map((c) => c.id);
                     void batchChapters({
                       chapter_ids: prevIds,
                       action: "set_read_state",
@@ -2302,7 +3426,7 @@ export function WorkDetailView({
             onClick: () =>
               setConfirmTrash({
                 kind: "batch_chapters",
-                chapterIds: Array.from(marquee.selectedIds),
+                chapterIds: selectedExpandedChapterIds,
               }),
           }}
         />
@@ -2329,23 +3453,47 @@ export function WorkDetailView({
         />
       )}
 
-      {/* 输入类弹窗（篇目译名 / 作品磁盘重命名） */}
+      {/* 作品子文件夹右键菜单 */}
+      {folderMenu && (
+        <ContextMenu
+          x={folderMenu.x}
+          y={folderMenu.y}
+          header={folderMenu.folder.display_title}
+          entries={buildFolderMenuEntries(
+            folderMenu.folder,
+            folderMenu.chapters,
+          )}
+          onClose={() => setFolderMenu(null)}
+        />
+      )}
+
+      {/* 输入类弹窗（篇目/文件夹译名、作品/文件夹磁盘重命名） */}
       {promptAction && (
         <PromptDialog
           title={
             promptAction.kind === "rename_work"
               ? "磁盘目录重命名"
-              : "编辑篇目译名"
+              : promptAction.kind === "rename_folder"
+                ? "子文件夹目录重命名"
+                : promptAction.kind === "translate_folder"
+                  ? "编辑作品文件夹译名"
+                  : "编辑篇目译名"
           }
           initialValue={
             promptAction.kind === "rename_work"
               ? promptAction.initial
-              : (promptAction.chapter.translated_title ?? "")
+              : promptAction.kind === "rename_folder"
+                ? promptAction.folder.original_title
+                : promptAction.kind === "translate_folder"
+                  ? (promptAction.folder.translated_title ?? "")
+                  : (promptAction.chapter.translated_title ?? "")
           }
           hint={
             promptAction.kind === "translate_chapter"
               ? `原名：${promptAction.chapter.original_title}（不动原始文件名）`
-              : "将通过事务日志安全重命名本地磁盘文件/目录"
+              : promptAction.kind === "translate_folder"
+                ? `原目录名：${promptAction.folder.original_title}（不动原始文件夹名）`
+                : "将通过事务日志安全重命名本地磁盘文件/目录"
           }
           onSubmit={(val) => {
             const act = promptAction;
@@ -2359,6 +3507,27 @@ export function WorkDetailView({
                 })
                 .catch((err) =>
                   onNotify(err instanceof Error ? err.message : "重命名失败"),
+                );
+            } else if (act.kind === "rename_folder") {
+              if (!val.trim()) return;
+              const wasActive = activeFolderRelPath === act.folder.rel_path;
+              void renameFolderOnDisk(act.folder.id, val.trim())
+                .then((res) => {
+                  if (wasActive) setActiveFolderRelPath(res.new_rel_path);
+                  onNotify("文件夹目录重命名完成");
+                  void load();
+                })
+                .catch((err) =>
+                  onNotify(err instanceof Error ? err.message : "重命名失败"),
+                );
+            } else if (act.kind === "translate_folder") {
+              void patchFolder(act.folder.id, { translated_title: val })
+                .then((updated) => {
+                  setDetail(updated);
+                  onNotify("已保存作品文件夹译名");
+                })
+                .catch((err) =>
+                  onNotify(err instanceof Error ? err.message : "保存失败"),
                 );
             } else {
               void patchChapter(act.chapter.id, { translated_title: val })
@@ -2378,9 +3547,11 @@ export function WorkDetailView({
           title={
             confirmTrash.kind === "work"
               ? "确认将整部作品移入回收站？"
-              : confirmTrash.kind === "batch_chapters"
-                ? `确认将已选 ${confirmTrash.chapterIds.length} 篇移入回收站？`
-                : "确认将此篇目移入回收站？"
+              : confirmTrash.kind === "folder"
+                ? `确认将「${confirmTrash.folder.display_title}」整组移入回收站？`
+                : confirmTrash.kind === "batch_chapters"
+                  ? `确认将已选 ${confirmTrash.chapterIds.length} 篇移入回收站？`
+                  : "确认将此篇目移入回收站？"
           }
           description="本地磁盘对应文件/目录将移入 Windows 系统回收站（可从回收站恢复），并从书库索引移除。"
           detail={
@@ -2398,6 +3569,24 @@ export function WorkDetailView({
                 .then(() => {
                   onNotify(`已将「${target.title}」移入系统回收站`);
                   onBack();
+                })
+                .catch((err) =>
+                  onNotify(err instanceof Error ? err.message : "移入失败"),
+                );
+            } else if (target.kind === "folder") {
+              void trashFolder(target.folder.id)
+                .then((res) => {
+                  if (activeFolderRelPath === target.folder.rel_path) {
+                    setActiveFolderRelPath(null);
+                  }
+                  onNotify(
+                    `已将「${target.folder.display_title}」（${res.removed_chapters} 话）移入回收站`,
+                  );
+                  if (res.removed_chapters >= chapters.length) {
+                    onBack();
+                  } else {
+                    void load();
+                  }
                 })
                 .catch((err) =>
                   onNotify(err instanceof Error ? err.message : "移入失败"),
@@ -2465,10 +3654,13 @@ export function WorkDetailView({
         />
       )}
 
-      {/* 移动篇目弹窗（自定义 M3 可搜索列表，替代原生 <select>） */}
-      {movingChapterIds && movingChapterIds.length > 0 && (
+      {/* 移动篇目 / 文件夹弹窗（自定义 M3 可搜索列表，替代原生 <select>） */}
+      {((movingChapterIds && movingChapterIds.length > 0) || movingFolder) && (
         <div
-          onClick={() => setMovingChapterIds(null)}
+          onClick={() => {
+            setMovingChapterIds(null);
+            setMovingFolder(null);
+          }}
           className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
         >
           <div
@@ -2476,7 +3668,7 @@ export function WorkDetailView({
             className="flex w-full max-w-md flex-col gap-3 rounded-2xl border border-outline-variant/60 bg-surface-container-high p-5 shadow-2xl"
           >
             <h3 className="text-sm font-semibold text-on-surface">
-              移动篇目至其他作品
+              {movingFolder ? "移动作品文件夹至其他作者" : "移动篇目至其他作品"}
             </h3>
             <p className="truncate text-xs text-on-surface-variant">
               目标对象：{movingTitle}
@@ -2525,7 +3717,10 @@ export function WorkDetailView({
             <div className="mt-1 flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setMovingChapterIds(null)}
+                onClick={() => {
+                  setMovingChapterIds(null);
+                  setMovingFolder(null);
+                }}
                 className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
               >
                 取消

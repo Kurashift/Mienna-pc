@@ -112,6 +112,7 @@ impl Drop for ServerHandle {
 /// 识别会影响跨端同步数据的写操作路径：成功返回 2xx 后自动标记 dirty 并触发 8 秒防抖推送。
 fn is_syncable_mutation_path(path: &str) -> bool {
     path.starts_with("/api/v1/works/")
+        || path.starts_with("/api/v1/folders/")
         || path.starts_with("/api/v1/chapters/")
         || path.starts_with("/api/v1/personal-lists")
         || path.starts_with("/api/v1/collections")
@@ -191,6 +192,25 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
         .route("/chapters", get(library::list_chapters_handler))
         .route("/chapters/batch", post(library::batch_chapters_handler))
         .route("/chapters/{id}", patch(organize::patch_chapter_handler))
+        .route("/folders/{id}", patch(library::patch_folder_handler))
+        .route("/folders/{id}/batch", post(library::batch_folder_handler))
+        .route(
+            "/folders/{id}/chapters/reorder",
+            put(library::reorder_folder_chapters_handler),
+        )
+        .route(
+            "/folders/{id}/cover/upload",
+            post(reader::upload_folder_cover_handler)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/folders/{id}/cover/from-chapter",
+            post(reader::set_folder_cover_from_chapter_handler),
+        )
+        .route(
+            "/folders/{id}/cover",
+            delete(reader::reset_folder_cover_handler),
+        )
         .route(
             "/chapters/{id}/good-doujin",
             post(library::set_chapter_good_doujin_handler),
@@ -286,6 +306,10 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
             "/covers/chapters/{chapter_id}",
             get(reader::get_chapter_cover_handler),
         )
+        .route(
+            "/covers/folders/{folder_id}",
+            get(reader::get_folder_cover_handler),
+        )
         .route("/random/pick", post(random::pick_random_handler))
         // 译名互通、设备配对校验与 P3 增量双向同步
         .route(
@@ -375,6 +399,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(ops::rename_chapter_handler),
         )
         .route("/ops/chapters/{id}/trash", post(ops::trash_chapter_handler))
+        .route("/ops/folders/{id}/rename", post(ops::rename_folder_handler))
+        .route("/ops/folders/{id}/move", post(ops::move_folder_handler))
+        .route("/ops/folders/{id}/trash", post(ops::trash_folder_handler))
         .route(
             "/chapters/{id}/pages/delete",
             post(reader::delete_chapter_pages_handler),
@@ -668,7 +695,7 @@ mod tests {
         assert_eq!(json["database"]["connected"], true);
         assert_eq!(json["database"]["journal_mode"], "wal");
         assert_eq!(json["database"]["foreign_keys"], true);
-        assert_eq!(json["database"]["schema_version"], 9);
+        assert_eq!(json["database"]["schema_version"], 10);
     }
 
     #[tokio::test]

@@ -196,6 +196,9 @@ export interface ChapterItem {
   root_id: number;
   work_title: string;
   rel_path: string;
+  folder_id?: number | null;
+  folder_rel_path?: string | null;
+  folder_display_title?: string | null;
   source_type: string;
   original_title: string;
   translated_title: string | null;
@@ -218,10 +221,40 @@ export interface ChapterItem {
   personal_lists: ChapterPersonalListBadge[];
 }
 
+export interface ChapterFolderItem {
+  id: number;
+  sync_uid: string;
+  work_id: number;
+  rel_path: string;
+  original_title: string;
+  translated_title: string | null;
+  display_title: string;
+  cover_version: number;
+  custom_order: number;
+  episode_count: number;
+  read_episode_count: number;
+  unread_episode_count: number;
+  in_progress_episode_count: number;
+  good_doujin_count: number;
+  flagged_count: number;
+  first_chapter_id: number;
+  resume_chapter_id: number;
+  latest_mtime: number;
+  last_read_at: number | null;
+  last_opened_at: number | null;
+  personal_lists: ChapterPersonalListBadge[];
+}
+
+export interface ReorderWorkEntry {
+  kind: "chapter" | "folder";
+  id: number;
+}
+
 export interface WorkDetailResponse {
   work: WorkSummary;
   root_path: string;
   chapters: ChapterItem[];
+  folders?: ChapterFolderItem[];
   tags: TagItem[];
   collection_ids: number[];
   work_personal_lists: ChapterPersonalListBadge[];
@@ -315,6 +348,7 @@ export interface TrashResponse {
 export interface TranslationImportReport {
   total_rows: number;
   matched_works: number;
+  matched_folders?: number;
   matched_chapters: number;
   skipped_empty: number;
   skipped_reference: number;
@@ -804,6 +838,12 @@ export function trashChapter(chapterId: number): Promise<TrashResponse> {
   });
 }
 
+export function trashFolder(folderId: number): Promise<TrashResponse> {
+  return apiRequest(`/api/v1/ops/folders/${folderId}/trash`, {
+    method: "POST",
+  });
+}
+
 export function patchWork(
   workId: number,
   patch: {
@@ -834,6 +874,52 @@ export function reorderWorkChapters(
   return apiRequest(`/api/v1/works/${workId}/chapters/reorder`, {
     method: "PUT",
     body: JSON.stringify({ chapter_ids: chapterIds }),
+  });
+}
+
+export function reorderWorkTopEntries(
+  workId: number,
+  entries: ReorderWorkEntry[],
+): Promise<WorkDetailResponse> {
+  return apiRequest(`/api/v1/works/${workId}/chapters/reorder`, {
+    method: "PUT",
+    body: JSON.stringify({ entries }),
+  });
+}
+
+export function reorderFolderChapters(
+  folderId: number,
+  chapterIds: number[],
+): Promise<WorkDetailResponse> {
+  return apiRequest(`/api/v1/folders/${folderId}/chapters/reorder`, {
+    method: "PUT",
+    body: JSON.stringify({ chapter_ids: chapterIds }),
+  });
+}
+
+export function patchFolder(
+  folderId: number,
+  patch: { translated_title?: string },
+): Promise<WorkDetailResponse> {
+  return apiRequest(`/api/v1/folders/${folderId}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+}
+
+export function batchFolder(
+  folderId: number,
+  payload: {
+    action: "set_read_state" | "set_good_doujin" | "add_to_personal_lists";
+    is_read?: boolean;
+    active?: boolean;
+    list_ids?: number[];
+    note?: string;
+  },
+): Promise<WorkDetailResponse> {
+  return apiRequest(`/api/v1/folders/${folderId}/batch`, {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 
@@ -1098,6 +1184,26 @@ export function renameChapterOnDisk(
   });
 }
 
+export function renameFolderOnDisk(
+  folderId: number,
+  newName: string,
+): Promise<{ journal_id: number; new_rel_path: string; new_original_title: string }> {
+  return apiRequest(`/api/v1/ops/folders/${folderId}/rename`, {
+    method: "POST",
+    body: JSON.stringify({ new_name: newName }),
+  });
+}
+
+export function moveFolderToWork(
+  folderId: number,
+  targetWorkId: number,
+): Promise<{ journal_id: number; moved_count: number; target_work_id: number }> {
+  return apiRequest(`/api/v1/ops/folders/${folderId}/move`, {
+    method: "POST",
+    body: JSON.stringify({ target_work_id: targetWorkId }),
+  });
+}
+
 export function fetchDuplicates(): Promise<DuplicateGroup[]> {
   return apiRequest("/api/v1/ops/duplicates");
 }
@@ -1204,7 +1310,7 @@ export function updateChapterProgress(
 export function setChapterPageAsCover(
   chapterId: number,
   pageIndex: number,
-  target: "work" | "chapter",
+  target: "work" | "folder" | "chapter",
 ): Promise<{ target: string; updated_at: number }> {
   return apiRequest(`/api/v1/chapters/${chapterId}/cover`, {
     method: "POST",
@@ -1312,6 +1418,47 @@ export function resetChapterCover(
   });
 }
 
+export function uploadFolderCover(
+  folderId: number,
+  file: File | Blob | ArrayBuffer,
+): Promise<{ target: string; cover_hash: string; updated_at: number }> {
+  return uploadBinaryCover(`/api/v1/folders/${folderId}/cover/upload`, file);
+}
+
+export function uploadFolderCoverFromPath(
+  folderId: number,
+  filePath: string,
+): Promise<{ target: string; cover_hash: string; updated_at: number }> {
+  return apiRequest(`/api/v1/folders/${folderId}/cover/upload`, {
+    method: "POST",
+    body: JSON.stringify({ file_path: filePath }),
+  });
+}
+
+export function setFolderCoverFromChapter(
+  folderId: number,
+  chapterId: number,
+): Promise<{
+  target: string;
+  folder_id: number;
+  chapter_id: number;
+  cover_hash: string;
+  updated_at: number;
+}> {
+  return apiRequest(`/api/v1/folders/${folderId}/cover/from-chapter`, {
+    method: "POST",
+    body: JSON.stringify({ chapter_id: chapterId }),
+  });
+}
+
+export function resetFolderCover(
+  folderId: number,
+): Promise<{ target: string; reset: boolean; updated_at: number }> {
+  return apiRequest(`/api/v1/folders/${folderId}/cover`, {
+    method: "DELETE",
+  });
+}
+
 export function pickRandomChapter(
   req: RandomPickRequest = {},
 ): Promise<RandomPickResponse> {
@@ -1349,6 +1496,14 @@ export function chapterCoverUrl(chapterId: number, version?: number): string {
   const { base, token } = activeMediaBaseAndToken();
   return withOptionalQueryToken(
     `${base}/api/v1/covers/chapters/${chapterId}${version ? `?v=${version}` : ""}`,
+    token,
+  );
+}
+
+export function folderCoverUrl(folderId: number, version?: number): string {
+  const { base, token } = activeMediaBaseAndToken();
+  return withOptionalQueryToken(
+    `${base}/api/v1/covers/folders/${folderId}${version ? `?v=${version}` : ""}`,
     token,
   );
 }
@@ -1565,6 +1720,7 @@ export interface TachibkImportReport {
   local_works_in_backup: number;
   skipped_online_works: number;
   matched_works: number;
+  updated_folders?: number;
   updated_chapters: number;
   updated_translations: number;
   imported_marks: number;
@@ -1625,6 +1781,7 @@ export interface RelaySyncReport {
   clock_skew_ms?: number | null;
   safety_snapshot_path?: string | null;
   applied_works: number;
+  applied_folders?: number;
   applied_chapters: number;
   applied_marks: number;
   applied_collections: number;
@@ -1788,6 +1945,7 @@ export async function runRelaySync(): Promise<RelaySyncReport> {
 export function relayReportAppliedTotal(report: RelaySyncReport): number {
   return (
     report.applied_works +
+    (report.applied_folders ?? 0) +
     report.applied_chapters +
     report.applied_marks +
     report.applied_collections +
@@ -1956,6 +2114,10 @@ export interface PersonalListEntry {
   chapter_page_count: number | null;
   chapter_is_read: boolean | null;
   chapter_updated_at: number | null;
+  folder_id?: number | null;
+  folder_rel_path?: string | null;
+  folder_display_title?: string | null;
+  folder_episode_total?: number | null;
   note: string;
   added_at: number;
 }
