@@ -1,6 +1,6 @@
 # Mienna 仓库工作约定
 
-Mienna —— 基于 Tauri v2（Rust + Axum + SQLite）+ React/TypeScript 的 Windows 本地漫画/本子阅读器，Mihon Vienna 的桌面姊妹项目。
+Mienna —— 基于 Tauri v2（Rust + Axum + SQLite）+ React/TypeScript 的 Windows 本地漫画/本子阅读器，与安卓手机端 [Mihon Vienna](https://github.com/Kurashift/mihon-vienna)（Kotlin + Compose，本机位于 `D:\DATA\mihon`）互为姊妹项目。
 
 ## 设计基线与开发路线
 
@@ -32,6 +32,7 @@ Mienna —— 基于 Tauri v2（Rust + Axum + SQLite）+ React/TypeScript 的 Wi
 
 ## 多端同步与大库性能铁律
 
+- **跨端协议对齐**：改动同步协议、字段语义、局域网接口、译名导入导出格式或自定义封面同步时，先对照 `docs/lan-sync-protocol.md` 及手机端姊妹项目（`D:\DATA\mihon` / `Kurashift/mihon-vienna`）的 `app/src/main/java/eu/kanade/tachiyomi/data/mienna/` 与 `source/mienna/MiennaLanSource.kt`，避免单边改协议造成不兼容。
 - **绝不伪造未读时间戳**：导入 `.tachibk` 或同步远端状态时，严禁把 `last_modified_at` 等文件元数据时间混入 `last_read_at` / `last_opened_at`，避免未读篇目被误判为「已读到第 1 页」。
 - **跨设备累计时长去重**：所有 `mihon-*` 桶都是全量累计快照，统计、历史页与导出时同一篇目的 `mihon-*` 桶一律取 `MAX`（非 `mihon-*` 的 PC 独立会话桶求和，再与 `reading_ledger(source_id=0)` 取 `MAX`），严禁把多端导出/导入的 `mihon-*` 桶直接相加导致 2×/6× 膨胀。
 - **显式未读权威投影**：`reading_ledger` 中 `state_version > 0 && completed = 0` 代表显式撤回已读，导入与同步合流时必须按 `state_version` 决胜并反向投影到 `chapters`（清空 `is_read` / `read_page` / `marked_read_at`），禁止旧的 `is_read = 1` 将其复活。
