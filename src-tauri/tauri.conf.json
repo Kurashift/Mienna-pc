@@ -31,11 +31,38 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Kurashift",
+    "homepage": "https://github.com/Kurashift/Mienna-pc",
+    "copyright": "Copyright © 2026 Kurashift",
+    "category": "Utility",
+    "shortDescription": "本地漫画画廊阅读器",
+    "longDescription": "Mienna 是面向 Windows 桌面的本地漫画画廊阅读器，与手机端 Mihon Vienna 深度协同，支持智能跨页、清单管理与多端同步。",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "headerImage": "nsis/header.bmp",
+        "uninstallerHeaderImage": "nsis/header.bmp",
+        "sidebarImage": "nsis/sidebar.bmp",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "installMode": "currentUser",
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
+        "displayLanguageSelector": false,
+        "customLanguageFiles": {
+          "SimpChinese": "nsis/SimpChinese.nsh",
+          "English": "nsis/English.nsh"
+        },
+        "installerHooks": "nsis/hooks.nsh",
+        "compression": "lzma"
+      }
+    }
   }
 }
