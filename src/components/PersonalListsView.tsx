@@ -289,6 +289,21 @@ export function PersonalListsView({
     y: number;
     chapter: ChapterItem;
   } | null>(null);
+  const [folderNodeMenu, setFolderNodeMenu] = useState<
+    | {
+        kind: "list_folder";
+        x: number;
+        y: number;
+        node: Extract<CollapsedListNode, { kind: "folder_group" }>;
+      }
+    | {
+        kind: "chapter_folder";
+        x: number;
+        y: number;
+        node: Extract<CollapsedChapterNode, { kind: "folder_group" }>;
+      }
+    | null
+  >(null);
   const [openedFolderModal, setOpenedFolderModal] = useState<
     | {
         kind: "list";
@@ -488,29 +503,35 @@ export function PersonalListsView({
       .map((g) => ({ ...g, nodes: collapseChapters(g.items) }));
   }, [sortedChapterItems, sortMode]);
 
+  const listNodeSelectKey = (node: CollapsedListNode) =>
+    node.kind === "entry" ? `e:${node.entry.id}` : node.key;
+  const chapterNodeSelectKey = (node: CollapsedChapterNode) =>
+    node.kind === "chapter" ? `c:${node.chapter.id}` : node.key;
+
+  const visibleListNodesFlat = useMemo(
+    () =>
+      groupedListItems
+        ? groupedListItems.flatMap((g) => g.nodes)
+        : collapsedVisibleListNodes,
+    [groupedListItems, collapsedVisibleListNodes],
+  );
+
+  const visibleChapterNodesFlat = useMemo(
+    () =>
+      groupedChapterItems
+        ? groupedChapterItems.flatMap((g) => g.nodes)
+        : collapsedSortedChapterNodes,
+    [groupedChapterItems, collapsedSortedChapterNodes],
+  );
+
   const orderedSelectableIds = useMemo(() => {
     if (activeTab.kind === "list") {
-      if (groupedListItems) {
-        return groupedListItems.flatMap((g) => g.items.map((i) => i.id));
-      }
-      return visibleListItems.map((i) => i.id);
+      return visibleListNodesFlat.map(listNodeSelectKey);
     }
-    if (groupedChapterItems) {
-      return groupedChapterItems.flatMap((g) => g.items.map((c) => c.id));
-    }
-    return sortedChapterItems.map((c) => c.id);
-  }, [
-    activeTab.kind,
-    groupedListItems,
-    visibleListItems,
-    groupedChapterItems,
-    sortedChapterItems,
-  ]);
+    return visibleChapterNodesFlat.map(chapterNodeSelectKey);
+  }, [activeTab.kind, visibleListNodesFlat, visibleChapterNodesFlat]);
 
-  const parseNumericId = useCallback((raw: string) => {
-    const n = Number(raw);
-    return Number.isFinite(n) ? n : null;
-  }, []);
+  const parseStringKey = useCallback((raw: string) => raw || null, []);
 
   const { gridStyle, densityToast } = useGridDensity({
     scope: "lists",
@@ -519,11 +540,68 @@ export function PersonalListsView({
     disabled: viewMode !== "grid",
   });
 
-  const marquee = useMarqueeSelection<number>({
+  const marquee = useMarqueeSelection<string>({
     containerRef: scrollRef,
     orderedIds: orderedSelectableIds,
-    parseId: parseNumericId,
+    parseId: parseStringKey,
   });
+
+  // 展开选中的折叠合集节点为全部命中条目/篇目 ID（保证批量操作对整组原子生效）
+  const selectedExpandedIds = useMemo(() => {
+    const out: number[] = [];
+    const seen = new Set<number>();
+    if (activeTab.kind === "list") {
+      const nodeMap = new Map<string, CollapsedListNode>();
+      for (const n of visibleListNodesFlat) {
+        nodeMap.set(listNodeSelectKey(n), n);
+      }
+      for (const key of marquee.selectedIds) {
+        const node = nodeMap.get(key);
+        if (!node) continue;
+        if (node.kind === "entry") {
+          if (!seen.has(node.entry.id)) {
+            seen.add(node.entry.id);
+            out.push(node.entry.id);
+          }
+        } else {
+          for (const e of node.entries) {
+            if (!seen.has(e.id)) {
+              seen.add(e.id);
+              out.push(e.id);
+            }
+          }
+        }
+      }
+      return out;
+    }
+    const nodeMap = new Map<string, CollapsedChapterNode>();
+    for (const n of visibleChapterNodesFlat) {
+      nodeMap.set(chapterNodeSelectKey(n), n);
+    }
+    for (const key of marquee.selectedIds) {
+      const node = nodeMap.get(key);
+      if (!node) continue;
+      if (node.kind === "chapter") {
+        if (!seen.has(node.chapter.id)) {
+          seen.add(node.chapter.id);
+          out.push(node.chapter.id);
+        }
+      } else {
+        for (const c of node.chapters) {
+          if (!seen.has(c.id)) {
+            seen.add(c.id);
+            out.push(c.id);
+          }
+        }
+      }
+    }
+    return out;
+  }, [
+    activeTab.kind,
+    marquee.selectedIds,
+    visibleListNodesFlat,
+    visibleChapterNodesFlat,
+  ]);
 
   // 切换标签页时退出多选
   useEffect(() => {
@@ -686,6 +764,126 @@ export function PersonalListsView({
     },
   ];
 
+  const buildListFolderMenu = (
+    node: Extract<CollapsedListNode, { kind: "folder_group" }>,
+  ): ContextMenuEntry[] => {
+    const itemIds = node.entries.map((e) => e.id);
+    const sourceListId = node.entries[0]?.list_id ?? 0;
+    return [
+      {
+        type: "item",
+        id: "open_work",
+        label: "打开所属作者",
+        icon: BookOpen,
+        onSelect: () => onOpenWork(node.workId),
+      },
+      { type: "divider", id: "d1" },
+      {
+        type: "item",
+        id: "move_all",
+        label: "移至其他清单…",
+        icon: FolderInput,
+        disabled: lists.length <= 1 || itemIds.length === 0,
+        onSelect: () =>
+          setMovingItemIds({
+            sourceListId,
+            itemIds,
+          }),
+      },
+      {
+        type: "item",
+        id: "remove_all",
+        label: `从当前清单移出（${itemIds.length} 话）`,
+        icon: Trash2,
+        danger: true,
+        onSelect: () => {
+          void removePersonalListItems(itemIds)
+            .then(() => {
+              onNotify(`已移出 ${itemIds.length} 话`);
+              void loadLists();
+              void loadContent();
+            })
+            .catch(() => {});
+        },
+      },
+    ];
+  };
+
+  const buildChapterFolderMenu = (
+    node: Extract<CollapsedChapterNode, { kind: "folder_group" }>,
+  ): ContextMenuEntry[] => {
+    const chapterIds = node.chapters.map((c) => c.id);
+    const allGood = node.chapters.every((c) => c.is_good_doujin);
+    const allRead = node.chapters.every((c) => c.is_read);
+    return [
+      {
+        type: "item",
+        id: "open_work",
+        label: "打开所属作者",
+        icon: BookOpen,
+        onSelect: () => onOpenWork(node.workId),
+      },
+      { type: "divider", id: "d1" },
+      {
+        type: "item",
+        id: "lists_all",
+        label: "加入清单…",
+        icon: ListPlus,
+        onSelect: () =>
+          setPickerTarget({
+            kind: "batch_chapters",
+            chapterIds,
+            title: `${node.folderTitle}（${chapterIds.length} 话）`,
+          }),
+      },
+      {
+        type: "item",
+        id: "good_all",
+        label: allGood ? "整组移出珍藏" : "整组标为珍藏",
+        icon: Heart,
+        iconClassName: allGood ? "text-good-doujin" : undefined,
+        onSelect: () => {
+          void batchChapters({
+            chapter_ids: chapterIds,
+            action: "set_good_doujin",
+            active: !allGood,
+          })
+            .then(() => {
+              onNotify(
+                allGood
+                  ? `已将 ${chapterIds.length} 话移出珍藏`
+                  : `已将 ${chapterIds.length} 话加入珍藏`,
+              );
+              void loadContent();
+            })
+            .catch(() => {});
+        },
+      },
+      {
+        type: "item",
+        id: "read_all",
+        label: allRead ? "整组标为未读" : "整组标为已读",
+        icon: allRead ? Circle : CheckCircle2,
+        onSelect: () => {
+          void batchChapters({
+            chapter_ids: chapterIds,
+            action: "set_read_state",
+            is_read: !allRead,
+          })
+            .then(() => {
+              onNotify(
+                allRead
+                  ? `已将 ${chapterIds.length} 话标为未读`
+                  : `已将 ${chapterIds.length} 话标为已读`,
+              );
+              void loadContent();
+            })
+            .catch(() => {});
+        },
+      },
+    ];
+  };
+
   const renderEntryCard = (entry: PersonalListEntry) => {
     const isChapter = entry.chapter_id !== null;
     const coverSrc = isChapter
@@ -699,7 +897,8 @@ export function PersonalListsView({
         ? `${entry.folder_display_title} · ${entry.chapter_title ?? entry.work_title}`
         : (entry.chapter_title ?? entry.work_title)
       : entry.work_title;
-    const isSelected = marquee.selectedIds.has(entry.id);
+    const selKey = `e:${entry.id}`;
+    const isSelected = marquee.selectedIds.has(selKey);
     const prog =
       isChapter && entry.chapter_page_count
         ? computeChapterProgressUi(
@@ -714,9 +913,9 @@ export function PersonalListsView({
       <article
         key={entry.id}
         data-selectable-card="true"
-        data-selectable-id={entry.id}
+        data-selectable-id={selKey}
         onClick={(e) => {
-          if (marquee.handleItemClick(e, entry.id)) return;
+          if (marquee.handleItemClick(e, selKey)) return;
           if (entry.chapter_id !== null) {
             onOpenReader(
               entry.chapter_id,
@@ -831,15 +1030,16 @@ export function PersonalListsView({
         ? `${entry.folder_display_title} · ${entry.chapter_title ?? entry.work_title}`
         : (entry.chapter_title ?? entry.work_title)
       : entry.work_title;
-    const isSelected = marquee.selectedIds.has(entry.id);
+    const selKey = `e:${entry.id}`;
+    const isSelected = marquee.selectedIds.has(selKey);
 
     return (
       <div
         key={entry.id}
         data-selectable-card="true"
-        data-selectable-id={entry.id}
+        data-selectable-id={selKey}
         onClick={(e) => {
-          if (marquee.handleItemClick(e, entry.id)) return;
+          if (marquee.handleItemClick(e, selKey)) return;
           if (entry.chapter_id !== null) {
             onOpenReader(
               entry.chapter_id,
@@ -913,15 +1113,16 @@ export function PersonalListsView({
       activeTab.kind === "good_doujin"
         ? ch.good_doujin_at
         : (ch.marked_read_at ?? ch.last_read_at);
-    const isSelected = marquee.selectedIds.has(ch.id);
+    const selKey = `c:${ch.id}`;
+    const isSelected = marquee.selectedIds.has(selKey);
 
     return (
       <article
         key={ch.id}
         data-selectable-card="true"
-        data-selectable-id={ch.id}
+        data-selectable-id={selKey}
         onClick={(e) => {
-          if (marquee.handleItemClick(e, ch.id)) return;
+          if (marquee.handleItemClick(e, selKey)) return;
           onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
         }}
         onContextMenu={(e) => {
@@ -1029,15 +1230,16 @@ export function PersonalListsView({
       activeTab.kind === "good_doujin"
         ? ch.good_doujin_at
         : (ch.marked_read_at ?? ch.last_read_at);
-    const isSelected = marquee.selectedIds.has(ch.id);
+    const selKey = `c:${ch.id}`;
+    const isSelected = marquee.selectedIds.has(selKey);
 
     return (
       <div
         key={ch.id}
         data-selectable-card="true"
-        data-selectable-id={ch.id}
+        data-selectable-id={selKey}
         onClick={(e) => {
-          if (marquee.handleItemClick(e, ch.id)) return;
+          if (marquee.handleItemClick(e, selKey)) return;
           onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
         }}
         onContextMenu={(e) => {
@@ -1111,10 +1313,14 @@ export function PersonalListsView({
       node.episodeTotal && node.episodeTotal > 0
         ? `命中 ${node.entries.length}/${node.episodeTotal} 话`
         : `命中 ${node.entries.length} 话`;
+    const isSelected = marquee.selectedIds.has(node.key);
     return (
       <article
         key={node.key}
-        onClick={() =>
+        data-selectable-card="true"
+        data-selectable-id={node.key}
+        onClick={(e) => {
+          if (marquee.handleItemClick(e, node.key)) return;
           setOpenedFolderModal({
             kind: "list",
             folderTitle: node.folderTitle,
@@ -1122,23 +1328,44 @@ export function PersonalListsView({
             workTitle: node.workTitle,
             episodeTotal: node.episodeTotal,
             entries: node.entries,
-          })
-        }
-        className="group relative flex cursor-pointer flex-col rounded select-none"
+          });
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setFolderNodeMenu({
+            kind: "list_folder",
+            x: e.clientX,
+            y: e.clientY,
+            node,
+          });
+        }}
+        className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
+          isSelected
+            ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+            : ""
+        }`}
       >
-        <div
-          aria-hidden="true"
-          className="mx-2 h-1 rounded-t bg-surface-container-highest/80"
-        />
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
           <CoverImage
             src={coverSrc}
             alt={node.folderTitle}
             className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
           />
-          <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
-            <Folder className="h-3 w-3 text-primary" />
-          </div>
+          {marquee.selectionMode ? (
+            <div
+              className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
+                isSelected
+                  ? "border-primary bg-primary text-on-primary"
+                  : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+              }`}
+            >
+              {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
+            </div>
+          ) : (
+            <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
+              <Folder className="h-3 w-3 text-primary" />
+            </div>
+          )}
           <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
             {badgeLabel}
           </div>
@@ -1175,10 +1402,14 @@ export function PersonalListsView({
       node.episodeTotal && node.episodeTotal > 0
         ? `命中 ${node.entries.length}/${node.episodeTotal} 话`
         : `命中 ${node.entries.length} 话`;
+    const isSelected = marquee.selectedIds.has(node.key);
     return (
       <div
         key={node.key}
-        onClick={() =>
+        data-selectable-card="true"
+        data-selectable-id={node.key}
+        onClick={(e) => {
+          if (marquee.handleItemClick(e, node.key)) return;
           setOpenedFolderModal({
             kind: "list",
             folderTitle: node.folderTitle,
@@ -1186,10 +1417,34 @@ export function PersonalListsView({
             workTitle: node.workTitle,
             episodeTotal: node.episodeTotal,
             entries: node.entries,
-          })
-        }
-        className="group flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none hover:bg-surface-container-high"
+          });
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setFolderNodeMenu({
+            kind: "list_folder",
+            x: e.clientX,
+            y: e.clientY,
+            node,
+          });
+        }}
+        className={`group flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
+          isSelected
+            ? "bg-secondary-container/65"
+            : "hover:bg-surface-container-high"
+        }`}
       >
+        {marquee.selectionMode && (
+          <span
+            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+              isSelected
+                ? "border-primary bg-primary text-on-primary"
+                : "border-outline-variant"
+            }`}
+          >
+            {isSelected && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
+          </span>
+        )}
         <CoverImage
           src={coverSrc}
           alt={node.folderTitle}
@@ -1220,36 +1475,61 @@ export function PersonalListsView({
     const coverSrc = node.folderId
       ? folderCoverUrl(node.folderId)
       : chapterCoverUrl(first.id, first.cover_version);
+    const isSelected = marquee.selectedIds.has(node.key);
     return (
       <article
         key={node.key}
-        onClick={() =>
+        data-selectable-card="true"
+        data-selectable-id={node.key}
+        onClick={(e) => {
+          if (marquee.handleItemClick(e, node.key)) return;
           setOpenedFolderModal({
             kind: "chapters",
             folderTitle: node.folderTitle,
             workId: node.workId,
             workTitle: node.workTitle,
             chapters: node.chapters,
-          })
-        }
-        className="group relative flex cursor-pointer flex-col rounded select-none"
+          });
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setFolderNodeMenu({
+            kind: "chapter_folder",
+            x: e.clientX,
+            y: e.clientY,
+            node,
+          });
+        }}
+        className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
+          isSelected
+            ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+            : ""
+        }`}
       >
-        <div
-          aria-hidden="true"
-          className="mx-2 h-1 rounded-t bg-surface-container-highest/80"
-        />
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
           <CoverImage
             src={coverSrc}
             alt={node.folderTitle}
             className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
           />
-          <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
-            <Folder className="h-3 w-3 text-primary" />
-            {activeTab.kind === "good_doujin" && (
-              <Heart className="h-3 w-3 text-good-doujin" fill="currentColor" />
-            )}
-          </div>
+          {marquee.selectionMode ? (
+            <div
+              className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
+                isSelected
+                  ? "border-primary bg-primary text-on-primary"
+                  : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+              }`}
+            >
+              {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
+            </div>
+          ) : (
+            <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
+              <Folder className="h-3 w-3 text-primary" />
+              {activeTab.kind === "good_doujin" && (
+                <Heart className="h-3 w-3 text-good-doujin" fill="currentColor" />
+              )}
+            </div>
+          )}
           <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
             命中 {node.chapters.length} 话
           </div>
@@ -1282,20 +1562,48 @@ export function PersonalListsView({
     const coverSrc = node.folderId
       ? folderCoverUrl(node.folderId)
       : chapterCoverUrl(first.id, first.cover_version);
+    const isSelected = marquee.selectedIds.has(node.key);
     return (
       <div
         key={node.key}
-        onClick={() =>
+        data-selectable-card="true"
+        data-selectable-id={node.key}
+        onClick={(e) => {
+          if (marquee.handleItemClick(e, node.key)) return;
           setOpenedFolderModal({
             kind: "chapters",
             folderTitle: node.folderTitle,
             workId: node.workId,
             workTitle: node.workTitle,
             chapters: node.chapters,
-          })
-        }
-        className="flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none hover:bg-surface-container-high"
+          });
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setFolderNodeMenu({
+            kind: "chapter_folder",
+            x: e.clientX,
+            y: e.clientY,
+            node,
+          });
+        }}
+        className={`flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
+          isSelected
+            ? "bg-secondary-container/65"
+            : "hover:bg-surface-container-high"
+        }`}
       >
+        {marquee.selectionMode && (
+          <span
+            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
+              isSelected
+                ? "border-primary bg-primary text-on-primary"
+                : "border-outline-variant"
+            }`}
+          >
+            {isSelected && <Check className="h-2.5 w-2.5" strokeWidth={3} />}
+          </span>
+        )}
         <CoverImage
           src={coverSrc}
           alt={node.folderTitle}
@@ -1680,10 +1988,10 @@ export function PersonalListsView({
         </div>
       )}
 
-      {/* 清单页多选底部悬浮工具条 */}
+      {/* 清单页多选底部悬浮工具条（自动展开选中的折叠合集节点） */}
       {marquee.selectionMode && (
         <SelectionActionBar
-          selectedCount={marquee.selectedCount}
+          selectedCount={selectedExpandedIds.length}
           unitLabel={activeTab.kind === "list" ? "项" : "篇"}
           onSelectAll={marquee.selectAll}
           onInvertSelection={marquee.invertSelection}
@@ -1699,7 +2007,7 @@ export function PersonalListsView({
                       onClick: () =>
                         setMovingItemIds({
                           sourceListId: activeTab.listId,
-                          itemIds: Array.from(marquee.selectedIds),
+                          itemIds: selectedExpandedIds,
                         }),
                     },
                   ]
@@ -1712,8 +2020,8 @@ export function PersonalListsView({
                     onClick: () =>
                       setPickerTarget({
                         kind: "batch_chapters",
-                        chapterIds: Array.from(marquee.selectedIds),
-                        title: `已选 ${marquee.selectedCount} 篇`,
+                        chapterIds: selectedExpandedIds,
+                        title: `已选 ${selectedExpandedIds.length} 篇`,
                       }),
                   },
                   {
@@ -1727,7 +2035,7 @@ export function PersonalListsView({
                       />
                     ),
                     onClick: () => {
-                      const ids = Array.from(marquee.selectedIds);
+                      const ids = selectedExpandedIds;
                       const removing = activeTab.kind === "good_doujin";
                       void batchChapters({
                         chapter_ids: ids,
@@ -1756,7 +2064,7 @@ export function PersonalListsView({
                         <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />
                       ),
                     onClick: () => {
-                      const ids = Array.from(marquee.selectedIds);
+                      const ids = selectedExpandedIds;
                       const markRead = activeTab.kind !== "read_review";
                       void batchChapters({
                         chapter_ids: ids,
@@ -1783,7 +2091,7 @@ export function PersonalListsView({
                   label: "移出清单",
                   icon: <Trash2 className="h-3.5 w-3.5" />,
                   onClick: () => {
-                    const ids = Array.from(marquee.selectedIds);
+                    const ids = selectedExpandedIds;
                     void removePersonalListItems(ids)
                       .then(() => {
                         marquee.clearSelection();
@@ -2194,6 +2502,20 @@ export function PersonalListsView({
           header={chapterMenu.chapter.display_title}
           entries={buildChapterMenu(chapterMenu.chapter)}
           onClose={() => setChapterMenu(null)}
+        />
+      )}
+
+      {folderNodeMenu && (
+        <ContextMenu
+          x={folderNodeMenu.x}
+          y={folderNodeMenu.y}
+          header={folderNodeMenu.node.folderTitle}
+          entries={
+            folderNodeMenu.kind === "list_folder"
+              ? buildListFolderMenu(folderNodeMenu.node)
+              : buildChapterFolderMenu(folderNodeMenu.node)
+          }
+          onClose={() => setFolderNodeMenu(null)}
         />
       )}
     </div>

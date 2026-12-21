@@ -502,7 +502,7 @@ export function App() {
     const findCoverDropTarget = (pos?: { x: number; y: number }) => {
       const hit = findHit(
         pos,
-        "[data-cover-drop-work], [data-cover-drop-chapter]",
+        "[data-cover-drop-work], [data-cover-drop-chapter], [data-cover-drop-folder]",
       );
       if (!hit) return null;
       if (hit.dataset.coverDropWork) {
@@ -512,6 +512,12 @@ export function App() {
         return {
           kind: "chapter" as const,
           id: Number(hit.dataset.coverDropChapter),
+        };
+      }
+      if (hit.dataset.coverDropFolder) {
+        return {
+          kind: "folder" as const,
+          id: Number(hit.dataset.coverDropFolder),
         };
       }
       return null;
