@@ -405,7 +405,7 @@ export function WorkDetailView({
       const next = !ch.is_good_doujin;
       void setChapterGoodDoujin(cid, next)
         .then(() => {
-          onNotify(next ? "已加入好本子" : "已移出好本子");
+          onNotify(next ? "已加入珍藏" : "已移出珍藏");
           void load();
         })
         .catch(() => {});
@@ -704,7 +704,7 @@ export function WorkDetailView({
           onClick={onBack}
           className="cursor-pointer rounded-full bg-surface-container-high px-4 py-1.5 text-xs text-on-surface"
         >
-          返回本库
+          返回藏库
         </button>
       </div>
     );
@@ -882,13 +882,13 @@ export function WorkDetailView({
       {
         type: "item",
         id: "good_doujin",
-        label: ch.is_good_doujin ? "移出好本子" : "标为好本子",
+        label: ch.is_good_doujin ? "移出珍藏" : "标为珍藏",
         icon: Heart,
         iconClassName: ch.is_good_doujin ? "text-good-doujin" : undefined,
         onSelect: () => {
           void setChapterGoodDoujin(ch.id, !ch.is_good_doujin)
             .then(() => {
-              onNotify(ch.is_good_doujin ? "已移出好本子" : "已加入好本子");
+              onNotify(ch.is_good_doujin ? "已移出珍藏" : "已加入珍藏");
               void load();
             })
             .catch(() => {});
@@ -1008,7 +1008,7 @@ export function WorkDetailView({
           className="flex cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface"
         >
           <ArrowLeft className="h-4 w-4" />
-          返回本库
+          返回藏库
         </button>
 
         <div className="flex items-center gap-1.5">
@@ -1175,7 +1175,7 @@ export function WorkDetailView({
                           className="h-3 w-3 text-good-doujin"
                           fill="currentColor"
                         />
-                        好本子
+                        珍藏
                       </button>
                       {allPersonalLists.map((pl) => {
                         const active =
@@ -1558,7 +1558,7 @@ export function WorkDetailView({
                         onClick={() =>
                           onRandomPick({ pool: "in_work", work_id: work.id })
                         }
-                        title="在本合集内随机抽取一篇开看"
+                        title="在本合集内随机打开一篇"
                         className="flex h-8 min-w-0 cursor-pointer items-center justify-center gap-1 whitespace-nowrap rounded-xl bg-surface-container-high px-2 text-xs font-medium text-on-surface transition-colors hover:bg-surface-container-highest"
                       >
                         <DiceIcon className="h-3.5 w-3.5 shrink-0" />
@@ -1736,7 +1736,7 @@ export function WorkDetailView({
                                 fill={ch.is_good_doujin ? "none" : "currentColor"}
                               />
                               <span className="text-[10px]">
-                                {ch.is_good_doujin ? "移出" : "好本子"}
+                                {ch.is_good_doujin ? "移出" : "珍藏"}
                               </span>
                             </span>
                           )}
@@ -1933,7 +1933,7 @@ export function WorkDetailView({
                               className="h-4 w-4"
                               fill={ch.is_good_doujin ? "none" : "currentColor"}
                             />
-                            {ch.is_good_doujin ? "移出好本子" : "加入好本子"}
+                            {ch.is_good_doujin ? "移出珍藏" : "加入珍藏"}
                           </span>
                         )}
                       </div>
@@ -2030,7 +2030,7 @@ export function WorkDetailView({
                               .catch(() => {});
                           }}
                           title={
-                            ch.is_good_doujin ? "移出好本子" : "标为好本子"
+                            ch.is_good_doujin ? "移出珍藏" : "标为珍藏"
                           }
                           className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-full ${
                             ch.is_good_doujin
@@ -2171,7 +2171,7 @@ export function WorkDetailView({
           actions={[
             {
               id: "good_doujin",
-              label: allSelectedGoodDoujin ? "移出好本子" : "好本子",
+              label: allSelectedGoodDoujin ? "移出珍藏" : "珍藏",
               tone: "good_doujin",
               icon: (
                 <Heart
@@ -2189,8 +2189,8 @@ export function WorkDetailView({
                   .then(() => {
                     onNotify(
                       allSelectedGoodDoujin
-                        ? `已将 ${ids.length} 篇移出好本子`
-                        : `已将 ${ids.length} 篇加入好本子`,
+                        ? `已将 ${ids.length} 篇移出珍藏`
+                        : `已将 ${ids.length} 篇加入珍藏`,
                     );
                     marquee.clearSelection();
                     void load();

@@ -49,7 +49,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   },
   {
     action: "randomGoodDoujin",
-    label: "好本子随机池",
+    label: "珍藏随机池",
     scope: "global",
     defaultKeys: ["X", "/"],
   },
@@ -68,7 +68,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   },
   {
     action: "toggleGoodDoujin",
-    label: "标为/移出好本子",
+    label: "标为/移出珍藏",
     scope: "reader",
     defaultKeys: ["B"],
   },

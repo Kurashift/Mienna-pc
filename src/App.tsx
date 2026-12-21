@@ -761,7 +761,7 @@ export function App() {
           randomScope: readerScope,
         });
         if (picked.cooldown_reset) {
-          showNotice("本池冷却已自动重置");
+          showNotice("本轮已抽完，重新随机");
         }
       } catch (err) {
         showNotice(err instanceof Error ? err.message : "没有可抽取的作品");
@@ -809,12 +809,12 @@ export function App() {
         if (picked.cooldown_reset) {
           showNotice(
             pool === "good_doujin"
-              ? "好本子随机池已开启新一轮"
-              : "本池冷却已自动重置",
+              ? "珍藏已抽完，重新随机"
+              : "本轮已抽完，重新随机",
           );
         }
       } catch (err) {
-        showNotice(err instanceof Error ? err.message : "没有更多候选本子");
+        showNotice(err instanceof Error ? err.message : "没有更多可抽取的作品");
       }
     },
     [buildActiveShelfRandomScope, shelfFilter.selectedRootId, showNotice],

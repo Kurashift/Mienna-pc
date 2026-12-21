@@ -186,7 +186,7 @@ export function HistoryView({
       {
         type: "item",
         id: "good_doujin",
-        label: ch.is_good_doujin ? "移出好本子" : "标为好本子",
+        label: ch.is_good_doujin ? "移出珍藏" : "标为珍藏",
         icon: Heart,
         iconClassName: ch.is_good_doujin ? "text-good-doujin" : undefined,
         onSelect: () => {

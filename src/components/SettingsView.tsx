@@ -116,7 +116,7 @@ const SETTINGS_CATEGORIES: Array<{
   label: string;
   icon: ComponentType<{ className?: string }>;
 }> = [
-  { id: "library", label: "本库", icon: LocalFolderIcon },
+  { id: "library", label: "藏库", icon: LocalFolderIcon },
   { id: "appearance", label: "外观", icon: Palette },
   { id: "general", label: "常规", icon: Sliders },
   { id: "data", label: "数据与存储", icon: HardDrive },
@@ -423,12 +423,12 @@ export function SettingsView({
       {/* 右侧专注内容区 */}
       <main className="min-h-0 flex-1 overflow-y-auto px-8 py-6">
         <div className="mx-auto w-full max-w-2xl">
-          {/* 1. 本库 */}
+          {/* 1. 藏库 */}
           {category === "library" && (
             <div className="flex flex-col gap-5">
               <div className="flex items-center justify-between gap-3">
                 <h2 className="text-base font-semibold text-on-surface">
-                  本库
+                  藏库
                 </h2>
                 {isTauri() && (
                   <button
@@ -472,7 +472,7 @@ export function SettingsView({
 
                 {roots.length === 0 ? (
                   <div className="py-8 text-center text-xs text-on-surface-variant">
-                    尚未添加本库目录
+                    尚未添加藏库目录
                   </div>
                 ) : (
                   <div className="flex flex-col divide-y divide-outline-variant/40">

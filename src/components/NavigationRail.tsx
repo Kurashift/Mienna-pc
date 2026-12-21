@@ -31,7 +31,7 @@ const NAV_ITEMS: Array<{
   label: string;
   icon: ComponentType<{ className?: string; strokeWidth?: number }>;
 }> = [
-  { id: "library", label: "本库", icon: LocalFolderIcon },
+  { id: "library", label: "藏库", icon: LocalFolderIcon },
   { id: "lists", label: "清单", icon: List },
   { id: "history", label: "历史", icon: History },
   { id: "settings", label: "设置", icon: Settings },

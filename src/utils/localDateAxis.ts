@@ -66,7 +66,7 @@ export function dateAxisShortLabel(axis: DateSortKey): string {
     case "flagged_at":
       return "标记";
     case "good_doujin_at":
-      return "好本";
+      return "珍藏";
   }
 }
 
@@ -81,7 +81,7 @@ export function dateAxisFullLabel(axis: DateSortKey): string {
     case "flagged_at":
       return "标记时间";
     case "good_doujin_at":
-      return "好本时间";
+      return "珍藏时间";
   }
 }
 

@@ -1374,7 +1374,7 @@ export function chapterPageUrl(
 // Tauri 原生桌面操作
 // ============================================================
 
-export async function pickFolderDialog(title = "选择漫画 / 本子书库目录"): Promise<string | null> {
+export async function pickFolderDialog(title = "选择藏库目录"): Promise<string | null> {
   if (!isTauri()) return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
   const selected = await open({

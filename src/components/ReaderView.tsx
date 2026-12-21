@@ -810,7 +810,7 @@ export function ReaderView({
       setWorkChapters((prev) =>
         prev.map((c) => (c.id === updated.id ? updated : c)),
       );
-      showToast(next ? "已加入好本子" : "已移出好本子");
+      showToast(next ? "已加入珍藏" : "已移出珍藏");
     } catch {
       setIsGoodDoujin(!next);
     }
@@ -1332,7 +1332,7 @@ export function ReaderView({
             type="button"
             disabled={!payload}
             onClick={() => void handleToggleGoodDoujin()}
-            title={`${isGoodDoujin ? "移出好本子" : "标为好本子"} (${formatShortcutLabel(shortcuts.toggleGoodDoujin)})`}
+            title={`${isGoodDoujin ? "移出珍藏" : "标为珍藏"} (${formatShortcutLabel(shortcuts.toggleGoodDoujin)})`}
             className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
               !payload
                 ? "cursor-default text-on-surface-variant/30"
@@ -1412,7 +1412,7 @@ export function ReaderView({
             type="button"
             disabled={!payload}
             onClick={() => handleTriggerRandom("good_doujin")}
-            title={`好本子随机 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
+            title={`珍藏随机 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
             className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
               payload
                 ? "cursor-pointer text-good-doujin/90 hover:bg-surface-container-high hover:text-good-doujin"

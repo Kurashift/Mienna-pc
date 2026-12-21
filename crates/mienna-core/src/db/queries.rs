@@ -3514,7 +3514,7 @@ pub fn pick_random_chapter(
 
     if candidates.is_empty() {
         let msg = if effective_pool == RandomPoolKind::GoodDoujin {
-            "还没有标记「好本子」，请先给喜欢的篇目点亮红心"
+            "还没有标记「珍藏」，请先给喜欢的篇目点亮红心"
         } else {
             "当前筛选池内没有可随机抽取的其他作品或篇目"
         };
@@ -3574,7 +3574,7 @@ pub fn pick_random_chapter(
         });
         if by_work.is_empty() {
             return Err(CoreError::NotFound(
-                "好本子池内没有可抽取的其他篇目".to_string(),
+                "珍藏池内没有可抽取的其他篇目".to_string(),
             ));
         }
     }

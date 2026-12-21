@@ -533,7 +533,7 @@ export function PersonalListsView({
     {
       type: "item",
       id: "good_doujin",
-      label: ch.is_good_doujin ? "移出好本子" : "标为好本子",
+      label: ch.is_good_doujin ? "移出珍藏" : "标为珍藏",
       icon: Heart,
       iconClassName: ch.is_good_doujin ? "text-good-doujin" : undefined,
       onSelect: () => {
@@ -1011,7 +1011,7 @@ export function PersonalListsView({
               className="h-3.5 w-3.5 text-good-doujin"
               fill="currentColor"
             />
-            <span>好本子</span>
+            <span>珍藏</span>
           </button>
 
           <button
@@ -1166,11 +1166,11 @@ export function PersonalListsView({
               <button
                 type="button"
                 onClick={() => onRandomPick({ pool: "good_doujin" })}
-                title="从好本子随机池开看"
+                title="从珍藏中随机打开"
                 className="flex h-7 cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3 text-xs font-medium text-good-doujin transition-colors hover:bg-surface-container-highest"
               >
                 <DiceHeartIcon className="h-4 w-4" />
-                <span>随机好本子</span>
+                <span>随机珍藏</span>
               </button>
             )}
 
@@ -1272,7 +1272,7 @@ export function PersonalListsView({
         ) : sortedChapterItems.length === 0 ? (
           <div className="flex h-64 items-center justify-center text-xs text-on-surface-variant">
             {activeTab.kind === "good_doujin"
-              ? "还没有好本子"
+              ? "还没有珍藏"
               : "暂无已读完记录"}
           </div>
         ) : groupedChapterItems ? (
@@ -1364,7 +1364,7 @@ export function PersonalListsView({
                   },
                   {
                     id: "toggle_good",
-                    label: activeTab.kind === "good_doujin" ? "移出好本子" : "标为好本子",
+                    label: activeTab.kind === "good_doujin" ? "移出珍藏" : "标为珍藏",
                     tone: "good_doujin",
                     icon: (
                       <Heart
@@ -1384,8 +1384,8 @@ export function PersonalListsView({
                           marquee.clearSelection();
                           onNotify(
                             removing
-                              ? `已将 ${ids.length} 篇移出好本子`
-                              : `已将 ${ids.length} 篇加入好本子`,
+                              ? `已将 ${ids.length} 篇移出珍藏`
+                              : `已将 ${ids.length} 篇加入珍藏`,
                           );
                           void loadContent();
                         })
