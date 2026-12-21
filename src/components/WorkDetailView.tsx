@@ -3009,16 +3009,8 @@ export function WorkDetailView({
             <div className="absolute inset-0 bg-gradient-to-b from-background/45 via-background/82 to-background" />
           </div>
 
-          <div
-            className={`relative z-10 flex flex-col lg:min-h-0 lg:flex-1 ${
-              activeFolder ? "gap-3 p-4" : "gap-4 p-5"
-            }`}
-          >
-            <div
-              className={`flex shrink-0 flex-col sm:max-lg:flex-row lg:flex-col ${
-                activeFolder ? "gap-3" : "gap-4"
-              }`}
-            >
+          <div className="relative z-10 flex flex-col gap-4 p-5 lg:min-h-0 lg:flex-1">
+            <div className="flex shrink-0 flex-col gap-4 sm:max-lg:flex-row lg:flex-col">
               {/* 主封面（支持悬停更换/还原 + 拖入本地图片或直接拖拽右侧篇目卡片到此平替主封面） */}
               <div
                 data-cover-drop-work={work.id}
@@ -3030,9 +3022,7 @@ export function WorkDetailView({
                 onDrop={(e) =>
                   handleHtmlCoverDrop(e, { kind: "work", id: work.id })
                 }
-                className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl shadow-lg ring-1 ring-outline-variant/30 transition-all lg:mx-auto lg:w-full ${
-                  activeFolder ? "lg:max-w-[184px]" : "lg:max-w-[204px]"
-                } ${
+                className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl shadow-lg ring-1 ring-outline-variant/30 transition-all lg:mx-auto lg:w-full lg:max-w-[204px] ${
                   isWorkCoverHover
                     ? "scale-[1.02] ring-2 ring-primary ring-offset-2 ring-offset-background"
                     : isChapterDragging
@@ -3287,9 +3277,9 @@ export function WorkDetailView({
               </div>
             </div>
 
-            {/* 钻入合集时在左侧栏下方展示缩小一档的合集封面卡（体现父子层次、随余高自适应零滚动条） */}
+            {/* 钻入合集时在左侧栏下方展示紧凑横向子合集信息卡（纯净无角标封面 + 完整合集名 + 进度；整卡支持拖放分话/图片换封面） */}
             {activeFolder && (
-              <div className="flex min-h-0 flex-1 flex-col items-center justify-center border-t border-outline-variant/35 pt-3">
+              <div className="mt-auto pt-2">
                 <div
                   data-cover-drop-folder={activeFolder.id}
                   data-cover-drop-folder-panel={activeFolder.id}
@@ -3304,31 +3294,106 @@ export function WorkDetailView({
                       id: activeFolder.id,
                     })
                   }
-                  className={`group relative aspect-[2/3] w-28 shrink-0 overflow-hidden rounded-lg shadow-md ring-1 ring-outline-variant/35 transition-all lg:h-full lg:max-h-[196px] lg:w-auto lg:max-w-[132px] ${
+                  className={`group relative flex items-stretch gap-3 rounded-2xl border bg-surface-container-low/85 p-2.5 transition-all ${
                     isActiveFolderCoverHover
-                      ? "scale-[1.03] ring-2 ring-primary ring-offset-2 ring-offset-background"
+                      ? "scale-[1.01] border-primary bg-primary/8 ring-2 ring-primary/70"
                       : isChapterDragging
-                        ? "ring-2 ring-primary/55 ring-offset-2 ring-offset-background"
-                        : ""
+                        ? "border-primary/60 ring-1 ring-primary/45"
+                        : "border-outline-variant/35 hover:border-outline-variant/60"
                   }`}
                 >
-                  <CoverImage
-                    src={folderCoverUrl(
-                      activeFolder.id,
-                      activeFolder.cover_version,
+                  {/* 左侧纯净 2:3 子封面（无多余文字角标遮挡） */}
+                  <div className="relative aspect-[2/3] w-[76px] shrink-0 overflow-hidden rounded-lg bg-surface-container shadow-sm ring-1 ring-outline-variant/25">
+                    <CoverImage
+                      src={folderCoverUrl(
+                        activeFolder.id,
+                        activeFolder.cover_version,
+                      )}
+                      alt={activeFolder.display_title}
+                      eager
+                      className="h-full w-full"
+                    />
+
+                    {!isActiveFolderCoverHover && !isChapterDragging && (
+                      <div className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-0.5 bg-cover-badge-bg/90 px-1 py-1 opacity-0 backdrop-blur-xs transition-opacity group-hover:opacity-100">
+                        <button
+                          type="button"
+                          onClick={() => folderCoverInputRef.current?.click()}
+                          title="更换合集封面"
+                          className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-cover-badge-fg hover:bg-surface-container-high/45"
+                        >
+                          <ImageIcon className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void resetFolderCover(activeFolder.id)
+                              .then(() => {
+                                onNotify("已还原合集默认封面");
+                                void load();
+                              })
+                              .catch(() => {});
+                          }}
+                          title="还原合集默认封面"
+                          className="flex h-5 w-5 cursor-pointer items-center justify-center rounded text-cover-badge-fg/80 hover:bg-surface-container-high/45 hover:text-cover-badge-fg"
+                        >
+                          <RotateCcw className="h-3 w-3" />
+                        </button>
+                      </div>
                     )}
-                    alt={activeFolder.display_title}
-                    eager
-                    className="h-full w-full"
-                  />
+                  </div>
 
-                  <span className="pointer-events-none absolute top-1.5 left-1.5 rounded bg-cover-badge-bg/90 px-1.5 py-0.5 text-[10px] font-medium text-cover-badge-fg">
-                    合集封面
-                  </span>
+                  {/* 右侧合集完整标题 + 阅读进度 */}
+                  <div className="flex min-w-0 flex-1 flex-col justify-between py-0.5">
+                    <h2
+                      title={activeFolder.display_title}
+                      className="line-clamp-3 break-words text-xs leading-snug font-medium text-on-surface select-text"
+                    >
+                      {activeFolder.display_title}
+                    </h2>
 
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-on-surface-variant">
+                        <span className="font-mono">
+                          {activeFolder.read_episode_count} /{" "}
+                          {activeFolder.episode_count} 话已读
+                        </span>
+                        {activeFolder.good_doujin_count > 0 && (
+                          <span className="flex items-center gap-0.5 font-mono text-good-doujin">
+                            <Heart className="h-2.5 w-2.5" fill="currentColor" />
+                            {activeFolder.good_doujin_count}
+                          </span>
+                        )}
+                      </div>
+                      <div className="h-1 w-full overflow-hidden rounded-full bg-surface-container-highest">
+                        <div
+                          className={`h-full rounded-full transition-all ${
+                            activeFolder.episode_count > 0 &&
+                            activeFolder.read_episode_count >=
+                              activeFolder.episode_count
+                              ? "bg-tertiary"
+                              : "bg-primary"
+                          }`}
+                          style={{
+                            width: `${
+                              activeFolder.episode_count > 0
+                                ? Math.round(
+                                    (activeFolder.read_episode_count /
+                                      activeFolder.episode_count) *
+                                      100,
+                                  )
+                                : 0
+                            }%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 拖放分话/本地图片时的整卡提示遮罩 */}
                   {isActiveFolderCoverHover ? (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-surface-container-lowest/82 px-3 text-center text-xs font-semibold text-primary backdrop-blur-xs">
-                      <ImageIcon className="h-5 w-5" />
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-1.5 rounded-2xl bg-surface-container-lowest/85 text-xs font-semibold text-primary backdrop-blur-xs">
+                      <ImageIcon className="h-4 w-4" />
                       <span>
                         {isChapterHoveringFolderCover
                           ? "松手设为合集封面"
@@ -3336,37 +3401,11 @@ export function WorkDetailView({
                       </span>
                     </div>
                   ) : isChapterDragging ? (
-                    <div className="pointer-events-none absolute inset-x-2 bottom-2 flex items-center justify-center gap-1 rounded-lg bg-cover-badge-bg/92 px-2 py-1.5 text-[11px] font-medium text-primary backdrop-blur-xs">
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-1.5 rounded-2xl bg-surface-container-lowest/72 text-[11px] font-medium text-primary backdrop-blur-[1px]">
                       <ImageIcon className="h-3.5 w-3.5 shrink-0" />
                       <span>拖到此处设为合集封面</span>
                     </div>
-                  ) : (
-                    <div className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1 bg-cover-badge-bg/90 px-1.5 py-1.5 opacity-0 backdrop-blur-xs transition-opacity group-hover:opacity-100">
-                      <button
-                        type="button"
-                        onClick={() => folderCoverInputRef.current?.click()}
-                        className="flex cursor-pointer items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-cover-badge-fg hover:bg-surface-container-high/40"
-                      >
-                        <ImageIcon className="h-3 w-3" />
-                        换封面
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void resetFolderCover(activeFolder.id)
-                            .then(() => {
-                              onNotify("已还原合集默认封面");
-                              void load();
-                            })
-                            .catch(() => {});
-                        }}
-                        title="还原合集默认封面"
-                        className="flex cursor-pointer items-center justify-center rounded p-1 text-cover-badge-fg/80 hover:bg-surface-container-high/40 hover:text-cover-badge-fg"
-                      >
-                        <RotateCcw className="h-3 w-3" />
-                      </button>
-                    </div>
-                  )}
+                  ) : null}
                 </div>
               </div>
             )}

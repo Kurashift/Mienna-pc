@@ -46,23 +46,27 @@
 
 @keyframes mienna-locate-pulse {
   0% {
+    background-color: color-mix(in srgb, var(--md-secondary) 22%, transparent);
     box-shadow:
-      0 0 0 0 color-mix(in srgb, var(--md-secondary) 85%, transparent),
+      0 0 0 0 color-mix(in srgb, var(--md-secondary) 90%, transparent),
       0 0 0 3px var(--md-secondary);
   }
-  45% {
+  40% {
+    background-color: color-mix(in srgb, var(--md-secondary) 8%, transparent);
     box-shadow:
-      0 0 0 10px color-mix(in srgb, var(--md-secondary) 0%, transparent),
+      0 0 0 12px color-mix(in srgb, var(--md-secondary) 0%, transparent),
       0 0 0 3px var(--md-secondary);
   }
-  70% {
+  68% {
+    background-color: color-mix(in srgb, var(--md-secondary) 16%, transparent);
     box-shadow:
-      0 0 0 0 color-mix(in srgb, var(--md-secondary) 60%, transparent),
+      0 0 0 0 color-mix(in srgb, var(--md-secondary) 70%, transparent),
       0 0 0 2.5px var(--md-secondary);
   }
   100% {
+    background-color: transparent;
     box-shadow:
-      0 0 0 8px color-mix(in srgb, var(--md-secondary) 0%, transparent),
+      0 0 0 10px color-mix(in srgb, var(--md-secondary) 0%, transparent),
       0 0 0 0 color-mix(in srgb, var(--md-secondary) 0%, transparent);
   }
 }

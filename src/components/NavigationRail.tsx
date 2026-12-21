@@ -80,7 +80,7 @@ export function NavigationRail({
             const itemTitle = isResume
               ? "快速回到该作者上次读到的篇目与页码（返回藏库：点左上角 ← / 鼠标侧键 / Esc）"
               : isLocate
-                ? "再次点击：滚到并高亮上次访问的作品"
+                ? "点击定位并高亮上次访问的作品；再点一次直接进入"
                 : label;
 
             return (
@@ -119,7 +119,6 @@ export function NavigationRail({
                         className="absolute h-[17px] w-[17px] scale-75 opacity-0 transition-all duration-200 group-hover:scale-105 group-hover:opacity-100"
                         strokeWidth={2.2}
                       />
-                      <span className="absolute top-1.5 right-3 h-1.5 w-1.5 rounded-full bg-secondary transition-opacity duration-200 group-hover:opacity-0" />
                     </>
                   ) : (
                     <Icon

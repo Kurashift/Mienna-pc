@@ -373,11 +373,14 @@ export function LibraryView({
   const [latestOpenedWorkId, setLatestOpenedWorkId] = useState<number | null>(
     null,
   );
-  const [highlightedWorkId, setHighlightedWorkId] = useState<number | null>(
-    null,
-  );
+  const [locateHighlight, setLocateHighlight] = useState<{
+    workId: number;
+    seq: number;
+  } | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
   const lastHandledLocateTokenRef = useRef<number>(0);
+  const lastLocatedRef = useRef<{ workId: number; at: number } | null>(null);
+  const locateSeqRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
@@ -423,21 +426,52 @@ export function LibraryView({
     const targetEl = container?.querySelector<HTMLElement>(
       `[data-selectable-id="${preferredId}"]`,
     );
-    if (targetEl) {
-      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+
+    if (container && targetEl) {
+      const cRect = container.getBoundingClientRect();
+      const tRect = targetEl.getBoundingClientRect();
+      const inView =
+        tRect.top >= cRect.top - 24 && tRect.bottom <= cRect.bottom + 24;
+
+      // 两段式联动：第 1 下定位高亮，若目标已在视口内且刚定位过（5 秒内），第 2 下直接打开该作品
+      const prevLoc = lastLocatedRef.current;
+      if (
+        inView &&
+        prevLoc &&
+        prevLoc.workId === preferredId &&
+        Date.now() - prevLoc.at <= 5000
+      ) {
+        lastLocatedRef.current = null;
+        setLocateHighlight(null);
+        onOpenWork(preferredId, markMode !== "none" ? markMode : undefined);
+        return;
+      }
+
+      const targetCenterInContent =
+        tRect.top - cRect.top + container.scrollTop + tRect.height / 2;
+      const desiredTop = Math.max(
+        0,
+        targetCenterInContent - container.clientHeight / 2,
+      );
+      const distance = Math.abs(desiredTop - container.scrollTop);
+      // 跨度大时瞬移落位避免眼花缭乱；同屏近距离才柔和轻滑
+      container.scrollTo({
+        top: desiredTop,
+        behavior: distance > container.clientHeight * 0.9 ? "instant" : "smooth",
+      });
     }
-    setHighlightedWorkId(null);
-    window.requestAnimationFrame(() => {
-      setHighlightedWorkId(preferredId);
-    });
+
+    lastLocatedRef.current = { workId: preferredId, at: Date.now() };
+    const nextSeq = ++locateSeqRef.current;
+    setLocateHighlight({ workId: preferredId, seq: nextSeq });
     if (highlightTimerRef.current !== null) {
       window.clearTimeout(highlightTimerRef.current);
     }
     highlightTimerRef.current = window.setTimeout(() => {
-      setHighlightedWorkId(null);
+      setLocateHighlight((curr) => (curr?.seq === nextSeq ? null : curr));
       highlightTimerRef.current = null;
     }, 1650);
-  }, [locateWorkSignal, works, latestOpenedWorkId, onNotify]);
+  }, [locateWorkSignal, works, latestOpenedWorkId, markMode, onNotify, onOpenWork]);
   const [loading, setLoading] = useState(false);
   const fetchSeqRef = useRef(0);
 
@@ -1662,7 +1696,10 @@ export function LibraryView({
               <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/35 overflow-hidden rounded-xl border border-outline-variant/45 bg-surface-container-low">
                 {items.map((work, idx) => {
                   const isLatestOpened = work.id === latestOpenedWorkId;
-                  const isLocatedHighlight = work.id === highlightedWorkId;
+                  const locatedSeq =
+                    locateHighlight?.workId === work.id
+                      ? locateHighlight.seq
+                      : null;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
                   const navIdx = navIndexMap.get(work.id) ?? idx;
@@ -1687,14 +1724,21 @@ export function LibraryView({
                         e.preventDefault();
                         setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
-                      className={`group flex min-h-[68px] shrink-0 cursor-pointer items-center gap-3.5 px-4 py-2 transition-colors select-none ${
+                      className={`group relative flex min-h-[68px] shrink-0 cursor-pointer items-center gap-3.5 px-4 py-2 transition-colors select-none ${
                         isSelected
                           ? SELECTED_LIST_ROW_CLASS
                           : isKbFocused
                             ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
                             : "hover:bg-surface-container-high"
-                      } ${isLocatedHighlight ? "animate-locate-pulse rounded" : ""}`}
+                      }`}
                     >
+                      {locatedSeq !== null && (
+                        <span
+                          key={locatedSeq}
+                          aria-hidden="true"
+                          className="animate-locate-pulse pointer-events-none absolute inset-0 z-20 rounded"
+                        />
+                      )}
                       {marquee.selectionMode && (
                         <span
                           className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
@@ -1813,7 +1857,10 @@ export function LibraryView({
               <div className="grid shrink-0 gap-3" style={gridStyle}>
                 {items.map((work, idx) => {
                   const isLatestOpened = work.id === latestOpenedWorkId;
-                  const isLocatedHighlight = work.id === highlightedWorkId;
+                  const locatedSeq =
+                    locateHighlight?.workId === work.id
+                      ? locateHighlight.seq
+                      : null;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
                   const navIdx = navIndexMap.get(work.id) ?? idx;
@@ -1832,14 +1879,21 @@ export function LibraryView({
                         e.preventDefault();
                         setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
-                      className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
+                      className={`group relative flex cursor-pointer flex-col rounded transition-transform duration-200 select-none ${
                         isSelected
                           ? SELECTED_GRID_CARD_CLASS
                           : isKbFocused
                             ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
                             : ""
-                      } ${isLocatedHighlight ? "animate-locate-pulse" : ""}`}
+                      } ${locatedSeq !== null ? "z-10 scale-[1.025]" : ""}`}
                     >
+                      {locatedSeq !== null && (
+                        <span
+                          key={locatedSeq}
+                          aria-hidden="true"
+                          className="animate-locate-pulse pointer-events-none absolute -inset-1 z-20 rounded-md"
+                        />
+                      )}
                       <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
                         <CoverImage
                           src={workCoverUrl(work.id, work.cover_version)}
