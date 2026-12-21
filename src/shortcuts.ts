@@ -121,7 +121,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   },
   {
     action: "toggleGoodDoujin",
-    label: "珍藏",
+    label: "加入珍藏",
     scope: "reader",
     group: "random",
     defaultKeys: ["R", "'"],
