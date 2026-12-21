@@ -378,6 +378,7 @@ export function LibraryView({
     seq: number;
   } | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
+  const locateScrollRafRef = useRef<number | null>(null);
   const lastHandledLocateTokenRef = useRef<number>(0);
   const lastLocatedRef = useRef<{ workId: number; at: number } | null>(null);
   const locateSeqRef = useRef<number>(0);
@@ -386,6 +387,9 @@ export function LibraryView({
     return () => {
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
+      }
+      if (locateScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(locateScrollRafRef.current);
       }
     };
   }, []);
@@ -426,6 +430,7 @@ export function LibraryView({
     const targetEl = container?.querySelector<HTMLElement>(
       `[data-selectable-id="${preferredId}"]`,
     );
+    let didGlide = false;
 
     if (container && targetEl) {
       const cRect = container.getBoundingClientRect();
@@ -449,28 +454,69 @@ export function LibraryView({
 
       const targetCenterInContent =
         tRect.top - cRect.top + container.scrollTop + tRect.height / 2;
+      const maxScrollTop = Math.max(
+        0,
+        container.scrollHeight - container.clientHeight,
+      );
       const desiredTop = Math.max(
         0,
-        targetCenterInContent - container.clientHeight / 2,
+        Math.min(maxScrollTop, targetCenterInContent - container.clientHeight / 2),
       );
-      const distance = Math.abs(desiredTop - container.scrollTop);
-      // 跨度大时瞬移落位避免眼花缭乱；同屏近距离才柔和轻滑
-      container.scrollTo({
-        top: desiredTop,
-        behavior: distance > container.clientHeight * 0.9 ? "instant" : "smooth",
-      });
+      const rawDelta = desiredTop - container.scrollTop;
+      const absDelta = Math.abs(rawDelta);
+
+      if (locateScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(locateScrollRafRef.current);
+        locateScrollRafRef.current = null;
+      }
+
+      if (absDelta > 2) {
+        didGlide = true;
+        // 保留明确上下方向感的同时限制最大滑行跨度（约 0.85 屏），既不眼花缭乱也不突兀瞬移
+        const maxGlide = Math.max(360, Math.min(container.clientHeight * 0.85, 680));
+        const startTop =
+          absDelta > maxGlide
+            ? desiredTop - Math.sign(rawDelta) * maxGlide
+            : container.scrollTop;
+        if (absDelta > maxGlide) {
+          container.scrollTop = startTop;
+        }
+        const glideDelta = desiredTop - startTop;
+        const duration = Math.round(
+          240 + Math.min(1, Math.abs(glideDelta) / maxGlide) * 140,
+        );
+        const startTime = performance.now();
+        const step = (now: number) => {
+          const t = Math.min(1, (now - startTime) / duration);
+          const eased = 1 - Math.pow(1 - t, 3);
+          container.scrollTop = startTop + glideDelta * eased;
+          if (t < 1) {
+            locateScrollRafRef.current = window.requestAnimationFrame(step);
+          } else {
+            locateScrollRafRef.current = null;
+          }
+        };
+        locateScrollRafRef.current = window.requestAnimationFrame(step);
+      }
     }
 
     lastLocatedRef.current = { workId: preferredId, at: Date.now() };
     const nextSeq = ++locateSeqRef.current;
-    setLocateHighlight({ workId: preferredId, seq: nextSeq });
     if (highlightTimerRef.current !== null) {
       window.clearTimeout(highlightTimerRef.current);
     }
-    highlightTimerRef.current = window.setTimeout(() => {
-      setLocateHighlight((curr) => (curr?.seq === nextSeq ? null : curr));
-      highlightTimerRef.current = null;
-    }, 1650);
+    const triggerHighlight = () => {
+      setLocateHighlight({ workId: preferredId, seq: nextSeq });
+      highlightTimerRef.current = window.setTimeout(() => {
+        setLocateHighlight((curr) => (curr?.seq === nextSeq ? null : curr));
+        highlightTimerRef.current = null;
+      }, 1650);
+    };
+    if (didGlide) {
+      highlightTimerRef.current = window.setTimeout(triggerHighlight, 180);
+    } else {
+      triggerHighlight();
+    }
   }, [locateWorkSignal, works, latestOpenedWorkId, markMode, onNotify, onOpenWork]);
   const [loading, setLoading] = useState(false);
   const fetchSeqRef = useRef(0);
