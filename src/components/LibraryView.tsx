@@ -644,7 +644,7 @@ export function LibraryView({
       {
         type: "item",
         id: "play",
-        label: work.last_opened_at ? "继续阅读" : "直接开看",
+        label: work.last_opened_at ? "继续阅读" : "开始阅读",
         icon: Play,
         onSelect: () =>
           onOpenReader(
@@ -747,10 +747,10 @@ export function LibraryView({
         </div>
         <div className="text-center">
           <p className="text-base font-medium text-on-surface">
-            本库还没有作品
+            藏库还没有作品
           </p>
           <p className="mt-1 text-xs text-on-surface-variant">
-            选择存放漫画或 Mihon Local 本子的目录即可秒建索引
+            选择存放漫画或 Mihon Local 资源的目录即可秒建索引
           </p>
         </div>
         <button
@@ -759,7 +759,7 @@ export function LibraryView({
           className="flex cursor-pointer items-center gap-2 rounded-full bg-primary px-5 py-2.5 text-sm font-medium text-on-primary transition-opacity hover:opacity-90"
         >
           <FolderPlus className="h-4 w-4" />
-          添加本库目录
+          添加藏库目录
         </button>
       </div>
     );
@@ -942,7 +942,7 @@ export function LibraryView({
                     undefined,
                   )
                 }
-                title="筛出含「好本子」篇目的作品"
+                title="筛出含「珍藏」篇目的作品"
                 className={`flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors ${
                   markMode === "good_doujin"
                     ? "bg-surface-container-highest text-good-doujin"
@@ -979,7 +979,7 @@ export function LibraryView({
                           m === "personal_list" ? null : "personal_list",
                         )
                       }
-                      title="按个人清单筛选本库"
+                      title="按个人清单筛选藏库"
                       className={`flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium transition-colors ${
                         isListActive
                           ? "bg-surface-container-highest text-on-surface"
@@ -1023,7 +1023,17 @@ export function LibraryView({
                           : "text-on-surface hover:bg-surface-container-highest"
                       }`}
                     >
-                      <span>全部（不限清单）</span>
+                      <span className="flex min-w-0 items-center gap-2">
+                        <List
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            markMode !== "flagged" &&
+                            selectedPersonalListId === undefined
+                              ? "text-on-secondary-container"
+                              : "text-on-surface-variant"
+                          }`}
+                        />
+                        <span>不限清单</span>
+                      </span>
                       <Check
                         className={`h-3.5 w-3.5 shrink-0 ${
                           markMode !== "flagged" &&
@@ -1265,7 +1275,7 @@ export function LibraryView({
             <button
               type="button"
               onClick={() => onRandomPick(currentFilteredRandomScope())}
-              title={`按当前书架分类与筛选池随机开看 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
+              title={`按当前筛选随机打开 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
               className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90"
             >
               <DiceIcon className="h-4 w-4" />
@@ -1275,7 +1285,7 @@ export function LibraryView({
             <button
               type="button"
               onClick={() => onRandomPick(currentGoodDoujinRandomScope())}
-              title={`好本子随机池 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
+              title={`珍藏随机池 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
               className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-good-doujin transition-colors hover:bg-surface-container-highest"
             >
               <DiceHeartIcon className="h-[18px] w-[18px]" />
@@ -1342,8 +1352,8 @@ export function LibraryView({
               type="button"
               onClick={onScanAll}
               disabled={scanning}
-              title="刷新本库"
-              aria-label="刷新本库"
+              title="刷新藏库"
+              aria-label="刷新藏库"
               className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface disabled:opacity-50"
             >
               <RefreshCw
