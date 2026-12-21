@@ -2993,8 +2993,8 @@ export function WorkDetailView({
         ref={outerScrollRef}
         className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden"
       >
-        {/* 左侧信息栏 */}
-        <aside className="relative shrink-0 lg:w-[272px] lg:overflow-y-auto lg:border-r lg:border-outline-variant/40 xl:w-[288px]">
+        {/* 左侧信息栏（宽屏零独立滚动条；钻入合集时下方子封面按父子比例缩小并随余高自适应） */}
+        <aside className="relative shrink-0 lg:flex lg:w-[272px] lg:flex-col lg:overflow-hidden lg:border-r lg:border-outline-variant/40 xl:w-[288px]">
           {/* 模糊封面氛围底图 */}
           <div
             aria-hidden="true"
@@ -3009,8 +3009,16 @@ export function WorkDetailView({
             <div className="absolute inset-0 bg-gradient-to-b from-background/45 via-background/82 to-background" />
           </div>
 
-          <div className="relative z-10 flex flex-col gap-4 p-5">
-            <div className="flex flex-col gap-4 sm:max-lg:flex-row lg:flex-col">
+          <div
+            className={`relative z-10 flex flex-col lg:min-h-0 lg:flex-1 ${
+              activeFolder ? "gap-3 p-4" : "gap-4 p-5"
+            }`}
+          >
+            <div
+              className={`flex shrink-0 flex-col sm:max-lg:flex-row lg:flex-col ${
+                activeFolder ? "gap-3" : "gap-4"
+              }`}
+            >
               {/* 主封面（支持悬停更换/还原 + 拖入本地图片或直接拖拽右侧篇目卡片到此平替主封面） */}
               <div
                 data-cover-drop-work={work.id}
@@ -3022,7 +3030,9 @@ export function WorkDetailView({
                 onDrop={(e) =>
                   handleHtmlCoverDrop(e, { kind: "work", id: work.id })
                 }
-                className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl shadow-lg ring-1 ring-outline-variant/30 transition-all lg:mx-auto lg:w-full lg:max-w-[204px] ${
+                className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl shadow-lg ring-1 ring-outline-variant/30 transition-all lg:mx-auto lg:w-full ${
+                  activeFolder ? "lg:max-w-[184px]" : "lg:max-w-[204px]"
+                } ${
                   isWorkCoverHover
                     ? "scale-[1.02] ring-2 ring-primary ring-offset-2 ring-offset-background"
                     : isChapterDragging
@@ -3277,9 +3287,9 @@ export function WorkDetailView({
               </div>
             </div>
 
-            {/* 钻入合集时在左侧栏下方展示合集封面卡（支持分话卡片拖拽或拖本地图片直换合集封面） */}
+            {/* 钻入合集时在左侧栏下方展示缩小一档的合集封面卡（体现父子层次、随余高自适应零滚动条） */}
             {activeFolder && (
-              <div className="border-t border-outline-variant/35 pt-4">
+              <div className="flex min-h-0 flex-1 flex-col items-center justify-center border-t border-outline-variant/35 pt-3">
                 <div
                   data-cover-drop-folder={activeFolder.id}
                   data-cover-drop-folder-panel={activeFolder.id}
@@ -3294,9 +3304,9 @@ export function WorkDetailView({
                       id: activeFolder.id,
                     })
                   }
-                  className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl shadow-lg ring-1 ring-outline-variant/30 transition-all lg:mx-auto lg:w-full lg:max-w-[204px] ${
+                  className={`group relative aspect-[2/3] w-28 shrink-0 overflow-hidden rounded-lg shadow-md ring-1 ring-outline-variant/35 transition-all lg:h-full lg:max-h-[196px] lg:w-auto lg:max-w-[132px] ${
                     isActiveFolderCoverHover
-                      ? "scale-[1.02] ring-2 ring-primary ring-offset-2 ring-offset-background"
+                      ? "scale-[1.03] ring-2 ring-primary ring-offset-2 ring-offset-background"
                       : isChapterDragging
                         ? "ring-2 ring-primary/55 ring-offset-2 ring-offset-background"
                         : ""
