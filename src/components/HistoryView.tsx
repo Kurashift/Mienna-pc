@@ -18,12 +18,15 @@ import {
   clearAllHistory,
   fetchUnifiedHistory,
   hideHistoryEntries,
+  restoreChaptersSnapshot,
   setChapterFlag,
   setChapterGoodDoujin,
+  unhideHistoryEntries,
   updateChapterProgress,
   type ReadingOverview,
   type UnifiedHistoryEntry,
 } from "../api/client";
+import type { ShowUndoFn } from "../hooks/useUndoPill";
 import { computeChapterProgressUi } from "../reader/readingSession";
 import {
   ConfirmDialog,
@@ -37,6 +40,7 @@ interface HistoryViewProps {
   onOpenReader: (chapterId: number, initialPage?: number) => void;
   onOpenWork: (workId: number) => void;
   onNotify: (msg: string) => void;
+  onShowUndo: ShowUndoFn;
   refreshSignal: number;
 }
 
@@ -82,6 +86,7 @@ export function HistoryView({
   onOpenReader,
   onOpenWork,
   onNotify,
+  onShowUndo,
   refreshSignal,
 }: HistoryViewProps) {
   const [items, setItems] = useState<UnifiedHistoryEntry[]>([]);
@@ -141,12 +146,16 @@ export function HistoryView({
   }, [items]);
 
   const handleHideEntry = async (entry: UnifiedHistoryEntry) => {
+    const payload = {
+      chapter_ids: entry.chapter ? [entry.chapter.id] : [],
+      ledger_keys: entry.record_key ? [entry.record_key] : [],
+    };
     try {
-      await hideHistoryEntries({
-        chapter_ids: entry.chapter ? [entry.chapter.id] : [],
-        ledger_keys: entry.record_key ? [entry.record_key] : [],
-      });
+      await hideHistoryEntries(payload);
       void load();
+      onShowUndo("已移除 1 条阅读历史", async () => {
+        await unhideHistoryEntries(payload);
+      });
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "移除历史失败");
     }
@@ -190,8 +199,16 @@ export function HistoryView({
         icon: Heart,
         iconClassName: ch.is_good_doujin ? "text-good-doujin" : undefined,
         onSelect: () => {
-          void setChapterGoodDoujin(ch.id, !ch.is_good_doujin)
-            .then(() => void load())
+          const prevGood = ch.is_good_doujin;
+          void setChapterGoodDoujin(ch.id, !prevGood)
+            .then(() => {
+              void load();
+              onShowUndo(prevGood ? "已移出珍藏" : "已加入珍藏", async () => {
+                await restoreChaptersSnapshot([
+                  { chapter_id: ch.id, is_good_doujin: prevGood },
+                ]);
+              });
+            })
             .catch(() => {});
         },
       },
@@ -210,7 +227,7 @@ export function HistoryView({
       {
         type: "item",
         id: "personal_list",
-        label: "加入清单…",
+        label: "个人清单…",
         icon: ListPlus,
         onSelect: () =>
           setListPickerChapter({ chapterId: ch.id, title: ch.display_title }),
@@ -221,10 +238,26 @@ export function HistoryView({
         label: ch.is_read ? "标为未读" : "标为已读",
         icon: ch.is_read ? Circle : CheckCircle2,
         onSelect: () => {
+          const prevSnap = {
+            chapter_id: ch.id,
+            restore_read_state: true,
+            is_read: ch.is_read,
+            read_page: ch.read_page,
+            marked_read_at: ch.marked_read_at,
+            last_read_at: ch.last_read_at,
+          };
           const nextRead = !ch.is_read;
           const targetPage = nextRead ? Math.max(0, ch.page_count - 1) : 0;
           void updateChapterProgress(ch.id, targetPage, { isRead: nextRead })
-            .then(() => void load())
+            .then(() => {
+              void load();
+              onShowUndo(
+                nextRead ? "已标为已读" : "已标为未读",
+                async () => {
+                  await restoreChaptersSnapshot([prevSnap]);
+                },
+              );
+            })
             .catch(() => {});
         },
       },

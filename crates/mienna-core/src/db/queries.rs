@@ -407,6 +407,23 @@ pub struct BatchChaptersRequest {
     pub list_ids: Vec<i64>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChapterSnapshotEntry {
+    pub chapter_id: i64,
+    #[serde(default)]
+    pub restore_read_state: bool,
+    pub is_read: Option<bool>,
+    pub read_page: Option<i64>,
+    pub marked_read_at: Option<i64>,
+    pub last_read_at: Option<i64>,
+    pub is_good_doujin: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RestoreChaptersSnapshotRequest {
+    pub items: Vec<ChapterSnapshotEntry>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchMutationResponse {
     pub affected: usize,
@@ -2814,6 +2831,89 @@ pub fn batch_update_chapters(
             return Err(CoreError::InvalidInput(format!(
                 "不支持的篇目批量操作: {other}"
             )));
+        }
+    }
+
+    tx.commit()?;
+    Ok(BatchMutationResponse { affected })
+}
+
+/// 单事务精准还原一批篇目的原始阅读状态（含原页码与时间戳）或珍藏标记，用于 5 秒全局撤销窗口。
+pub fn restore_chapters_snapshot(
+    conn: &mut Connection,
+    req: &RestoreChaptersSnapshotRequest,
+) -> CoreResult<BatchMutationResponse> {
+    if req.items.is_empty() {
+        return Ok(BatchMutationResponse { affected: 0 });
+    }
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    let mut affected = 0usize;
+
+    for item in &req.items {
+        let meta: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT work_id, page_count FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+                [item.chapter_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((wid, page_count)) = meta else {
+            continue;
+        };
+
+        let mut touched = false;
+        if item.restore_read_state {
+            let is_read_int = if item.is_read.unwrap_or(false) { 1i64 } else { 0i64 };
+            let raw_page = item.read_page.unwrap_or(0).max(0);
+            let clamped_page = if page_count > 0 {
+                raw_page.min(page_count - 1)
+            } else {
+                raw_page
+            };
+            tx.execute(
+                "UPDATE chapters
+                 SET is_read = ?1,
+                     read_page = ?2,
+                     marked_read_at = ?3,
+                     last_read_at = ?4,
+                     updated_at = ?5
+                 WHERE id = ?6 AND deleted_at IS NULL",
+                params![
+                    is_read_int,
+                    clamped_page,
+                    item.marked_read_at,
+                    item.last_read_at,
+                    now,
+                    item.chapter_id
+                ],
+            )?;
+            touched = true;
+        }
+
+        if let Some(active) = item.is_good_doujin {
+            if active {
+                tx.execute(
+                    "INSERT INTO good_doujins (chapter_id, work_id, marked_at, updated_at, deleted_at)
+                     VALUES (?1, ?2, ?3, ?3, NULL)
+                     ON CONFLICT(chapter_id) DO UPDATE SET
+                        work_id = excluded.work_id,
+                        marked_at = COALESCE(good_doujins.marked_at, excluded.marked_at),
+                        updated_at = excluded.updated_at,
+                        deleted_at = NULL",
+                    params![item.chapter_id, wid, now],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE good_doujins SET deleted_at = ?2, updated_at = ?2 WHERE chapter_id = ?1 AND deleted_at IS NULL",
+                    params![item.chapter_id, now],
+                )?;
+            }
+            touched = true;
+        }
+
+        if touched {
+            affected += 1;
         }
     }
 

@@ -3,7 +3,9 @@ import {
   History,
   Laptop,
   List,
+  LocateFixed,
   Moon,
+  Play,
   Settings,
   Smartphone,
   Sun,
@@ -13,10 +15,13 @@ import { MiennaLogo } from "./MiennaLogo";
 import { LocalFolderIcon } from "./MihonIcons";
 
 export type NavTab = "library" | "lists" | "history" | "settings";
+export type LibraryRailActionMode = "default" | "locate" | "resume";
 
 interface NavigationRailProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
+  onGoHome: () => void;
+  libraryActionMode?: LibraryRailActionMode;
   isDark: boolean;
   onToggleTheme: () => void;
   sourceMode: LibrarySourceMode;
@@ -40,6 +45,8 @@ const NAV_ITEMS: Array<{
 export function NavigationRail({
   activeTab,
   onSelectTab,
+  onGoHome,
+  libraryActionMode = "default",
   isDark,
   onToggleTheme,
   sourceMode,
@@ -51,48 +58,102 @@ export function NavigationRail({
   return (
     <aside className="flex h-full w-20 shrink-0 flex-col items-center justify-between border-r border-outline-variant/60 bg-surface-container py-4">
       <div className="flex w-full flex-col items-center gap-5">
-        <div
-          className="flex h-10 w-10 items-center justify-center"
-          title="Mienna"
+        <button
+          type="button"
+          onClick={onGoHome}
+          title="回到藏库主页"
+          aria-label="回到藏库主页"
+          className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-2xl transition-transform duration-150 hover:scale-105 active:scale-95 focus:outline-none"
         >
           <MiennaLogo className="h-10 w-10" />
-        </div>
+        </button>
 
         <nav
           className="flex w-full flex-col items-center gap-2"
           aria-label="主导航"
         >
           {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
-            const active = activeTab === id;
+            const isLibrary = id === "library";
+            const isResume = isLibrary && libraryActionMode === "resume";
+            const isLocate = isLibrary && libraryActionMode === "locate";
+            const active = activeTab === id || isResume;
+            const itemTitle = isResume
+              ? "快速回到该作者上次读到的篇目与页码（返回藏库：点左上角 ← / 鼠标侧键 / Esc）"
+              : isLocate
+                ? "再次点击：滚到并高亮上次访问的作品"
+                : label;
+
             return (
               <button
                 key={id}
                 type="button"
                 onClick={() => onSelectTab(id)}
-                className="group flex w-full cursor-pointer flex-col items-center gap-1 py-1 focus:outline-none"
+                title={itemTitle}
+                className="group flex w-full cursor-pointer flex-col items-center gap-1 py-1 focus:outline-none active:scale-95 transition-transform duration-150"
                 aria-current={active ? "page" : undefined}
               >
                 <span
-                  className={`relative flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
-                    active
-                      ? "bg-secondary-container text-on-secondary-container"
-                      : "text-on-surface-variant group-hover:bg-surface-container-high group-hover:text-on-surface"
+                  className={`relative flex h-8 w-14 items-center justify-center rounded-full transition-all duration-200 ${
+                    isResume
+                      ? "animate-rail-breathe bg-primary text-on-primary shadow-md group-hover:brightness-105"
+                      : isLocate
+                        ? "bg-secondary-container text-on-secondary-container ring-1 ring-secondary/45 group-hover:bg-secondary/22 group-hover:text-secondary group-hover:ring-secondary/80"
+                        : active
+                          ? "bg-secondary-container text-on-secondary-container"
+                          : "text-on-surface-variant group-hover:bg-surface-container-high group-hover:text-on-surface"
                   }`}
                 >
-                  <Icon
-                    className="h-[18px] w-[18px]"
-                    strokeWidth={active ? 2.2 : 1.8}
-                  />
+                  {isResume ? (
+                    <Play
+                      className="h-[17px] w-[17px] translate-x-[1px] transition-transform duration-200 group-hover:scale-110"
+                      fill="currentColor"
+                      strokeWidth={2}
+                    />
+                  ) : isLocate ? (
+                    <>
+                      <Icon
+                        className="h-[18px] w-[18px] transition-all duration-200 group-hover:scale-75 group-hover:opacity-0"
+                        strokeWidth={2.2}
+                      />
+                      <LocateFixed
+                        className="absolute h-[17px] w-[17px] scale-75 opacity-0 transition-all duration-200 group-hover:scale-105 group-hover:opacity-100"
+                        strokeWidth={2.2}
+                      />
+                      <span className="absolute top-1.5 right-3 h-1.5 w-1.5 rounded-full bg-secondary transition-opacity duration-200 group-hover:opacity-0" />
+                    </>
+                  ) : (
+                    <Icon
+                      className="h-[18px] w-[18px]"
+                      strokeWidth={active ? 2.2 : 1.8}
+                    />
+                  )}
                   {id === "settings" && hasUpdate && (
                     <span className="absolute top-1.5 right-3.5 h-1.5 w-1.5 rounded-full bg-primary" />
                   )}
                 </span>
                 <span
-                  className={`text-[11px] font-medium ${
-                    active ? "text-on-surface" : "text-on-surface-variant"
+                  className={`relative text-[11px] font-medium transition-colors ${
+                    isResume
+                      ? "text-primary font-semibold"
+                      : active
+                        ? "text-on-surface"
+                        : "text-on-surface-variant"
                   }`}
                 >
-                  {label}
+                  {isResume ? (
+                    "续读"
+                  ) : isLocate ? (
+                    <>
+                      <span className="transition-opacity duration-150 group-hover:opacity-0">
+                        {label}
+                      </span>
+                      <span className="pointer-events-none absolute inset-0 text-center text-secondary opacity-0 transition-opacity duration-150 group-hover:opacity-100">
+                        定位
+                      </span>
+                    </>
+                  ) : (
+                    label
+                  )}
                 </span>
               </button>
             );

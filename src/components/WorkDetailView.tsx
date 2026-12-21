@@ -61,6 +61,7 @@ import {
   resetFolderCover,
   resetWorkChapterOrder,
   resetWorkCover,
+  restoreChaptersSnapshot,
   revealInExplorer,
   setChapterGoodDoujin,
   setFolderCoverFromChapter,
@@ -80,6 +81,7 @@ import {
   type ChapterDisplayMode,
   type ChapterFolderItem,
   type ChapterItem,
+  type ChapterSnapshotEntry,
   type ChapterSortMode,
   type MarkFilterMode,
   type PersonalListSummary,
@@ -93,6 +95,7 @@ import {
 import { useChapterGestures } from "../hooks/useChapterGestures";
 import { useGridDensity } from "../hooks/useGridDensity";
 import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
+import type { ShowUndoFn } from "../hooks/useUndoPill";
 import {
   isEditableElement,
   matchesShortcut,
@@ -108,7 +111,15 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
-import { MarqueeOverlay, useMarqueeSelection } from "./MarqueeSelection";
+import {
+  MarqueeOverlay,
+  SELECTED_CHECK_BADGE_CLASS,
+  SELECTED_COVER_TINT_CLASS,
+  SELECTED_GRID_CARD_CLASS,
+  SELECTED_LIST_ROW_CLASS,
+  UNSELECTED_CHECK_BADGE_CLASS,
+  useMarqueeSelection,
+} from "./MarqueeSelection";
 import { DiceIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import { getPersonalListColor, getPersonalListIcon } from "./personalListTheme";
@@ -134,7 +145,9 @@ interface WorkDetailViewProps {
   onRandomPick: (scope: RandomPickRequest) => void;
   onFilterByTag?: (tag: TagItem) => void;
   onNotify: (msg: string) => void;
+  onShowUndo: ShowUndoFn;
   refreshSignal: number;
+  resumeSignal?: number;
   suspended?: boolean;
 }
 
@@ -190,7 +203,9 @@ export function WorkDetailView({
   onOpenReader,
   onRandomPick,
   onNotify,
+  onShowUndo,
   refreshSignal,
+  resumeSignal = 0,
   suspended = false,
 }: WorkDetailViewProps) {
   const { shortcuts } = useShortcuts();
@@ -244,24 +259,13 @@ export function WorkDetailView({
     | null
   >(null);
 
-  // 合集左右快滑防误触确认弹窗 + 精准撤销胶囊（保存每话原有状态）
+  // 合集左右快滑防误触确认弹窗
   const [pendingFolderSwipe, setPendingFolderSwipe] = useState<{
     folder: ChapterFolderItem;
     chapters: ChapterItem[];
     action: "read" | "good_doujin";
     targetValue: boolean;
   } | null>(null);
-  const [folderUndo, setFolderUndo] = useState<{
-    message: string;
-    action: "read" | "good_doujin";
-    snapshots: Array<{
-      id: number;
-      is_read: boolean;
-      read_page: number;
-      is_good_doujin: boolean;
-    }>;
-  } | null>(null);
-  const folderUndoTimerRef = useRef<number | null>(null);
 
   // 拖拽松手乐观顺序锁定：避免 pointerup 清预览与 HTTP 返回之间的二次 FLIP 弹回
   const [optimisticOrder, setOptimisticOrder] = useState<{
@@ -353,14 +357,6 @@ export function WorkDetailView({
   }, [activeFolderRelPath]);
 
   useEffect(() => {
-    return () => {
-      if (folderUndoTimerRef.current !== null) {
-        window.clearTimeout(folderUndoTimerRef.current);
-      }
-    };
-  }, []);
-
-  useEffect(() => {
     if (!prefsOpen) return;
     const onDown = (e: MouseEvent) => {
       if (prefsPopoverRef.current?.contains(e.target as Node)) return;
@@ -406,6 +402,45 @@ export function WorkDetailView({
   useEffect(() => {
     void load();
   }, [load, refreshSignal]);
+
+  // 响应左侧「续读」胶囊点击：直接打开本作者最近读到的篇目并回到上次页码
+  const lastHandledResumeRef = useRef(resumeSignal);
+  useEffect(() => {
+    if (resumeSignal === lastHandledResumeRef.current) return;
+    lastHandledResumeRef.current = resumeSignal;
+    if (!detail) return;
+    const { work: currentWork, chapters: allChapters } = detail;
+    if (allChapters.length === 0) return;
+
+    let latestChapter: ChapterItem | null = null;
+    for (const ch of allChapters) {
+      if (ch.last_read_at && ch.last_read_at > 0) {
+        if (
+          !latestChapter ||
+          ch.last_read_at > (latestChapter.last_read_at ?? 0)
+        ) {
+          latestChapter = ch;
+        }
+      }
+    }
+
+    if (latestChapter) {
+      const maxPage = Math.max(0, latestChapter.page_count - 1);
+      const targetPage = Math.max(0, Math.min(latestChapter.read_page, maxPage));
+      onOpenReader(latestChapter.id, targetPage, {
+        anchor_work_id: currentWork.id,
+      });
+      return;
+    }
+
+    const fallbackId = currentWork.resume_chapter_id || allChapters[0].id;
+    const fallbackCh = allChapters.find((c) => c.id === fallbackId) ?? allChapters[0];
+    onOpenReader(
+      fallbackCh.id,
+      fallbackCh.is_read ? 0 : fallbackCh.read_page,
+      { anchor_work_id: currentWork.id },
+    );
+  }, [resumeSignal, detail, onOpenReader]);
 
   // 监听来自 App.tsx 的 Tauri 原生文件拖放换封面事件
   useEffect(() => {
@@ -701,32 +736,23 @@ export function WorkDetailView({
     setOptimisticOrder(null);
   }, [activeFolderRelPath]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const showFolderUndo = useCallback(
-    (
-      message: string,
-      action: "read" | "good_doujin",
-      chaptersSnapshot: ChapterItem[],
-    ) => {
-      if (folderUndoTimerRef.current !== null) {
-        window.clearTimeout(folderUndoTimerRef.current);
-      }
-      setFolderUndo({
-        message,
-        action,
-        snapshots: chaptersSnapshot.map((c) => ({
-          id: c.id,
-          is_read: c.is_read,
-          read_page: c.read_page,
-          is_good_doujin: c.is_good_doujin,
-        })),
-      });
-      folderUndoTimerRef.current = window.setTimeout(() => {
-        setFolderUndo(null);
-        folderUndoTimerRef.current = null;
-      }, 6500);
-    },
-    [],
-  );
+  const buildReadSnapshot = (items: ChapterItem[]): ChapterSnapshotEntry[] =>
+    items.map((c) => ({
+      chapter_id: c.id,
+      restore_read_state: true,
+      is_read: c.is_read,
+      read_page: c.read_page,
+      marked_read_at: c.marked_read_at,
+      last_read_at: c.last_read_at,
+    }));
+
+  const buildGoodDoujinSnapshot = (
+    items: ChapterItem[],
+  ): ChapterSnapshotEntry[] =>
+    items.map((c) => ({
+      chapter_id: c.id,
+      is_good_doujin: c.is_good_doujin,
+    }));
 
   const executeFolderBatchWithUndo = useCallback(
     (
@@ -735,7 +761,10 @@ export function WorkDetailView({
       action: "read" | "good_doujin",
       targetValue: boolean,
     ) => {
-      const snapshot = [...eps];
+      const snaps =
+        action === "read"
+          ? buildReadSnapshot(eps)
+          : buildGoodDoujinSnapshot(eps);
       const payload =
         action === "read"
           ? { action: "set_read_state" as const, is_read: targetValue }
@@ -751,42 +780,18 @@ export function WorkDetailView({
       void batchFolder(folder.id, payload)
         .then((updated) => {
           setDetail(updated);
-          showFolderUndo(label, action, snapshot);
+          onShowUndo(label, async () => {
+            await restoreChaptersSnapshot(snaps);
+          });
         })
         .catch((err) =>
           onNotify(err instanceof Error ? err.message : "操作失败"),
         );
     },
-    [onNotify, showFolderUndo],
+    [onNotify, onShowUndo],
   );
 
-  const handleUndoFolderAction = useCallback(() => {
-    const undo = folderUndo;
-    if (!undo) return;
-    if (folderUndoTimerRef.current !== null) {
-      window.clearTimeout(folderUndoTimerRef.current);
-      folderUndoTimerRef.current = null;
-    }
-    setFolderUndo(null);
-    const jobs =
-      undo.action === "read"
-        ? undo.snapshots.map((s) =>
-            updateChapterProgress(s.id, s.read_page, { isRead: s.is_read }),
-          )
-        : undo.snapshots.map((s) =>
-            setChapterGoodDoujin(s.id, s.is_good_doujin),
-          );
-    void Promise.all(jobs)
-      .then(() => {
-        onNotify("已撤销整组更改");
-        void load();
-      })
-      .catch((err) =>
-        onNotify(err instanceof Error ? err.message : "撤销失败"),
-      );
-  }, [folderUndo, load, onNotify]);
-
-  // 左右滑快捷操作回调（单篇即时生效；合集先弹防误触确认框 + 执行后附精准撤销）
+  // 左右滑快捷操作回调（单篇即时生效 + 全局 5 秒精准撤销；合集先弹防误触确认框）
   const handleSwipeToggleRead = useCallback(
     (gid: number) => {
       if (gid < 0) {
@@ -804,16 +809,19 @@ export function WorkDetailView({
       }
       const ch = chapterMap.get(gid);
       if (!ch) return;
+      const snaps = buildReadSnapshot([ch]);
       const nextRead = !ch.is_read;
       const targetPage = nextRead ? Math.max(0, ch.page_count - 1) : 0;
       void updateChapterProgress(gid, targetPage, { isRead: nextRead })
         .then(() => {
-          onNotify(nextRead ? "已标为已读" : "已标为未读");
           void load();
+          onShowUndo(nextRead ? "已标为已读" : "已标为未读", async () => {
+            await restoreChaptersSnapshot(snaps);
+          });
         })
         .catch(() => {});
     },
-    [chapterMap, folderByIdMap, folderChaptersMap, load, onNotify],
+    [chapterMap, folderByIdMap, folderChaptersMap, load, onShowUndo],
   );
 
   const handleSwipeToggleGoodDoujin = useCallback(
@@ -833,15 +841,18 @@ export function WorkDetailView({
       }
       const ch = chapterMap.get(gid);
       if (!ch) return;
+      const snaps = buildGoodDoujinSnapshot([ch]);
       const next = !ch.is_good_doujin;
       void setChapterGoodDoujin(gid, next)
         .then(() => {
-          onNotify(next ? "已加入珍藏" : "已移出珍藏");
           void load();
+          onShowUndo(next ? "已加入珍藏" : "已移出珍藏", async () => {
+            await restoreChaptersSnapshot(snaps);
+          });
         })
         .catch(() => {});
     },
-    [chapterMap, folderByIdMap, folderChaptersMap, load, onNotify],
+    [chapterMap, folderByIdMap, folderChaptersMap, load, onShowUndo],
   );
 
   const orderScopeKey = activeFolder
@@ -1558,8 +1569,18 @@ export function WorkDetailView({
       label: isFinished ? "全部标为未读" : "全部标为已读",
       icon: isFinished ? Circle : CheckCircle2,
       onSelect: () => {
-        void setWorkReadState(work.id, !isFinished)
-          .then(setDetail)
+        const snaps = buildReadSnapshot(detail.chapters);
+        const nextRead = !isFinished;
+        void setWorkReadState(work.id, nextRead)
+          .then((updated) => {
+            setDetail(updated);
+            onShowUndo(
+              nextRead ? "已将全部篇目标为已读" : "已将全部篇目标为未读",
+              async () => {
+                await restoreChaptersSnapshot(snaps);
+              },
+            );
+          })
           .catch(() => {});
       },
     },
@@ -1608,10 +1629,14 @@ export function WorkDetailView({
         icon: Heart,
         iconClassName: ch.is_good_doujin ? "text-good-doujin" : undefined,
         onSelect: () => {
-          void setChapterGoodDoujin(ch.id, !ch.is_good_doujin)
+          const snaps = buildGoodDoujinSnapshot([ch]);
+          const next = !ch.is_good_doujin;
+          void setChapterGoodDoujin(ch.id, next)
             .then(() => {
-              onNotify(ch.is_good_doujin ? "已移出珍藏" : "已加入珍藏");
               void load();
+              onShowUndo(next ? "已加入珍藏" : "已移出珍藏", async () => {
+                await restoreChaptersSnapshot(snaps);
+              });
             })
             .catch(() => {});
         },
@@ -1619,7 +1644,7 @@ export function WorkDetailView({
       {
         type: "item",
         id: "personal_list",
-        label: "加入清单…",
+        label: "个人清单…",
         icon: ListPlus,
         onSelect: () =>
           setListPickerTarget({
@@ -1634,10 +1659,16 @@ export function WorkDetailView({
         label: ch.is_read ? "标为未读" : "标为已读",
         icon: ch.is_read ? Circle : CheckCircle2,
         onSelect: () => {
+          const snaps = buildReadSnapshot([ch]);
           const nextRead = !ch.is_read;
           const targetPage = nextRead ? Math.max(0, ch.page_count - 1) : 0;
           void updateChapterProgress(ch.id, targetPage, { isRead: nextRead })
-            .then(() => void load())
+            .then(() => {
+              void load();
+              onShowUndo(nextRead ? "已标为已读" : "已标为未读", async () => {
+                await restoreChaptersSnapshot(snaps);
+              });
+            })
             .catch(() => {});
         },
       },
@@ -1707,7 +1738,7 @@ export function WorkDetailView({
       {
         type: "item",
         id: "folder_personal_lists",
-        label: "整组加入清单…",
+        label: "整组个人清单…",
         icon: ListPlus,
         disabled: epIds.length === 0,
         onSelect: () =>
@@ -1837,11 +1868,13 @@ export function WorkDetailView({
         className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow] duration-150 select-none will-change-transform ${
           isDragged
             ? "rounded-lg border-2 border-dashed border-primary/55 bg-primary/8 opacity-40"
-            : isSelected || isKbFocused
-              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-              : isChCoverHover
-                ? "ring-2 ring-primary"
-                : ""
+            : isSelected
+              ? SELECTED_GRID_CARD_CLASS
+              : isKbFocused
+                ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+                : isChCoverHover
+                  ? "ring-2 ring-primary"
+                  : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -1906,12 +1939,14 @@ export function WorkDetailView({
               </div>
             )}
 
+            {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
+
             {marquee.selectionMode && (
               <div
                 className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition-colors ${
                   isSelected
-                    ? "border-primary bg-primary text-on-primary"
-                    : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+                    ? SELECTED_CHECK_BADGE_CLASS
+                    : UNSELECTED_CHECK_BADGE_CLASS
                 }`}
               >
                 {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
@@ -2032,9 +2067,11 @@ export function WorkDetailView({
         className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow] duration-150 select-none will-change-transform ${
           isDragged
             ? "rounded-lg border-2 border-dashed border-primary/55 bg-primary/8 opacity-40"
-            : isCoverHover || isSelected || isKbFocused
-              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-              : ""
+            : isSelected
+              ? SELECTED_GRID_CARD_CLASS
+              : isCoverHover || isKbFocused
+                ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+                : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -2092,12 +2129,14 @@ export function WorkDetailView({
               }`}
             />
 
+            {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
+
             {marquee.selectionMode ? (
               <div
                 className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition-colors ${
                   isSelected
-                    ? "border-primary bg-primary text-on-primary"
-                    : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+                    ? SELECTED_CHECK_BADGE_CLASS
+                    : UNSELECTED_CHECK_BADGE_CLASS
                 }`}
               >
                 {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
@@ -2247,7 +2286,7 @@ export function WorkDetailView({
           }
           className={`group flex cursor-pointer items-center gap-3.5 px-4 py-2.5 transition-colors ${
             isSelected
-              ? "bg-secondary-container/65"
+              ? SELECTED_LIST_ROW_CLASS
               : "bg-surface-container-low hover:bg-surface-container-high"
           }`}
         >
@@ -2255,7 +2294,7 @@ export function WorkDetailView({
             <span
               className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
                 isSelected
-                  ? "border-primary bg-primary text-on-primary"
+                  ? SELECTED_CHECK_BADGE_CLASS
                   : "border-outline-variant"
               }`}
             >
@@ -2470,7 +2509,7 @@ export function WorkDetailView({
           }
           className={`group flex cursor-pointer items-center gap-3.5 px-4 py-2.5 transition-colors ${
             isSelected
-              ? "bg-secondary-container/65"
+              ? SELECTED_LIST_ROW_CLASS
               : "bg-surface-container-low hover:bg-surface-container-high"
           }`}
         >
@@ -2478,7 +2517,7 @@ export function WorkDetailView({
             <span
               className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
                 isSelected
-                  ? "border-primary bg-primary text-on-primary"
+                  ? SELECTED_CHECK_BADGE_CLASS
                   : "border-outline-variant"
               }`}
             >
@@ -3388,7 +3427,7 @@ export function WorkDetailView({
       </div>
 
       {/* 框选矩形遮罩 */}
-      <MarqueeOverlay rect={marquee.marqueeRect} />
+      <MarqueeOverlay overlayRef={marquee.overlayRef} />
 
       {/* 拖拽浮起预览卡（同时兼容直属单篇与子文件夹卡片） */}
       {gestures.reorderState && (draggedChapter || draggedFolder) && (
@@ -3521,26 +3560,31 @@ export function WorkDetailView({
               ),
               onClick: () => {
                 const ids = selectedExpandedChapterIds;
+                const snaps = buildGoodDoujinSnapshot(selectedChapterList);
+                const removing = allSelectedGoodDoujin;
                 void batchChapters({
                   chapter_ids: ids,
                   action: "set_good_doujin",
-                  active: !allSelectedGoodDoujin,
+                  active: !removing,
                 })
                   .then(() => {
-                    onNotify(
-                      allSelectedGoodDoujin
-                        ? `已将 ${ids.length} 篇移出珍藏`
-                        : `已将 ${ids.length} 篇加入珍藏`,
-                    );
                     marquee.clearSelection();
                     void load();
+                    onShowUndo(
+                      removing
+                        ? `已将 ${ids.length} 篇移出珍藏`
+                        : `已将 ${ids.length} 篇加入珍藏`,
+                      async () => {
+                        await restoreChaptersSnapshot(snaps);
+                      },
+                    );
                   })
                   .catch(() => {});
               },
             },
             {
               id: "personal_list",
-              label: "加入清单",
+              label: "个人清单",
               icon: <ListPlus className="h-3.5 w-3.5" />,
               onClick: () =>
                 setListPickerTarget({
@@ -3572,15 +3616,18 @@ export function WorkDetailView({
                   icon: <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />,
                   onClick: () => {
                     const ids = selectedExpandedChapterIds;
+                    const snaps = buildReadSnapshot(selectedChapterList);
                     void batchChapters({
                       chapter_ids: ids,
                       action: "set_read_state",
                       is_read: true,
                     })
                       .then(() => {
-                        onNotify(`已将 ${ids.length} 篇标为已读`);
                         marquee.clearSelection();
                         void load();
+                        onShowUndo(`已将 ${ids.length} 篇标为已读`, async () => {
+                          await restoreChaptersSnapshot(snaps);
+                        });
                       })
                       .catch(() => {});
                   },
@@ -3591,15 +3638,18 @@ export function WorkDetailView({
                   icon: <Circle className="h-3.5 w-3.5" />,
                   onClick: () => {
                     const ids = selectedExpandedChapterIds;
+                    const snaps = buildReadSnapshot(selectedChapterList);
                     void batchChapters({
                       chapter_ids: ids,
                       action: "set_read_state",
                       is_read: false,
                     })
                       .then(() => {
-                        onNotify(`已将 ${ids.length} 篇标为未读`);
                         marquee.clearSelection();
                         void load();
+                        onShowUndo(`已将 ${ids.length} 篇标为未读`, async () => {
+                          await restoreChaptersSnapshot(snaps);
+                        });
                       })
                       .catch(() => {});
                   },
@@ -3621,16 +3671,23 @@ export function WorkDetailView({
                       onNotify("前面没有其他篇目");
                       return;
                     }
-                    const prevIds = list.slice(0, maxIdx).map((c) => c.id);
+                    const prevChapters = list.slice(0, maxIdx);
+                    const prevIds = prevChapters.map((c) => c.id);
+                    const snaps = buildReadSnapshot(prevChapters);
                     void batchChapters({
                       chapter_ids: prevIds,
                       action: "set_read_state",
                       is_read: true,
                     })
                       .then(() => {
-                        onNotify(`已将此前 ${prevIds.length} 篇标为已读`);
                         marquee.clearSelection();
                         void load();
+                        onShowUndo(
+                          `已将此前 ${prevIds.length} 篇标为已读`,
+                          async () => {
+                            await restoreChaptersSnapshot(snaps);
+                          },
+                        );
                       })
                       .catch(() => {});
                   },
@@ -3769,20 +3826,6 @@ export function WorkDetailView({
           }}
           onCancel={() => setPendingFolderSwipe(null)}
         />
-      )}
-
-      {/* 合集批量操作精准撤销胶囊 */}
-      {folderUndo && !marquee.selectionMode && (
-        <div className="fixed bottom-6 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-full border border-outline-variant/60 bg-surface-container-highest/96 py-2 pr-2.5 pl-4 text-xs text-on-surface shadow-2xl backdrop-blur-md">
-          <span className="max-w-[320px] truncate">{folderUndo.message}</span>
-          <button
-            type="button"
-            onClick={handleUndoFolderAction}
-            className="cursor-pointer rounded-full bg-primary px-3 py-1 font-semibold text-on-primary transition-opacity hover:opacity-90"
-          >
-            撤销
-          </button>
-        </div>
       )}
 
       {/* 回收站二次确认弹窗 */}

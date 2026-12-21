@@ -14,6 +14,18 @@ export interface MarqueeRect {
   height: number;
 }
 
+/** 暖金高对比多选样式常量（复用主题 --md-secondary，天然与键盘导航 primary 焦点框区分） */
+export const SELECTED_GRID_CARD_CLASS =
+  "ring-[2.5px] ring-secondary ring-offset-2 ring-offset-background shadow-[0_0_16px_color-mix(in_srgb,var(--md-secondary)_32%,transparent)]";
+export const SELECTED_LIST_ROW_CLASS =
+  "bg-secondary/16 ring-1 ring-inset ring-secondary/75";
+export const SELECTED_CHECK_BADGE_CLASS =
+  "border-secondary bg-secondary text-on-secondary shadow-md";
+export const UNSELECTED_CHECK_BADGE_CLASS =
+  "border-cover-badge-fg/80 bg-cover-badge-bg/85";
+export const SELECTED_COVER_TINT_CLASS =
+  "pointer-events-none absolute inset-0 bg-secondary/14";
+
 interface UseMarqueeSelectionOptions<TId extends number | string> {
   containerRef: RefObject<HTMLElement | null>;
   orderedIds: TId[];
@@ -21,10 +33,27 @@ interface UseMarqueeSelectionOptions<TId extends number | string> {
   disabled?: boolean;
 }
 
+interface CardContentBounds<TId> {
+  id: TId;
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+function setsEqual<T>(a: Set<T>, b: Set<T>): boolean {
+  if (a.size !== b.size) return false;
+  for (const v of a) {
+    if (!b.has(v)) return false;
+  }
+  return true;
+}
+
 /**
- * Windows 桌面式空白区域框选（Rubber-band Marquee）+ Ctrl/Shift/Ctrl+A/Esc 多选状态机。
- * - 仅在空白区域或卡片间隙按下左键拖动时启动框选，绝不与卡片内的点击/滑动/长按拖拽冲突；
- * - 支持多选态下点击勾选、Ctrl+点击进退、Shift+点击连选、Ctrl+A 全选、Esc 或点击空白退出。
+ * 高性能 Windows 桌面式空白区域框选（Rubber-band Marquee）+ Ctrl/Shift/Ctrl+A/Esc 多选状态机：
+ * - 框选遮罩直接通过 overlayRef 操控 DOM（transform + width/height），拖动期间零 React 重渲染；
+ * - 起拖瞬间一次性拍取卡片内容坐标系快照，拖动帧内做纯内存浮点相交并由 rAF 合并高频指针事件；
+ * - 命中集合未发生变化时直接短路跳过 setSelectedIds，彻底消除 500+ 卡片下的掉帧卡顿。
  */
 export function useMarqueeSelection<TId extends number | string>({
   containerRef,
@@ -33,7 +62,7 @@ export function useMarqueeSelection<TId extends number | string>({
   disabled = false,
 }: UseMarqueeSelectionOptions<TId>) {
   const [selectedIds, setSelectedIds] = useState<Set<TId>>(new Set());
-  const [marqueeRect, setMarqueeRect] = useState<MarqueeRect | null>(null);
+  const overlayRef = useRef<HTMLDivElement | null>(null);
 
   const anchorIdRef = useRef<TId | null>(null);
   const selectedRef = useRef<Set<TId>>(selectedIds);
@@ -63,7 +92,10 @@ export function useMarqueeSelection<TId extends number | string>({
   }, []);
 
   const selectAll = useCallback(() => {
-    setSelectedIds(new Set(orderedRef.current));
+    setSelectedIds((prev) => {
+      const next = new Set(orderedRef.current);
+      return setsEqual(prev, next) ? prev : next;
+    });
   }, []);
 
   const invertSelection = useCallback(() => {
@@ -113,7 +145,10 @@ export function useMarqueeSelection<TId extends number | string>({
    * 卡片点击统一拦截器：返回 true 表示本次点击已被多选消耗（不应打开作品/阅读器）。
    */
   const handleItemClick = useCallback(
-    (e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }, id: TId): boolean => {
+    (
+      e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean },
+      id: TId,
+    ): boolean => {
       const hasModifier = e.ctrlKey || e.metaKey || e.shiftKey;
       const inMode = selectedRef.current.size > 0;
       if (!inMode && !hasModifier) {
@@ -125,13 +160,14 @@ export function useMarqueeSelection<TId extends number | string>({
         const fromIdx = list.indexOf(anchorIdRef.current);
         const toIdx = list.indexOf(id);
         if (fromIdx >= 0 && toIdx >= 0) {
-          const [start, end] = fromIdx <= toIdx ? [fromIdx, toIdx] : [toIdx, fromIdx];
+          const [start, end] =
+            fromIdx <= toIdx ? [fromIdx, toIdx] : [toIdx, fromIdx];
           setSelectedIds((prev) => {
             const next = e.ctrlKey || e.metaKey ? new Set(prev) : new Set<TId>();
             for (let i = start; i <= end; i++) {
               next.add(list[i]);
             }
-            return next;
+            return setsEqual(prev, next) ? prev : next;
           });
           return true;
         }
@@ -152,7 +188,6 @@ export function useMarqueeSelection<TId extends number | string>({
 
       const target = e.target as HTMLElement | null;
       if (!target) return;
-      // 仅当起手落在空白背景/网格间隙上才启动框选
       if (
         target.closest(
           "[data-selectable-card], button, a, input, select, textarea, [data-no-marquee]",
@@ -163,93 +198,173 @@ export function useMarqueeSelection<TId extends number | string>({
 
       const startClientX = e.clientX;
       const startClientY = e.clientY;
-      const startRect = container.getBoundingClientRect();
-      // 记录起手点在滚动容器内容空间中的固定坐标，避免滚动或布局变化导致起点漂移
-      const startContentX = startClientX - startRect.left + container.scrollLeft;
-      const startContentY = startClientY - startRect.top + container.scrollTop;
+      let containerRect = container.getBoundingClientRect();
+      const startContentX =
+        startClientX - containerRect.left + container.scrollLeft;
+      const startContentY =
+        startClientY - containerRect.top + container.scrollTop;
       const additive = e.ctrlKey || e.metaKey || e.shiftKey;
-      const baseSelection = additive ? new Set(selectedRef.current) : new Set<TId>();
+      const baseSelection = additive
+        ? new Set(selectedRef.current)
+        : new Set<TId>();
       let dragging = false;
       let latestClientX = startClientX;
       let latestClientY = startClientY;
-      let scrollRafId: number | null = null;
+      let frameRafId: number | null = null;
+      let needsUpdate = false;
+      let cardSnapshots: CardContentBounds<TId>[] = [];
 
-      const updateSelectionBox = () => {
-        const cr = container.getBoundingClientRect();
-        const anchorViewportX = cr.left + startContentX - container.scrollLeft;
-        const anchorViewportY = cr.top + startContentY - container.scrollTop;
-        // 指针拖出滚动容器边界时，将逻辑端点也收束在合理范围内，并保留对滚出视口内容的命中
-        const pointerViewportX = Math.max(cr.left, Math.min(cr.right, latestClientX));
-        const pointerViewportY = Math.max(cr.top, Math.min(cr.bottom, latestClientY));
-
-        const left = Math.min(anchorViewportX, pointerViewportX);
-        const top = Math.min(anchorViewportY, pointerViewportY);
-        const right = Math.max(anchorViewportX, pointerViewportX);
-        const bottom = Math.max(anchorViewportY, pointerViewportY);
-
-        // 视觉框选遮罩严格裁切在滚动容器可视视口内，绝不飞出到顶部标题栏之外
-        const visLeft = Math.max(cr.left, left);
-        const visTop = Math.max(cr.top, top);
-        const visRight = Math.min(cr.right, right);
-        const visBottom = Math.min(cr.bottom, bottom);
-
-        if (visRight > visLeft && visBottom > visTop) {
-          setMarqueeRect({
-            left: visLeft,
-            top: visTop,
-            width: visRight - visLeft,
-            height: visBottom - visTop,
-          });
-        } else {
-          setMarqueeRect(null);
-        }
-
-        // 命中判定沿用未裁切的文档坐标映射，确保向下滚动后顶部滚出视口的已框选卡片不会丢失
-        const next = new Set<TId>(baseSelection);
-        const nodes = container.querySelectorAll<HTMLElement>("[data-selectable-id]");
-        nodes.forEach((node) => {
+      const captureSnapshots = () => {
+        containerRect = container.getBoundingClientRect();
+        const sl = container.scrollLeft;
+        const st = container.scrollTop;
+        const nodes =
+          container.querySelectorAll<HTMLElement>("[data-selectable-id]");
+        const list: CardContentBounds<TId>[] = [];
+        for (let i = 0; i < nodes.length; i++) {
+          const node = nodes[i];
+          const rawId = node.dataset.selectableId;
+          if (rawId === undefined) continue;
+          const parsed = parseId(rawId);
+          if (parsed === null) continue;
           const r = node.getBoundingClientRect();
-          if (r.width === 0 || r.height === 0) return;
-          const intersects =
-            r.left < right && r.right > left && r.top < bottom && r.bottom > top;
-          if (intersects) {
-            const rawId = node.dataset.selectableId;
-            if (rawId !== undefined) {
-              const parsed = parseId(rawId);
-              if (parsed !== null) next.add(parsed);
-            }
-          }
-        });
-        setSelectedIds(next);
+          if (r.width === 0 || r.height === 0) continue;
+          list.push({
+            id: parsed,
+            left: r.left - containerRect.left + sl,
+            top: r.top - containerRect.top + st,
+            right: r.right - containerRect.left + sl,
+            bottom: r.bottom - containerRect.top + st,
+          });
+        }
+        cardSnapshots = list;
       };
 
-      const onContainerScroll = () => {
-        if (dragging) {
-          updateSelectionBox();
+      const hideOverlay = () => {
+        const el = overlayRef.current;
+        if (el) {
+          el.style.display = "none";
         }
       };
 
-      const stepAutoScroll = () => {
-        if (!dragging) {
-          scrollRafId = null;
+      const renderOverlay = (
+        left: number,
+        top: number,
+        width: number,
+        height: number,
+      ) => {
+        const el = overlayRef.current;
+        if (!el) return;
+        if (width < 2 && height < 2) {
+          el.style.display = "none";
           return;
         }
-        const rect = container.getBoundingClientRect();
+        el.style.display = "block";
+        el.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+        el.style.width = `${width}px`;
+        el.style.height = `${height}px`;
+      };
+
+      const updateSelectionBox = () => {
+        const sl = container.scrollLeft;
+        const st = container.scrollTop;
+        const cr = containerRect;
+
+        // 视口内绘制坐标
+        const anchorViewportX = cr.left + startContentX - sl;
+        const anchorViewportY = cr.top + startContentY - st;
+        const pointerViewportX = Math.max(
+          cr.left,
+          Math.min(cr.right, latestClientX),
+        );
+        const pointerViewportY = Math.max(
+          cr.top,
+          Math.min(cr.bottom, latestClientY),
+        );
+
+        const visLeft = Math.max(
+          cr.left,
+          Math.min(anchorViewportX, pointerViewportX),
+        );
+        const visTop = Math.max(
+          cr.top,
+          Math.min(anchorViewportY, pointerViewportY),
+        );
+        const visRight = Math.min(
+          cr.right,
+          Math.max(anchorViewportX, pointerViewportX),
+        );
+        const visBottom = Math.min(
+          cr.bottom,
+          Math.max(anchorViewportY, pointerViewportY),
+        );
+        renderOverlay(
+          visLeft,
+          visTop,
+          Math.max(0, visRight - visLeft),
+          Math.max(0, visBottom - visTop),
+        );
+
+        // 内容坐标系相交判定（零 DOM 读取、零回流）
+        const pointerContentX = pointerViewportX - cr.left + sl;
+        const pointerContentY = pointerViewportY - cr.top + st;
+        const cLeft = Math.min(startContentX, pointerContentX);
+        const cTop = Math.min(startContentY, pointerContentY);
+        const cRight = Math.max(startContentX, pointerContentX);
+        const cBottom = Math.max(startContentY, pointerContentY);
+
+        const next = new Set<TId>(baseSelection);
+        for (let i = 0; i < cardSnapshots.length; i++) {
+          const c = cardSnapshots[i];
+          if (
+            c.left < cRight &&
+            c.right > cLeft &&
+            c.top < cBottom &&
+            c.bottom > cTop
+          ) {
+            next.add(c.id);
+          }
+        }
+        if (!setsEqual(next, selectedRef.current)) {
+          selectedRef.current = next;
+          setSelectedIds(next);
+        }
+      };
+
+      const stepFrame = () => {
+        if (!dragging) {
+          frameRafId = null;
+          return;
+        }
         const edge = 48;
         let deltaY = 0;
-        if (latestClientY < rect.top + edge) {
-          deltaY = -Math.ceil(((rect.top + edge - latestClientY) / edge) * 14);
-        } else if (latestClientY > rect.bottom - edge) {
-          deltaY = Math.ceil(((latestClientY - (rect.bottom - edge)) / edge) * 14);
+        if (latestClientY < containerRect.top + edge) {
+          deltaY = -Math.ceil(
+            ((containerRect.top + edge - latestClientY) / edge) * 14,
+          );
+        } else if (latestClientY > containerRect.bottom - edge) {
+          deltaY = Math.ceil(
+            ((latestClientY - (containerRect.bottom - edge)) / edge) * 14,
+          );
         }
         if (deltaY !== 0) {
           const before = container.scrollTop;
           container.scrollTop += deltaY;
           if (container.scrollTop !== before) {
-            updateSelectionBox();
+            needsUpdate = true;
           }
         }
-        scrollRafId = window.requestAnimationFrame(stepAutoScroll);
+        if (needsUpdate) {
+          needsUpdate = false;
+          updateSelectionBox();
+        }
+        frameRafId = window.requestAnimationFrame(stepFrame);
+      };
+
+      const onContainerScroll = () => {
+        if (dragging) {
+          needsUpdate = true;
+        }
       };
 
       const onMove = (ev: PointerEvent) => {
@@ -260,22 +375,23 @@ export function useMarqueeSelection<TId extends number | string>({
         if (!dragging && Math.hypot(dx, dy) >= 5) {
           dragging = true;
           document.body.style.userSelect = "none";
-          if (scrollRafId === null) {
-            scrollRafId = window.requestAnimationFrame(stepAutoScroll);
+          captureSnapshots();
+          needsUpdate = true;
+          if (frameRafId === null) {
+            frameRafId = window.requestAnimationFrame(stepFrame);
           }
-        }
-        if (dragging) {
-          updateSelectionBox();
+        } else if (dragging) {
+          needsUpdate = true;
         }
       };
 
       const cleanup = () => {
-        if (scrollRafId !== null) {
-          window.cancelAnimationFrame(scrollRafId);
-          scrollRafId = null;
+        if (frameRafId !== null) {
+          window.cancelAnimationFrame(frameRafId);
+          frameRafId = null;
         }
         document.body.style.userSelect = "";
-        setMarqueeRect(null);
+        hideOverlay();
         container.removeEventListener("scroll", onContainerScroll);
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
@@ -302,7 +418,8 @@ export function useMarqueeSelection<TId extends number | string>({
     selectedIds,
     selectionMode: selectedIds.size > 0,
     selectedCount: selectedIds.size,
-    marqueeRect,
+    overlayRef,
+    marqueeRect: null as MarqueeRect | null,
     setSelectedIds,
     clearSelection,
     selectAll,
@@ -313,12 +430,28 @@ export function useMarqueeSelection<TId extends number | string>({
   };
 }
 
-export function MarqueeOverlay({ rect }: { rect: MarqueeRect | null }) {
+export function MarqueeOverlay({
+  overlayRef,
+  rect,
+}: {
+  overlayRef?: RefObject<HTMLDivElement | null>;
+  rect?: MarqueeRect | null;
+}) {
+  if (overlayRef) {
+    return (
+      <div
+        ref={overlayRef}
+        aria-hidden="true"
+        className="pointer-events-none fixed top-0 left-0 z-50 rounded-sm border-2 border-secondary bg-secondary/20 shadow-[0_0_0_1px_rgba(0,0,0,0.45),0_4px_16px_rgba(0,0,0,0.28)] will-change-transform"
+        style={{ display: "none" }}
+      />
+    );
+  }
   if (!rect || (rect.width < 2 && rect.height < 2)) return null;
   return (
     <div
       aria-hidden="true"
-      className="pointer-events-none fixed z-50 rounded-xs border border-primary/80 bg-primary/15"
+      className="pointer-events-none fixed z-50 rounded-sm border-2 border-secondary bg-secondary/20 shadow-[0_0_0_1px_rgba(0,0,0,0.45),0_4px_16px_rgba(0,0,0,0.28)]"
       style={{
         left: `${rect.left}px`,
         top: `${rect.top}px`,

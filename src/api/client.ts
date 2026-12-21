@@ -955,6 +955,25 @@ export function batchWorks(payload: {
   });
 }
 
+export interface ChapterSnapshotEntry {
+  chapter_id: number;
+  restore_read_state?: boolean;
+  is_read?: boolean;
+  read_page?: number;
+  marked_read_at?: number | null;
+  last_read_at?: number | null;
+  is_good_doujin?: boolean;
+}
+
+export function restoreChaptersSnapshot(
+  items: ChapterSnapshotEntry[],
+): Promise<BatchMutationResponse> {
+  return apiRequest("/api/v1/chapters/restore-snapshot", {
+    method: "POST",
+    body: JSON.stringify({ items }),
+  });
+}
+
 export function batchChapters(payload: {
   chapter_ids: number[];
   action: "set_read_state" | "set_good_doujin" | "add_to_personal_lists" | "trash";
@@ -2275,6 +2294,15 @@ export function removePersonalListItems(
   });
 }
 
+export function restorePersonalListItems(
+  itemIds: number[],
+): Promise<{ restored: number }> {
+  return apiRequest("/api/v1/personal-lists/items/restore", {
+    method: "POST",
+    body: JSON.stringify({ item_ids: itemIds }),
+  });
+}
+
 export function movePersonalListItems(
   itemIds: number[],
   targetListId: number,
@@ -2325,6 +2353,19 @@ export function hideHistoryEntries(payload: {
   ledger_keys?: string[];
 }): Promise<{ hidden: number }> {
   return apiRequest("/api/v1/history/hide", {
+    method: "POST",
+    body: JSON.stringify({
+      chapter_ids: payload.chapter_ids ?? [],
+      ledger_keys: payload.ledger_keys ?? [],
+    }),
+  });
+}
+
+export function unhideHistoryEntries(payload: {
+  chapter_ids?: number[];
+  ledger_keys?: string[];
+}): Promise<{ restored: number }> {
+  return apiRequest("/api/v1/history/unhide", {
     method: "POST",
     body: JSON.stringify({
       chapter_ids: payload.chapter_ids ?? [],

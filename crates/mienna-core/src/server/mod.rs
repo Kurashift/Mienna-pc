@@ -191,6 +191,10 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
         .route("/works/{id}/hide", post(library::set_work_hidden_handler))
         .route("/chapters", get(library::list_chapters_handler))
         .route("/chapters/batch", post(library::batch_chapters_handler))
+        .route(
+            "/chapters/restore-snapshot",
+            post(library::restore_chapters_snapshot_handler),
+        )
         .route("/chapters/{id}", patch(organize::patch_chapter_handler))
         .route("/folders/{id}", patch(library::patch_folder_handler))
         .route("/folders/{id}/batch", post(library::batch_folder_handler))
@@ -230,6 +234,7 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
             get(personal_lists::get_reading_overview_handler),
         )
         .route("/history/hide", post(personal_lists::hide_history_handler))
+        .route("/history/unhide", post(personal_lists::unhide_history_handler))
         .route("/history/clear", post(personal_lists::clear_history_handler))
         .route(
             "/personal-lists",
@@ -252,6 +257,10 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
         .route(
             "/personal-lists/items/remove",
             post(personal_lists::batch_remove_personal_list_items_handler),
+        )
+        .route(
+            "/personal-lists/items/restore",
+            post(personal_lists::batch_restore_personal_list_items_handler),
         )
         .route(
             "/personal-lists/items/move",

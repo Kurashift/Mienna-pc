@@ -50,6 +50,7 @@ import { NavigationRail, type NavTab } from "./components/NavigationRail";
 import { useAppearance } from "./theme";
 import { PageDeletionUndoBar } from "./components/PageDeletionUndoBar";
 import { PersonalListsView } from "./components/PersonalListsView";
+import { UndoPillBar } from "./components/UndoPillBar";
 import {
   ReaderView,
   type RandomHistoryEntry,
@@ -62,6 +63,7 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { WorkDetailView } from "./components/WorkDetailView";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 import { usePageDeletionQueue } from "./hooks/usePageDeletionQueue";
+import { useUndoPill } from "./hooks/useUndoPill";
 
 interface ReaderSession {
   chapterId: number;
@@ -75,7 +77,19 @@ interface SelectedWorkState {
 }
 
 const SHELF_FILTER_STORAGE_KEY = "mienna.shelf.filter.v1";
+const LAST_VISITED_WORK_STORAGE_KEY = "mienna.lastVisitedWorkId.v1";
 const EMPTY_STRING_ARRAY: string[] = [];
+
+function loadInitialLastVisitedWorkId(): number | null {
+  try {
+    const raw = localStorage.getItem(LAST_VISITED_WORK_STORAGE_KEY);
+    if (!raw) return null;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  } catch {
+    return null;
+  }
+}
 
 function loadInitialShelfFilter(): ShelfFilterState {
   const defaults: ShelfFilterState = {
@@ -158,6 +172,29 @@ export function App() {
   const [selectedWork, setSelectedWork] = useState<SelectedWorkState | null>(
     null,
   );
+  const [lastVisitedWorkId, setLastVisitedWorkId] = useState<number | null>(
+    loadInitialLastVisitedWorkId,
+  );
+  const [locateWorkSignal, setLocateWorkSignal] = useState<{
+    workId: number | null;
+    token: number;
+  } | null>(null);
+  const [resumeInDetailSignal, setResumeInDetailSignal] = useState(0);
+  const rememberVisitedWork = useCallback((workId: number) => {
+    setLastVisitedWorkId(workId);
+    try {
+      localStorage.setItem(LAST_VISITED_WORK_STORAGE_KEY, String(workId));
+    } catch {
+      // ignore
+    }
+  }, []);
+  const openWorkDetail = useCallback(
+    (workId: number, markFilter?: MarkFilterMode) => {
+      rememberVisitedWork(workId);
+      setSelectedWork({ workId, markFilter });
+    },
+    [rememberVisitedWork],
+  );
   const [readerSession, setReaderSession] = useState<ReaderSession | null>(
     null,
   );
@@ -202,6 +239,15 @@ export function App() {
       bumpRefresh();
     },
     onFailed: (_chapterId, message) => {
+      showNotice(message);
+    },
+  });
+
+  const undoPill = useUndoPill({
+    onUndone: () => {
+      bumpRefresh();
+    },
+    onUndoFailed: (message) => {
       showNotice(message);
     },
   });
@@ -734,10 +780,13 @@ export function App() {
         pool: "filtered",
         work_id: undefined,
       };
+      if (randomScope?.anchor_work_id) {
+        rememberVisitedWork(randomScope.anchor_work_id);
+      }
       setRandomStack([]);
       setReaderSession({ chapterId, initialPage, randomScope: mergedScope });
     },
-    [buildActiveShelfRandomScope],
+    [buildActiveShelfRandomScope, rememberVisitedWork],
   );
 
   const handleSelectChapterInReader = useCallback(
@@ -877,16 +926,38 @@ export function App() {
       setReaderSession(null);
       setRandomStack([]);
       setActiveTab("library");
-      setSelectedWork({ workId });
+      openWorkDetail(workId);
       bumpRefresh();
       void triggerSilentRelaySync(3_000).then((synced) => {
         if (synced) bumpRefresh();
       });
     },
-    [bumpRefresh],
+    [bumpRefresh, openWorkDetail],
   );
 
+  const handleGoHome = useCallback(() => {
+    setSelectedWork(null);
+    setActiveTab("library");
+    setActiveTagFilter(null);
+    // 若已在藏库主页，顺滑滚回顶部
+    window.dispatchEvent(new CustomEvent("mienna:library-scroll-top"));
+  }, []);
+
   const handleSelectTab = (tab: NavTab) => {
+    if (tab === "library") {
+      if (selectedWork !== null) {
+        // 详情页中点击已变形的「续读」胶囊：直接回到该作者上次读到的篇目与页码
+        setResumeInDetailSignal((n) => n + 1);
+        return;
+      }
+      if (activeTab === "library") {
+        // 藏库页中再次点击「藏库」：滚到并高亮上次访问的作品
+        setLocateWorkSignal({ workId: lastVisitedWorkId, token: Date.now() });
+        return;
+      }
+      setActiveTab("library");
+      return;
+    }
     setSelectedWork(null);
     setActiveTab(tab);
   };
@@ -906,6 +977,14 @@ export function App() {
       <NavigationRail
         activeTab={activeTab}
         onSelectTab={handleSelectTab}
+        onGoHome={handleGoHome}
+        libraryActionMode={
+          selectedWork !== null
+            ? "resume"
+            : activeTab === "library"
+              ? "locate"
+              : "default"
+        }
         isDark={appearance.isDark}
         onToggleTheme={appearance.toggleQuickDarkLight}
         sourceMode={sourceMode}
@@ -945,7 +1024,9 @@ export function App() {
               setActiveTab("library");
             }}
             onNotify={showNotice}
+            onShowUndo={undoPill.show}
             refreshSignal={refreshSignal}
+            resumeSignal={resumeInDetailSignal}
           />
         ) : activeTab === "library" ? (
           <LibraryView
@@ -957,19 +1038,19 @@ export function App() {
             onOpenSyncSettings={handleOpenSyncSettings}
             onScanAll={() => void handleScanAll()}
             onOpenAddRoot={() => void handleOpenAddRoot()}
-            onOpenWork={(workId, markFilter) =>
-              setSelectedWork({ workId, markFilter })
-            }
+            onOpenWork={openWorkDetail}
             onOpenReader={handleOpenReader}
             onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
             activeTagFilter={activeTagFilter}
             onClearTagFilter={() => setActiveTagFilter(null)}
             onNotify={showNotice}
+            onShowUndo={undoPill.show}
             onLibraryChanged={() => {
               void loadRoots();
               bumpRefresh();
             }}
             refreshSignal={refreshSignal}
+            locateWorkSignal={locateWorkSignal}
             suspended={
               Boolean(readerSession) || importModalPaths !== null || closeModalOpen
             }
@@ -979,9 +1060,10 @@ export function App() {
             onOpenReader={(chapterId, page) =>
               handleOpenReader(chapterId, page)
             }
-            onOpenWork={(workId) => setSelectedWork({ workId })}
+            onOpenWork={(workId) => openWorkDetail(workId)}
             onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
             onNotify={showNotice}
+            onShowUndo={undoPill.show}
             refreshSignal={refreshSignal}
           />
         ) : activeTab === "history" ? (
@@ -989,8 +1071,9 @@ export function App() {
             onOpenReader={(chapterId, page) =>
               handleOpenReader(chapterId, page)
             }
-            onOpenWork={(workId) => setSelectedWork({ workId })}
+            onOpenWork={(workId) => openWorkDetail(workId)}
             onNotify={showNotice}
+            onShowUndo={undoPill.show}
             refreshSignal={refreshSignal}
           />
         ) : (
@@ -1137,6 +1220,15 @@ export function App() {
         batch={pageDeletion.batch}
         onUndo={pageDeletion.undo}
         onHoverChange={pageDeletion.setPaused}
+      />
+
+      {/* App 级 5 秒全局操作撤销胶囊（已读/未读/珍藏/清单/历史移除，支持悬停暂停与 Ctrl+Z） */}
+      <UndoPillBar
+        pill={undoPill.pill}
+        onUndo={() => void undoPill.undo()}
+        onDismiss={undoPill.dismiss}
+        onHoverChange={undoPill.setPaused}
+        lifted={pageDeletion.batch !== null}
       />
 
       {notice && (

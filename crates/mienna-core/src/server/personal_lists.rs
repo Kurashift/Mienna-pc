@@ -276,6 +276,19 @@ pub async fn batch_remove_personal_list_items_handler(
     Ok(Json(serde_json::json!({ "removed": removed })))
 }
 
+pub async fn batch_restore_personal_list_items_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RemoveItemsRequest>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let db = state.db.clone();
+    let restored = tokio::task::spawn_blocking(move || {
+        let mut conn = db.get_conn()?;
+        personal_lists::restore_personal_list_items(&mut conn, &req.item_ids)
+    })
+    .await??;
+    Ok(Json(serde_json::json!({ "restored": restored })))
+}
+
 pub async fn move_personal_list_items_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MoveItemsRequest>,
@@ -357,6 +370,19 @@ pub async fn hide_history_handler(
     })
     .await??;
     Ok(Json(serde_json::json!({ "hidden": hidden })))
+}
+
+pub async fn unhide_history_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HideHistoryRequest>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let db = state.db.clone();
+    let restored = tokio::task::spawn_blocking(move || {
+        let mut conn = db.get_conn()?;
+        personal_lists::unhide_history_entries(&mut conn, &req.chapter_ids, &req.ledger_keys)
+    })
+    .await??;
+    Ok(Json(serde_json::json!({ "restored": restored })))
 }
 
 pub async fn clear_history_handler(

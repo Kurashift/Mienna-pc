@@ -38,12 +38,15 @@ import {
   deleteCollection,
   fetchCollections,
   fetchPersonalLists,
+  fetchWorkDetail,
   fetchWorks,
+  restoreChaptersSnapshot,
   revealInExplorer,
   setWorkReadState,
   trashWork,
   updateCollection,
   workCoverUrl,
+  type ChapterSnapshotEntry,
   type CollectionItem,
   type FilterCounts,
   type LibraryRootItem,
@@ -58,6 +61,7 @@ import {
 } from "../api/client";
 import { useGridDensity } from "../hooks/useGridDensity";
 import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
+import type { ShowUndoFn } from "../hooks/useUndoPill";
 import {
   dateAxisFullLabel,
   dateBucketLabel,
@@ -79,7 +83,15 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
-import { MarqueeOverlay, useMarqueeSelection } from "./MarqueeSelection";
+import {
+  MarqueeOverlay,
+  SELECTED_CHECK_BADGE_CLASS,
+  SELECTED_COVER_TINT_CLASS,
+  SELECTED_GRID_CARD_CLASS,
+  SELECTED_LIST_ROW_CLASS,
+  UNSELECTED_CHECK_BADGE_CLASS,
+  useMarqueeSelection,
+} from "./MarqueeSelection";
 import { DiceHeartIcon, DiceIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import { SelectionActionBar } from "./SelectionActionBar";
@@ -130,8 +142,10 @@ interface LibraryViewProps {
   activeTagFilter: TagItem | null;
   onClearTagFilter: () => void;
   onNotify: (msg: string) => void;
+  onShowUndo: ShowUndoFn;
   onLibraryChanged: () => void;
   refreshSignal: number;
+  locateWorkSignal?: { workId: number | null; token: number } | null;
   suspended?: boolean;
 }
 
@@ -220,8 +234,10 @@ export function LibraryView({
   activeTagFilter,
   onClearTagFilter,
   onNotify,
+  onShowUndo,
   onLibraryChanged,
   refreshSignal,
+  locateWorkSignal = null,
   suspended = false,
 }: LibraryViewProps) {
   const [displayMode, setDisplayMode] =
@@ -357,6 +373,71 @@ export function LibraryView({
   const [latestOpenedWorkId, setLatestOpenedWorkId] = useState<number | null>(
     null,
   );
+  const [highlightedWorkId, setHighlightedWorkId] = useState<number | null>(
+    null,
+  );
+  const highlightTimerRef = useRef<number | null>(null);
+  const lastHandledLocateTokenRef = useRef<number>(0);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const onScrollTop = () => {
+      galleryScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    };
+    window.addEventListener("mienna:library-scroll-top", onScrollTop);
+    return () =>
+      window.removeEventListener("mienna:library-scroll-top", onScrollTop);
+  }, []);
+
+  useEffect(() => {
+    if (!locateWorkSignal) return;
+    if (locateWorkSignal.token === lastHandledLocateTokenRef.current) return;
+    lastHandledLocateTokenRef.current = locateWorkSignal.token;
+
+    const preferredId =
+      locateWorkSignal.workId !== null &&
+      works.some((w) => w.id === locateWorkSignal.workId)
+        ? locateWorkSignal.workId
+        : latestOpenedWorkId !== null &&
+            works.some((w) => w.id === latestOpenedWorkId)
+          ? latestOpenedWorkId
+          : null;
+
+    if (preferredId === null) {
+      onNotify(
+        locateWorkSignal.workId !== null || latestOpenedWorkId !== null
+          ? "上次访问的作品不在当前筛选中"
+          : "暂无最近访问的作品",
+      );
+      return;
+    }
+
+    const container = galleryScrollRef.current;
+    const targetEl = container?.querySelector<HTMLElement>(
+      `[data-selectable-id="${preferredId}"]`,
+    );
+    if (targetEl) {
+      targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    setHighlightedWorkId(null);
+    window.requestAnimationFrame(() => {
+      setHighlightedWorkId(preferredId);
+    });
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedWorkId(null);
+      highlightTimerRef.current = null;
+    }, 1650);
+  }, [locateWorkSignal, works, latestOpenedWorkId, onNotify]);
   const [loading, setLoading] = useState(false);
   const fetchSeqRef = useRef(0);
 
@@ -728,14 +809,14 @@ export function LibraryView({
       {
         type: "item",
         id: "categories",
-        label: "设置书架分类…",
+        label: "书架分类…",
         icon: Tag,
         onSelect: () => setCategoryPickerWork(work),
       },
       {
         type: "item",
         id: "personal_lists",
-        label: "加入清单…",
+        label: "个人清单…",
         icon: ListPlus,
         onSelect: () => setPersonalListPickerWork(work),
       },
@@ -745,11 +826,38 @@ export function LibraryView({
         label: isFinished ? "全部标为未读" : "全部标为已读",
         icon: isFinished ? Circle : CheckCircle2,
         onSelect: () => {
-          void setWorkReadState(work.id, !isFinished)
-            .then(() => void loadData())
-            .catch((err) =>
-              onNotify(err instanceof Error ? err.message : "操作失败"),
-            );
+          const nextRead = !isFinished;
+          void (async () => {
+            try {
+              const detailBefore = await fetchWorkDetail(work.id).catch(
+                () => null,
+              );
+              const snaps: ChapterSnapshotEntry[] = (
+                detailBefore?.chapters ?? []
+              ).map((c) => ({
+                chapter_id: c.id,
+                restore_read_state: true,
+                is_read: c.is_read,
+                read_page: c.read_page,
+                marked_read_at: c.marked_read_at,
+                last_read_at: c.last_read_at,
+              }));
+              await setWorkReadState(work.id, nextRead);
+              void loadData();
+              if (snaps.length > 0) {
+                onShowUndo(
+                  nextRead
+                    ? `已将「${work.display_title}」全部标为已读`
+                    : `已将「${work.display_title}」全部标为未读`,
+                  async () => {
+                    await restoreChaptersSnapshot(snaps);
+                  },
+                );
+              }
+            } catch (err) {
+              onNotify(err instanceof Error ? err.message : "操作失败");
+            }
+          })();
         },
       },
       { type: "divider", id: "d2" },
@@ -1554,6 +1662,7 @@ export function LibraryView({
               <div className="flex w-full shrink-0 flex-col divide-y divide-outline-variant/35 overflow-hidden rounded-xl border border-outline-variant/45 bg-surface-container-low">
                 {items.map((work, idx) => {
                   const isLatestOpened = work.id === latestOpenedWorkId;
+                  const isLocatedHighlight = work.id === highlightedWorkId;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
                   const navIdx = navIndexMap.get(work.id) ?? idx;
@@ -1580,17 +1689,17 @@ export function LibraryView({
                       }}
                       className={`group flex min-h-[68px] shrink-0 cursor-pointer items-center gap-3.5 px-4 py-2 transition-colors select-none ${
                         isSelected
-                          ? "bg-secondary-container/65"
+                          ? SELECTED_LIST_ROW_CLASS
                           : isKbFocused
                             ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
                             : "hover:bg-surface-container-high"
-                      }`}
+                      } ${isLocatedHighlight ? "animate-locate-pulse rounded" : ""}`}
                     >
                       {marquee.selectionMode && (
                         <span
                           className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
                             isSelected
-                              ? "border-primary bg-primary text-on-primary"
+                              ? SELECTED_CHECK_BADGE_CLASS
                               : "border-outline-variant"
                           }`}
                         >
@@ -1704,6 +1813,7 @@ export function LibraryView({
               <div className="grid shrink-0 gap-3" style={gridStyle}>
                 {items.map((work, idx) => {
                   const isLatestOpened = work.id === latestOpenedWorkId;
+                  const isLocatedHighlight = work.id === highlightedWorkId;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
                   const navIdx = navIndexMap.get(work.id) ?? idx;
@@ -1723,10 +1833,12 @@ export function LibraryView({
                         setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
                       className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-                        isSelected || isKbFocused
-                          ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                          : ""
-                      }`}
+                        isSelected
+                          ? SELECTED_GRID_CARD_CLASS
+                          : isKbFocused
+                            ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+                            : ""
+                      } ${isLocatedHighlight ? "animate-locate-pulse" : ""}`}
                     >
                       <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
                         <CoverImage
@@ -1735,14 +1847,15 @@ export function LibraryView({
                           eager={idx < 36}
                           className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
                         />
+                        {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
 
                         {/* 多选勾选角标 */}
                         {marquee.selectionMode && (
                           <div
                             className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border transition-colors ${
                               isSelected
-                                ? "border-primary bg-primary text-on-primary"
-                                : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+                                ? SELECTED_CHECK_BADGE_CLASS
+                                : UNSELECTED_CHECK_BADGE_CLASS
                             }`}
                           >
                             {isSelected && (
@@ -1888,7 +2001,7 @@ export function LibraryView({
       </div>
 
       {/* 框选矩形遮罩 */}
-      <MarqueeOverlay rect={marquee.marqueeRect} />
+      <MarqueeOverlay overlayRef={marquee.overlayRef} />
 
       {/* Ctrl+滚轮 密度缩放轻提示 */}
       {densityToast && (
@@ -1915,7 +2028,7 @@ export function LibraryView({
             },
             {
               id: "personal_list",
-              label: "加入清单",
+              label: "个人清单",
               icon: <ListPlus className="h-3.5 w-3.5" />,
               onClick: () =>
                 setBatchListWorkIds(Array.from(marquee.selectedIds)),
@@ -1933,17 +2046,45 @@ export function LibraryView({
                   icon: <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />,
                   onClick: () => {
                     const ids = Array.from(marquee.selectedIds);
-                    void batchWorks({
-                      work_ids: ids,
-                      action: "set_read_state",
-                      is_read: true,
-                    })
-                      .then(() => {
-                        onNotify(`已将 ${ids.length} 部全部标为已读`);
+                    void (async () => {
+                      try {
+                        const details = await Promise.all(
+                          ids.map((wid) =>
+                            fetchWorkDetail(wid).catch(() => null),
+                          ),
+                        );
+                        const snaps: ChapterSnapshotEntry[] = details.flatMap(
+                          (d) =>
+                            (d?.chapters ?? []).map((c) => ({
+                              chapter_id: c.id,
+                              restore_read_state: true,
+                              is_read: c.is_read,
+                              read_page: c.read_page,
+                              marked_read_at: c.marked_read_at,
+                              last_read_at: c.last_read_at,
+                            })),
+                        );
+                        await batchWorks({
+                          work_ids: ids,
+                          action: "set_read_state",
+                          is_read: true,
+                        });
                         marquee.clearSelection();
                         void loadData();
-                      })
-                      .catch(() => {});
+                        if (snaps.length > 0) {
+                          onShowUndo(
+                            `已将 ${ids.length} 部全部标为已读`,
+                            async () => {
+                              await restoreChaptersSnapshot(snaps);
+                            },
+                          );
+                        } else {
+                          onNotify(`已将 ${ids.length} 部全部标为已读`);
+                        }
+                      } catch {
+                        // ignore
+                      }
+                    })();
                   },
                 },
                 {
@@ -1952,17 +2093,45 @@ export function LibraryView({
                   icon: <Circle className="h-3.5 w-3.5" />,
                   onClick: () => {
                     const ids = Array.from(marquee.selectedIds);
-                    void batchWorks({
-                      work_ids: ids,
-                      action: "set_read_state",
-                      is_read: false,
-                    })
-                      .then(() => {
-                        onNotify(`已将 ${ids.length} 部全部标为未读`);
+                    void (async () => {
+                      try {
+                        const details = await Promise.all(
+                          ids.map((wid) =>
+                            fetchWorkDetail(wid).catch(() => null),
+                          ),
+                        );
+                        const snaps: ChapterSnapshotEntry[] = details.flatMap(
+                          (d) =>
+                            (d?.chapters ?? []).map((c) => ({
+                              chapter_id: c.id,
+                              restore_read_state: true,
+                              is_read: c.is_read,
+                              read_page: c.read_page,
+                              marked_read_at: c.marked_read_at,
+                              last_read_at: c.last_read_at,
+                            })),
+                        );
+                        await batchWorks({
+                          work_ids: ids,
+                          action: "set_read_state",
+                          is_read: false,
+                        });
                         marquee.clearSelection();
                         void loadData();
-                      })
-                      .catch(() => {});
+                        if (snaps.length > 0) {
+                          onShowUndo(
+                            `已将 ${ids.length} 部全部标为未读`,
+                            async () => {
+                              await restoreChaptersSnapshot(snaps);
+                            },
+                          );
+                        } else {
+                          onNotify(`已将 ${ids.length} 部全部标为未读`);
+                        }
+                      } catch {
+                        // ignore
+                      }
+                    })();
                   },
                 },
               ],

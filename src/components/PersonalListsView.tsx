@@ -35,6 +35,8 @@ import {
   folderCoverUrl,
   movePersonalListItems,
   removePersonalListItems,
+  restoreChaptersSnapshot,
+  restorePersonalListItems,
   setChapterGoodDoujin,
   updateChapterProgress,
   updatePersonalList,
@@ -48,6 +50,7 @@ import {
   type RandomPickRequest,
 } from "../api/client";
 import { useGridDensity } from "../hooks/useGridDensity";
+import type { ShowUndoFn } from "../hooks/useUndoPill";
 import { computeChapterProgressUi } from "../reader/readingSession";
 import {
   ConfirmDialog,
@@ -56,7 +59,15 @@ import {
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
-import { MarqueeOverlay, useMarqueeSelection } from "./MarqueeSelection";
+import {
+  MarqueeOverlay,
+  SELECTED_CHECK_BADGE_CLASS,
+  SELECTED_COVER_TINT_CLASS,
+  SELECTED_GRID_CARD_CLASS,
+  SELECTED_LIST_ROW_CLASS,
+  UNSELECTED_CHECK_BADGE_CLASS,
+  useMarqueeSelection,
+} from "./MarqueeSelection";
 import { SelectionActionBar } from "./SelectionActionBar";
 import { DiceHeartIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
@@ -80,6 +91,7 @@ interface PersonalListsViewProps {
   onOpenWork: (workId: number) => void;
   onRandomPick?: (scope: RandomPickRequest) => void;
   onNotify: (msg: string) => void;
+  onShowUndo: ShowUndoFn;
   refreshSignal: number;
 }
 
@@ -238,6 +250,7 @@ export function PersonalListsView({
   onOpenWork,
   onRandomPick,
   onNotify,
+  onShowUndo,
   refreshSignal,
 }: PersonalListsViewProps) {
   const [lists, setLists] = useState<PersonalListSummary[]>([]);
@@ -356,16 +369,28 @@ export function PersonalListsView({
     return () => window.clearTimeout(timer);
   }, [queryText]);
 
+  const listsSeqRef = useRef(0);
+  const contentSeqRef = useRef(0);
+  const activeTabRef = useRef<ActiveTabMode>(activeTab);
+  activeTabRef.current = activeTab;
+  const tabInitializedRef = useRef(false);
+
   const loadLists = useCallback(async () => {
+    const seq = ++listsSeqRef.current;
     try {
       const data = await fetchPersonalLists();
+      if (seq !== listsSeqRef.current) return;
       setLists(data);
-      if (!tabInitialized && data.length > 0) {
-        setActiveTab({ kind: "list", listId: data[0].id });
+      const currentTab = activeTabRef.current;
+      if (!tabInitializedRef.current) {
+        tabInitializedRef.current = true;
+        if (data.length > 0) {
+          setActiveTab({ kind: "list", listId: data[0].id });
+        }
         setTabInitialized(true);
       } else if (
-        activeTab.kind === "list" &&
-        !data.some((l) => l.id === activeTab.listId)
+        currentTab.kind === "list" &&
+        !data.some((l) => l.id === currentTab.listId)
       ) {
         setActiveTab(
           data.length > 0
@@ -374,15 +399,21 @@ export function PersonalListsView({
         );
       }
     } catch {
-      // ignore
+      if (seq !== listsSeqRef.current) return;
+      if (!tabInitializedRef.current) {
+        tabInitializedRef.current = true;
+        setTabInitialized(true);
+      }
     }
-  }, [tabInitialized, activeTab]);
+  }, []);
 
   useEffect(() => {
     void loadLists();
   }, [loadLists, refreshSignal]);
 
   const loadContent = useCallback(async () => {
+    if (!tabInitialized) return;
+    const seq = ++contentSeqRef.current;
     setLoading(true);
     try {
       const q = debouncedQuery || undefined;
@@ -392,21 +423,26 @@ export function PersonalListsView({
           q,
           granularity: "all",
         });
+        if (seq !== contentSeqRef.current) return;
         setListItems(items);
         setChapterItems([]);
       } else if (activeTab.kind === "good_doujin") {
         const items = await fetchGoodDoujins(q);
+        if (seq !== contentSeqRef.current) return;
         setChapterItems(items);
         setListItems([]);
       } else {
         const items = await fetchReadReview(q, 300);
+        if (seq !== contentSeqRef.current) return;
         setChapterItems(items);
         setListItems([]);
       }
     } finally {
-      setLoading(false);
+      if (seq === contentSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [activeTab, debouncedQuery]);
+  }, [activeTab, debouncedQuery, tabInitialized]);
 
   useEffect(() => {
     void loadContent();
@@ -698,10 +734,14 @@ export function PersonalListsView({
         icon: Trash2,
         danger: true,
         onSelect: () => {
-          void deletePersonalListItem(entry.id)
+          const removedId = entry.id;
+          void deletePersonalListItem(removedId)
             .then(() => {
               void loadLists();
               void loadContent();
+              onShowUndo("已从清单移出 1 项", async () => {
+                await restorePersonalListItems([removedId]);
+              });
             })
             .catch(() => {});
         },
@@ -728,7 +768,7 @@ export function PersonalListsView({
     {
       type: "item",
       id: "lists",
-      label: "加入清单…",
+      label: "个人清单…",
       icon: ListPlus,
       onSelect: () =>
         setPickerTarget({
@@ -744,8 +784,16 @@ export function PersonalListsView({
       icon: Heart,
       iconClassName: ch.is_good_doujin ? "text-good-doujin" : undefined,
       onSelect: () => {
-        void setChapterGoodDoujin(ch.id, !ch.is_good_doujin)
-          .then(() => void loadContent())
+        const prevGood = ch.is_good_doujin;
+        void setChapterGoodDoujin(ch.id, !prevGood)
+          .then(() => {
+            void loadContent();
+            onShowUndo(prevGood ? "已移出珍藏" : "已加入珍藏", async () => {
+              await restoreChaptersSnapshot([
+                { chapter_id: ch.id, is_good_doujin: prevGood },
+              ]);
+            });
+          })
           .catch(() => {});
       },
     },
@@ -755,10 +803,23 @@ export function PersonalListsView({
       label: ch.is_read ? "标为未读" : "标为已读",
       icon: ch.is_read ? Circle : CheckCircle2,
       onSelect: () => {
+        const prevSnap = {
+          chapter_id: ch.id,
+          restore_read_state: true,
+          is_read: ch.is_read,
+          read_page: ch.read_page,
+          marked_read_at: ch.marked_read_at,
+          last_read_at: ch.last_read_at,
+        };
         const nextRead = !ch.is_read;
         const targetPage = nextRead ? Math.max(0, ch.page_count - 1) : 0;
         void updateChapterProgress(ch.id, targetPage, { isRead: nextRead })
-          .then(() => void loadContent())
+          .then(() => {
+            void loadContent();
+            onShowUndo(nextRead ? "已标为已读" : "已标为未读", async () => {
+              await restoreChaptersSnapshot([prevSnap]);
+            });
+          })
           .catch(() => {});
       },
     },
@@ -799,9 +860,11 @@ export function PersonalListsView({
         onSelect: () => {
           void removePersonalListItems(itemIds)
             .then(() => {
-              onNotify(`已移出 ${itemIds.length} 话`);
               void loadLists();
               void loadContent();
+              onShowUndo(`已从清单移出 ${itemIds.length} 话`, async () => {
+                await restorePersonalListItems(itemIds);
+              });
             })
             .catch(() => {});
         },
@@ -827,7 +890,7 @@ export function PersonalListsView({
       {
         type: "item",
         id: "lists_all",
-        label: "加入清单…",
+        label: "个人清单…",
         icon: ListPlus,
         onSelect: () =>
           setPickerTarget({
@@ -843,18 +906,25 @@ export function PersonalListsView({
         icon: Heart,
         iconClassName: allGood ? "text-good-doujin" : undefined,
         onSelect: () => {
+          const snaps = node.chapters.map((c) => ({
+            chapter_id: c.id,
+            is_good_doujin: c.is_good_doujin,
+          }));
           void batchChapters({
             chapter_ids: chapterIds,
             action: "set_good_doujin",
             active: !allGood,
           })
             .then(() => {
-              onNotify(
+              void loadContent();
+              onShowUndo(
                 allGood
                   ? `已将 ${chapterIds.length} 话移出珍藏`
                   : `已将 ${chapterIds.length} 话加入珍藏`,
+                async () => {
+                  await restoreChaptersSnapshot(snaps);
+                },
               );
-              void loadContent();
             })
             .catch(() => {});
         },
@@ -865,18 +935,29 @@ export function PersonalListsView({
         label: allRead ? "整组标为未读" : "整组标为已读",
         icon: allRead ? Circle : CheckCircle2,
         onSelect: () => {
+          const snaps = node.chapters.map((c) => ({
+            chapter_id: c.id,
+            restore_read_state: true,
+            is_read: c.is_read,
+            read_page: c.read_page,
+            marked_read_at: c.marked_read_at,
+            last_read_at: c.last_read_at,
+          }));
           void batchChapters({
             chapter_ids: chapterIds,
             action: "set_read_state",
             is_read: !allRead,
           })
             .then(() => {
-              onNotify(
+              void loadContent();
+              onShowUndo(
                 allRead
                   ? `已将 ${chapterIds.length} 话标为未读`
                   : `已将 ${chapterIds.length} 话标为已读`,
+                async () => {
+                  await restoreChaptersSnapshot(snaps);
+                },
               );
-              void loadContent();
             })
             .catch(() => {});
         },
@@ -930,9 +1011,7 @@ export function PersonalListsView({
           setEntryMenu({ x: e.clientX, y: e.clientY, entry });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected
-            ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-            : ""
+          isSelected ? SELECTED_GRID_CARD_CLASS : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -944,12 +1023,13 @@ export function PersonalListsView({
             }`}
           />
 
+          {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
           {marquee.selectionMode ? (
             <div
               className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
                 isSelected
-                  ? "border-primary bg-primary text-on-primary"
-                  : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+                  ? SELECTED_CHECK_BADGE_CLASS
+                  : UNSELECTED_CHECK_BADGE_CLASS
               }`}
             >
               {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
@@ -1055,7 +1135,7 @@ export function PersonalListsView({
         }}
         className={`group flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
-            ? "bg-secondary-container/65"
+            ? SELECTED_LIST_ROW_CLASS
             : "hover:bg-surface-container-high"
         }`}
       >
@@ -1063,7 +1143,7 @@ export function PersonalListsView({
           <span
             className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
               isSelected
-                ? "border-primary bg-primary text-on-primary"
+                ? SELECTED_CHECK_BADGE_CLASS
                 : "border-outline-variant"
             }`}
           >
@@ -1130,9 +1210,7 @@ export function PersonalListsView({
           setChapterMenu({ x: e.clientX, y: e.clientY, chapter: ch });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected
-            ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-            : ""
+          isSelected ? SELECTED_GRID_CARD_CLASS : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -1144,12 +1222,13 @@ export function PersonalListsView({
             }`}
           />
 
+          {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
           {marquee.selectionMode ? (
             <div
               className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
                 isSelected
-                  ? "border-primary bg-primary text-on-primary"
-                  : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+                  ? SELECTED_CHECK_BADGE_CLASS
+                  : UNSELECTED_CHECK_BADGE_CLASS
               }`}
             >
               {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
@@ -1248,7 +1327,7 @@ export function PersonalListsView({
         }}
         className={`flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
-            ? "bg-secondary-container/65"
+            ? SELECTED_LIST_ROW_CLASS
             : "hover:bg-surface-container-high"
         }`}
       >
@@ -1256,7 +1335,7 @@ export function PersonalListsView({
           <span
             className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
               isSelected
-                ? "border-primary bg-primary text-on-primary"
+                ? SELECTED_CHECK_BADGE_CLASS
                 : "border-outline-variant"
             }`}
           >
@@ -1340,9 +1419,7 @@ export function PersonalListsView({
           });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected
-            ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-            : ""
+          isSelected ? SELECTED_GRID_CARD_CLASS : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -1351,12 +1428,13 @@ export function PersonalListsView({
             alt={node.folderTitle}
             className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
           />
+          {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
           {marquee.selectionMode ? (
             <div
               className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
                 isSelected
-                  ? "border-primary bg-primary text-on-primary"
-                  : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+                  ? SELECTED_CHECK_BADGE_CLASS
+                  : UNSELECTED_CHECK_BADGE_CLASS
               }`}
             >
               {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
@@ -1430,7 +1508,7 @@ export function PersonalListsView({
         }}
         className={`group flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
-            ? "bg-secondary-container/65"
+            ? SELECTED_LIST_ROW_CLASS
             : "hover:bg-surface-container-high"
         }`}
       >
@@ -1438,7 +1516,7 @@ export function PersonalListsView({
           <span
             className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
               isSelected
-                ? "border-primary bg-primary text-on-primary"
+                ? SELECTED_CHECK_BADGE_CLASS
                 : "border-outline-variant"
             }`}
           >
@@ -1501,9 +1579,7 @@ export function PersonalListsView({
           });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected
-            ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-            : ""
+          isSelected ? SELECTED_GRID_CARD_CLASS : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -1512,12 +1588,13 @@ export function PersonalListsView({
             alt={node.folderTitle}
             className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
           />
+          {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
           {marquee.selectionMode ? (
             <div
               className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
                 isSelected
-                  ? "border-primary bg-primary text-on-primary"
-                  : "border-cover-badge-fg/70 bg-cover-badge-bg/80"
+                  ? SELECTED_CHECK_BADGE_CLASS
+                  : UNSELECTED_CHECK_BADGE_CLASS
               }`}
             >
               {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
@@ -1589,7 +1666,7 @@ export function PersonalListsView({
         }}
         className={`flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
-            ? "bg-secondary-container/65"
+            ? SELECTED_LIST_ROW_CLASS
             : "hover:bg-surface-container-high"
         }`}
       >
@@ -1597,7 +1674,7 @@ export function PersonalListsView({
           <span
             className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
               isSelected
-                ? "border-primary bg-primary text-on-primary"
+                ? SELECTED_CHECK_BADGE_CLASS
                 : "border-outline-variant"
             }`}
           >
@@ -1979,7 +2056,7 @@ export function PersonalListsView({
       </div>
 
       {/* 框选矩形遮罩 */}
-      <MarqueeOverlay rect={marquee.marqueeRect} />
+      <MarqueeOverlay overlayRef={marquee.overlayRef} />
 
       {/* Ctrl+滚轮 密度缩放轻提示 */}
       {densityToast && (
@@ -2015,7 +2092,7 @@ export function PersonalListsView({
               : [
                   {
                     id: "add_list",
-                    label: "加入清单",
+                    label: "个人清单",
                     icon: <ListPlus className="h-3.5 w-3.5" />,
                     onClick: () =>
                       setPickerTarget({
@@ -2036,6 +2113,13 @@ export function PersonalListsView({
                     ),
                     onClick: () => {
                       const ids = selectedExpandedIds;
+                      const idSet = new Set(ids);
+                      const snaps = chapterItems
+                        .filter((c) => idSet.has(c.id))
+                        .map((c) => ({
+                          chapter_id: c.id,
+                          is_good_doujin: c.is_good_doujin,
+                        }));
                       const removing = activeTab.kind === "good_doujin";
                       void batchChapters({
                         chapter_ids: ids,
@@ -2044,12 +2128,15 @@ export function PersonalListsView({
                       })
                         .then(() => {
                           marquee.clearSelection();
-                          onNotify(
+                          void loadContent();
+                          onShowUndo(
                             removing
                               ? `已将 ${ids.length} 篇移出珍藏`
                               : `已将 ${ids.length} 篇加入珍藏`,
+                            async () => {
+                              await restoreChaptersSnapshot(snaps);
+                            },
                           );
-                          void loadContent();
                         })
                         .catch(() => {});
                     },
@@ -2065,6 +2152,17 @@ export function PersonalListsView({
                       ),
                     onClick: () => {
                       const ids = selectedExpandedIds;
+                      const idSet = new Set(ids);
+                      const snaps = chapterItems
+                        .filter((c) => idSet.has(c.id))
+                        .map((c) => ({
+                          chapter_id: c.id,
+                          restore_read_state: true,
+                          is_read: c.is_read,
+                          read_page: c.read_page,
+                          marked_read_at: c.marked_read_at,
+                          last_read_at: c.last_read_at,
+                        }));
                       const markRead = activeTab.kind !== "read_review";
                       void batchChapters({
                         chapter_ids: ids,
@@ -2073,12 +2171,15 @@ export function PersonalListsView({
                       })
                         .then(() => {
                           marquee.clearSelection();
-                          onNotify(
+                          void loadContent();
+                          onShowUndo(
                             markRead
                               ? `已将 ${ids.length} 篇标为已读`
                               : `已将 ${ids.length} 篇标为未读`,
+                            async () => {
+                              await restoreChaptersSnapshot(snaps);
+                            },
                           );
-                          void loadContent();
                         })
                         .catch(() => {});
                     },
@@ -2095,9 +2196,11 @@ export function PersonalListsView({
                     void removePersonalListItems(ids)
                       .then(() => {
                         marquee.clearSelection();
-                        onNotify(`已移出 ${ids.length} 项`);
                         void loadLists();
                         void loadContent();
+                        onShowUndo(`已从清单移出 ${ids.length} 项`, async () => {
+                          await restorePersonalListItems(ids);
+                        });
                       })
                       .catch(() => {});
                   },
@@ -2198,7 +2301,8 @@ export function PersonalListsView({
                         title="从当前清单移出"
                         onClick={(e) => {
                           e.stopPropagation();
-                          void deletePersonalListItem(entry.id)
+                          const removedId = entry.id;
+                          void deletePersonalListItem(removedId)
                             .then(() => {
                               setOpenedFolderModal((prev) =>
                                 prev && prev.kind === "list"
@@ -2207,13 +2311,16 @@ export function PersonalListsView({
                                     : {
                                         ...prev,
                                         entries: prev.entries.filter(
-                                          (x) => x.id !== entry.id,
+                                          (x) => x.id !== removedId,
                                         ),
                                       }
                                   : prev,
                               );
                               void loadLists();
                               void loadContent();
+                              onShowUndo("已从清单移出 1 项", async () => {
+                                await restorePersonalListItems([removedId]);
+                              });
                             })
                             .catch(() => {});
                         }}
@@ -2268,6 +2375,11 @@ export function PersonalListsView({
                                     : prev,
                                 );
                                 void loadContent();
+                                onShowUndo("已移出珍藏", async () => {
+                                  await restoreChaptersSnapshot([
+                                    { chapter_id: ch.id, is_good_doujin: true },
+                                  ]);
+                                });
                               })
                               .catch(() => {});
                           }}

@@ -748,6 +748,39 @@ pub fn remove_personal_list_items(conn: &mut Connection, item_ids: &[i64]) -> Co
     Ok(removed)
 }
 
+/// 单事务恢复被软删除的个人清单条目（保留原备注、原添加时间并重同步默认「标记」清单）。
+pub fn restore_personal_list_items(conn: &mut Connection, item_ids: &[i64]) -> CoreResult<usize> {
+    if item_ids.is_empty() {
+        return Ok(0);
+    }
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    let mut restored = 0usize;
+    for &item_id in item_ids {
+        let meta: Option<(i64, i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT list_id, work_id, chapter_id
+                 FROM personal_list_items
+                 WHERE id = ?1 AND deleted_at IS NOT NULL",
+                [item_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((lid, wid, cid_opt)) = meta {
+            tx.execute(
+                "UPDATE personal_list_items SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+                params![now, item_id],
+            )?;
+            if let Some(cid) = cid_opt {
+                sync_default_marks_to_chapter_flag(&tx, lid, cid, wid, true, now)?;
+            }
+            restored += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(restored)
+}
+
 pub fn move_personal_list_items(
     conn: &mut Connection,
     item_ids: &[i64],
@@ -1288,6 +1321,56 @@ pub fn hide_history_entries(
     Ok(count)
 }
 
+/// 撤销历史移除：将指定篇目与账本记录恢复为历史可见状态。
+pub fn unhide_history_entries(
+    conn: &mut Connection,
+    chapter_ids: &[i64],
+    ledger_keys: &[String],
+) -> CoreResult<usize> {
+    let now = now_unix_ms();
+    let tx = conn.transaction()?;
+    let mut count = 0usize;
+
+    for &cid in chapter_ids {
+        let rel: Option<String> = tx
+            .query_row("SELECT rel_path FROM chapters WHERE id = ?1", [cid], |r| r.get(0))
+            .optional()?;
+        let affected = tx.execute(
+            "UPDATE chapters
+             SET history_hidden_at = NULL,
+                 history_visibility_updated_at = ?1,
+                 updated_at = MAX(updated_at, ?1)
+             WHERE id = ?2",
+            params![now, cid],
+        )?;
+        if affected > 0 {
+            count += 1;
+            if let Some(r) = rel {
+                let norm = normalize_rel_path(&r);
+                tx.execute(
+                    "UPDATE reading_ledger
+                     SET hidden = 0, visibility_updated_at = ?1, updated_at = MAX(updated_at, ?1)
+                     WHERE source_id = 0 AND chapter_url = ?2",
+                    params![now, norm],
+                )?;
+            }
+        }
+    }
+
+    for key in ledger_keys {
+        let affected = tx.execute(
+            "UPDATE reading_ledger
+             SET hidden = 0, visibility_updated_at = ?1, updated_at = MAX(updated_at, ?1)
+             WHERE record_key = ?2",
+            params![now, key],
+        )?;
+        count += affected;
+    }
+
+    tx.commit()?;
+    Ok(count)
+}
+
 pub fn clear_all_history(conn: &mut Connection) -> CoreResult<usize> {
     let now = now_unix_ms();
     let tx = conn.transaction()?;
@@ -1309,4 +1392,128 @@ pub fn clear_all_history(conn: &mut Connection) -> CoreResult<usize> {
     )?;
     tx.commit()?;
     Ok(c1 + c2)
+}
+
+#[cfg(test)]
+mod undo_restore_tests {
+    use super::*;
+    use crate::db::{
+        queries::{self, ChapterSnapshotEntry, RestoreChaptersSnapshotRequest},
+        Database,
+    };
+
+    #[test]
+    fn undo_restore_chapters_list_items_and_history_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("undo_test.db");
+        let db = Database::open(&db_path).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+
+        // 1. 建立最小书库根、作品与篇目（中途在读 7/20 页 + 珍藏）
+        conn.execute(
+            "INSERT INTO library_roots (id, name, path, created_at, updated_at) VALUES (1, 'R', 'D:/R', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO works (id, sync_uid, root_id, rel_path, original_title, is_single_chapter, created_at, updated_at)
+             VALUES (10, 'w-10', 1, 'AuthorA', 'AuthorA', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chapters (id, sync_uid, work_id, rel_path, original_title, source_type, page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at)
+             VALUES (100, 'c-100', 10, 'AuthorA/ep1.cbz', 'ep1', 'zip', 20, 7, 0, ?1, ?1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO good_doujins (chapter_id, work_id, marked_at, updated_at, deleted_at)
+             VALUES (100, 10, ?1, ?1, NULL)",
+            [now],
+        )
+        .unwrap();
+
+        // 模拟误标为已读 + 移出珍藏，再用 restore_chapters_snapshot 精准回滚
+        queries::update_chapter_progress(&conn, 100, 19, Some(true), Some(true), None).unwrap();
+        conn.execute(
+            "UPDATE good_doujins SET deleted_at = ?1 WHERE chapter_id = 100",
+            [now + 10],
+        )
+        .unwrap();
+
+        let resp = queries::restore_chapters_snapshot(
+            &mut conn,
+            &RestoreChaptersSnapshotRequest {
+                items: vec![ChapterSnapshotEntry {
+                    chapter_id: 100,
+                    restore_read_state: true,
+                    is_read: Some(false),
+                    read_page: Some(7),
+                    marked_read_at: None,
+                    last_read_at: Some(now),
+                    is_good_doujin: Some(true),
+                }],
+            },
+        )
+        .unwrap();
+        assert_eq!(resp.affected, 1);
+
+        let (read_page, is_read): (i64, i64) = conn
+            .query_row(
+                "SELECT read_page, is_read FROM chapters WHERE id = 100",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(read_page, 7);
+        assert_eq!(is_read, 0);
+        let good_deleted: Option<i64> = conn
+            .query_row(
+                "SELECT deleted_at FROM good_doujins WHERE chapter_id = 100",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(good_deleted.is_none());
+
+        // 2. 个人清单移出 -> restore_personal_list_items 无损恢复（含备注）
+        let list = create_personal_list(&conn, "待看", Some("amber"), Some("bookmark")).unwrap();
+        set_chapter_personal_lists(&mut conn, 100, &[list.id], Some("必重温")).unwrap();
+        let items = list_personal_list_items(&conn, Some(list.id), None, Some("all")).unwrap();
+        assert_eq!(items.len(), 1);
+        let item_id = items[0].id;
+
+        assert_eq!(remove_personal_list_items(&mut conn, &[item_id]).unwrap(), 1);
+        assert!(list_personal_list_items(&conn, Some(list.id), None, Some("all"))
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(restore_personal_list_items(&mut conn, &[item_id]).unwrap(), 1);
+        let restored = list_personal_list_items(&conn, Some(list.id), None, Some("all")).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].note, "必重温");
+
+        // 3. 历史移除 -> unhide_history_entries 恢复可见
+        assert_eq!(hide_history_entries(&mut conn, &[100], &[]).unwrap(), 1);
+        let hidden_at: Option<i64> = conn
+            .query_row(
+                "SELECT history_hidden_at FROM chapters WHERE id = 100",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(hidden_at.is_some());
+
+        assert_eq!(unhide_history_entries(&mut conn, &[100], &[]).unwrap(), 1);
+        let restored_hidden: Option<i64> = conn
+            .query_row(
+                "SELECT history_hidden_at FROM chapters WHERE id = 100",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(restored_hidden.is_none());
+    }
 }

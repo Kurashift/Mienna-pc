@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { ImageOff } from "lucide-react";
 
 interface CoverImageProps {
@@ -8,7 +8,7 @@ interface CoverImageProps {
   eager?: boolean;
 }
 
-export function CoverImage({
+export const CoverImage = memo(function CoverImage({
   src,
   alt,
   className = "",
@@ -42,4 +42,4 @@ export function CoverImage({
       )}
     </div>
   );
-}
+});

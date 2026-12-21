@@ -10,8 +10,9 @@ use crate::{
     db::queries::{
         self, AuthorGroupItem, BatchChaptersRequest, BatchFolderRequest, BatchMutationResponse,
         BatchWorksRequest, ChapterItem, ChaptersListResponse, DirectoryTreeResponse,
-        FolderPatchRequest, HiddenWorkItem, ReorderWorkChaptersRequest, WorkDetailResponse,
-        WorkPatchRequest, WorksListResponse, WorksQuery,
+        FolderPatchRequest, HiddenWorkItem, ReorderWorkChaptersRequest,
+        RestoreChaptersSnapshotRequest, WorkDetailResponse, WorkPatchRequest, WorksListResponse,
+        WorksQuery,
     },
     error::CoreResult,
     library_ops,
@@ -361,6 +362,19 @@ pub async fn batch_chapters_handler(
             let mut conn = db.get_conn()?;
             queries::batch_update_chapters(&mut conn, &req)
         }
+    })
+    .await??;
+    Ok(Json(resp))
+}
+
+pub async fn restore_chapters_snapshot_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RestoreChaptersSnapshotRequest>,
+) -> CoreResult<Json<BatchMutationResponse>> {
+    let db = state.db.clone();
+    let resp = tokio::task::spawn_blocking(move || {
+        let mut conn = db.get_conn()?;
+        queries::restore_chapters_snapshot(&mut conn, &req)
     })
     .await??;
     Ok(Json(resp))

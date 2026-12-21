@@ -43,3 +43,44 @@
     background-color: var(--md-outline);
   }
 }
+
+@keyframes mienna-locate-pulse {
+  0% {
+    box-shadow:
+      0 0 0 0 color-mix(in srgb, var(--md-secondary) 85%, transparent),
+      0 0 0 3px var(--md-secondary);
+  }
+  45% {
+    box-shadow:
+      0 0 0 10px color-mix(in srgb, var(--md-secondary) 0%, transparent),
+      0 0 0 3px var(--md-secondary);
+  }
+  70% {
+    box-shadow:
+      0 0 0 0 color-mix(in srgb, var(--md-secondary) 60%, transparent),
+      0 0 0 2.5px var(--md-secondary);
+  }
+  100% {
+    box-shadow:
+      0 0 0 8px color-mix(in srgb, var(--md-secondary) 0%, transparent),
+      0 0 0 0 color-mix(in srgb, var(--md-secondary) 0%, transparent);
+  }
+}
+
+@keyframes mienna-rail-breathe {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-primary) 42%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-primary) 0%, transparent);
+  }
+}
+
+.animate-locate-pulse {
+  animation: mienna-locate-pulse 1.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-rail-breathe {
+  animation: mienna-rail-breathe 2.4s ease-in-out infinite;
+}
