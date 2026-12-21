@@ -1312,22 +1312,6 @@ export function resetChapterCover(
   });
 }
 
-export interface MaterializeWorkCoversReport {
-  total_custom_works: number;
-  written: number;
-  already_synced: number;
-  skipped_no_dir: number;
-  missing_source: number;
-  failed: number;
-  failures: string[];
-}
-
-export function materializeWorkCovers(): Promise<MaterializeWorkCoversReport> {
-  return apiRequest<MaterializeWorkCoversReport>("/api/v1/ops/covers/materialize", {
-    method: "POST",
-  });
-}
-
 export function pickRandomChapter(
   req: RandomPickRequest = {},
 ): Promise<RandomPickResponse> {

@@ -11,7 +11,6 @@ import {
   EyeOff,
   FolderPlus,
   HardDrive,
-  Image as ImageIcon,
   Info,
   Keyboard,
   Languages,
@@ -34,13 +33,11 @@ import {
   fetchSafetySnapshots,
   importTachibkFile,
   importTachibkFromPath,
-  materializeWorkCovers,
   pickFolderDialog,
   restoreSafetySnapshot,
   triggerScan,
   updateRoot,
   type LibraryRootItem,
-  type MaterializeWorkCoversReport,
   type SafetySnapshotItem,
   type TachibkImportReport,
 } from "../api/client";
@@ -196,33 +193,6 @@ export function SettingsView({
   const [restoringSnapshot, setRestoringSnapshot] = useState<string | null>(
     null,
   );
-  const [coverSyncBusy, setCoverSyncBusy] = useState(false);
-  const [coverSyncReport, setCoverSyncReport] =
-    useState<MaterializeWorkCoversReport | null>(null);
-  const [coverSyncError, setCoverSyncError] = useState<string | null>(null);
-
-  const handleMaterializeWorkCovers = async () => {
-    setCoverSyncBusy(true);
-    setCoverSyncError(null);
-    try {
-      const report = await materializeWorkCovers();
-      setCoverSyncReport(report);
-      if (report.written > 0) {
-        onRootsChanged();
-      }
-      onNotify(
-        report.written > 0
-          ? `已写入 ${report.written} 个作品的 cover.jpg`
-          : report.total_custom_works === 0
-            ? "当前没有需要写回的自定义主封面"
-            : `全部 ${report.already_synced} 个目录封面已一致`,
-      );
-    } catch (err) {
-      setCoverSyncError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setCoverSyncBusy(false);
-    }
-  };
 
   useEffect(() => {
     if (category === "data" && dataSubPage === "backup") {
@@ -1079,61 +1049,6 @@ export function SettingsView({
                   查重与维护
                 </h2>
               </div>
-              <section className="flex flex-col gap-3 rounded-2xl bg-surface-container-low p-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <ImageIcon className="h-4 w-4 shrink-0 text-primary" />
-                    <div>
-                      <div className="text-sm font-medium text-on-surface">
-                        自定义主封面写回文件夹 cover.jpg
-                      </div>
-                      <div className="text-xs text-on-surface-variant">
-                        新换的作品主封面会自动更新目录 cover.jpg；点此可将历史存量一次性补写到文件夹（不拆压缩包，旧图进回收站）
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={coverSyncBusy}
-                    onClick={() => void handleMaterializeWorkCovers()}
-                    className="flex shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary hover:opacity-90 disabled:opacity-50"
-                  >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 ${coverSyncBusy ? "animate-spin" : ""}`}
-                    />
-                    {coverSyncBusy ? "写回中…" : "一键补写"}
-                  </button>
-                </div>
-                {coverSyncError && (
-                  <div className="rounded-xl bg-error-container/60 px-3.5 py-2 text-xs text-on-error-container">
-                    {coverSyncError}
-                  </div>
-                )}
-                {coverSyncReport && (
-                  <div className="flex flex-wrap gap-x-4 gap-y-1 rounded-xl bg-surface-container px-3.5 py-2.5 text-xs text-on-surface">
-                    <span>自定义作品 {coverSyncReport.total_custom_works}</span>
-                    <span className="text-primary">
-                      新写入 {coverSyncReport.written}
-                    </span>
-                    <span>已一致 {coverSyncReport.already_synced}</span>
-                    {coverSyncReport.skipped_no_dir > 0 && (
-                      <span className="text-on-surface-variant">
-                        单包跳过 {coverSyncReport.skipped_no_dir}
-                      </span>
-                    )}
-                    {coverSyncReport.missing_source > 0 && (
-                      <span className="text-on-surface-variant">
-                        缺源图 {coverSyncReport.missing_source}
-                      </span>
-                    )}
-                    {coverSyncReport.failed > 0 && (
-                      <span className="text-error">
-                        失败 {coverSyncReport.failed}
-                      </span>
-                    )}
-                  </div>
-                )}
-              </section>
               <LibraryToolsView
                 onOpenImport={onOpenImport}
                 onDataChanged={onRootsChanged}

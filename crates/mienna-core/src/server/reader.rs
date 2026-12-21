@@ -1166,69 +1166,72 @@ pub struct MaterializeWorkCoversReport {
     pub failures: Vec<String>,
 }
 
+/// 将尚未落盘的作品自定义主封面静默写回各自作品目录的 `cover.jpg`（幂等，已一致直接跳过，孤立单包绝不拆包）。
+pub fn materialize_pending_work_covers(state: &AppState) -> CoreResult<MaterializeWorkCoversReport> {
+    let conn = state.db.get_conn()?;
+    let mut stmt = conn.prepare(
+        "SELECT id, COALESCE(NULLIF(TRIM(translated_title), ''), original_title)
+         FROM works
+         WHERE deleted_at IS NULL
+           AND (
+                custom_cover_hash IS NOT NULL
+                OR custom_cover_path IS NOT NULL
+                OR (cover_source_chapter_rel IS NOT NULL AND cover_source_page_index >= 0)
+           )
+         ORDER BY id ASC",
+    )?;
+    let work_rows: Vec<(i64, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut report = MaterializeWorkCoversReport {
+        total_custom_works: work_rows.len(),
+        written: 0,
+        already_synced: 0,
+        skipped_no_dir: 0,
+        missing_source: 0,
+        failed: 0,
+        failures: Vec::new(),
+    };
+
+    for (work_id, title) in work_rows {
+        match materialize_work_local_cover_from_db(
+            &conn,
+            &state.thumb_cache,
+            &state.archive_cache,
+            work_id,
+            false,
+        ) {
+            Ok(MaterializeWorkCoverOutcome::Written | MaterializeWorkCoverOutcome::Removed) => {
+                report.written += 1;
+            }
+            Ok(MaterializeWorkCoverOutcome::AlreadySynced) => {
+                report.already_synced += 1;
+            }
+            Ok(MaterializeWorkCoverOutcome::SkippedNoDir) => {
+                report.skipped_no_dir += 1;
+            }
+            Ok(MaterializeWorkCoverOutcome::NoSourceBytes) => {
+                report.missing_source += 1;
+            }
+            Err(err) => {
+                report.failed += 1;
+                if report.failures.len() < 20 {
+                    report.failures.push(format!("{title}: {err}"));
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
 /// 将全库已设置的存量自定义作品主封面一次性写回各自作品目录的 `cover.jpg`（孤立单文件压缩包自动跳过、绝不拆包）。
 pub async fn materialize_work_covers_handler(
     State(state): State<Arc<AppState>>,
 ) -> CoreResult<Json<MaterializeWorkCoversReport>> {
     let st = Arc::clone(&state);
-    let report = tokio::task::spawn_blocking(move || {
-        let conn = st.db.get_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, COALESCE(NULLIF(TRIM(translated_title), ''), original_title)
-             FROM works
-             WHERE deleted_at IS NULL
-               AND (
-                    custom_cover_hash IS NOT NULL
-                    OR custom_cover_path IS NOT NULL
-                    OR (cover_source_chapter_rel IS NOT NULL AND cover_source_page_index >= 0)
-               )
-             ORDER BY id ASC",
-        )?;
-        let work_rows: Vec<(i64, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut report = MaterializeWorkCoversReport {
-            total_custom_works: work_rows.len(),
-            written: 0,
-            already_synced: 0,
-            skipped_no_dir: 0,
-            missing_source: 0,
-            failed: 0,
-            failures: Vec::new(),
-        };
-
-        for (work_id, title) in work_rows {
-            match materialize_work_local_cover_from_db(
-                &conn,
-                &st.thumb_cache,
-                &st.archive_cache,
-                work_id,
-                false,
-            ) {
-                Ok(MaterializeWorkCoverOutcome::Written | MaterializeWorkCoverOutcome::Removed) => {
-                    report.written += 1;
-                }
-                Ok(MaterializeWorkCoverOutcome::AlreadySynced) => {
-                    report.already_synced += 1;
-                }
-                Ok(MaterializeWorkCoverOutcome::SkippedNoDir) => {
-                    report.skipped_no_dir += 1;
-                }
-                Ok(MaterializeWorkCoverOutcome::NoSourceBytes) => {
-                    report.missing_source += 1;
-                }
-                Err(err) => {
-                    report.failed += 1;
-                    if report.failures.len() < 20 {
-                        report.failures.push(format!("{title}: {err}"));
-                    }
-                }
-            }
-        }
-        Ok::<_, CoreError>(report)
-    })
-    .await??;
+    let report = tokio::task::spawn_blocking(move || materialize_pending_work_covers(&st))
+        .await??;
 
     Ok(Json(report))
 }

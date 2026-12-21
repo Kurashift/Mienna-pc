@@ -537,6 +537,27 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
     });
     let app = build_router(Arc::clone(&state));
 
+    // 启动后后台静默幂等补齐尚未落盘目录 cover.jpg 的存量自定义主封面（不阻塞启动、零 UI 负担）
+    let bg_cover_state = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || {
+        match reader::materialize_pending_work_covers(&bg_cover_state) {
+            Ok(report) if report.written > 0 || report.failed > 0 => {
+                info!(
+                    total = report.total_custom_works,
+                    written = report.written,
+                    already_synced = report.already_synced,
+                    skipped_no_dir = report.skipped_no_dir,
+                    failed = report.failed,
+                    "后台已静默同步作品目录 cover.jpg"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(error = %err, "后台静默同步作品目录 cover.jpg 失败");
+            }
+        }
+    });
+
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     tokio::spawn(async move {
