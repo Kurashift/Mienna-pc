@@ -32,6 +32,7 @@ import {
   type TagItem,
 } from "./api/client";
 import {
+  isEditableElement,
   loadCloseBehavior,
   matchesShortcut,
   saveCloseBehavior,
@@ -350,18 +351,26 @@ export function App() {
     };
   }, [health.status, readerSession, bumpRefresh, refreshSyncIndicator]);
 
-  // 全局全屏快捷键（默认 F11，支持在设置中自定义）
+  // 全局全屏快捷键（默认 F / \ / F11，并额外兼容小键盘 Num*）
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement
-      ) {
+      if (isEditableElement(e.target)) {
         return;
       }
-      if (matchesShortcut(e, shortcuts.toggleFullscreen)) {
+      if (
+        matchesShortcut(e, shortcuts.toggleFullscreen) ||
+        (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && e.code === "NumpadMultiply")
+      ) {
         e.preventDefault();
-        void toggleAppFullscreen().catch(() => {});
+        void toggleAppFullscreen()
+          .then((next) => {
+            window.dispatchEvent(
+              new CustomEvent<boolean>("mienna:fullscreen-changed", {
+                detail: next,
+              }),
+            );
+          })
+          .catch(() => {});
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
@@ -785,21 +794,27 @@ export function App() {
     ) => {
       const baseScope = buildActiveShelfRandomScope(currentWorkId);
       const requestScope: RandomPickRequest =
-        pool === "good_doujin"
+        pool === "in_work"
           ? {
-              pool: "good_doujin",
-              root_id: shelfFilter.selectedRootId,
-              exclude_work_id: currentWorkId,
+              pool: "in_work",
+              work_id: currentWorkId,
               exclude_chapter_id: currentChapterId,
             }
-          : {
-              ...baseScope,
-              pool: "filtered",
-              work_id: undefined,
-              anchor_work_id: currentWorkId,
-              exclude_work_id: currentWorkId,
-              exclude_chapter_id: currentChapterId,
-            };
+          : pool === "good_doujin"
+            ? {
+                pool: "good_doujin",
+                root_id: shelfFilter.selectedRootId,
+                exclude_work_id: currentWorkId,
+                exclude_chapter_id: currentChapterId,
+              }
+            : {
+                ...baseScope,
+                pool: "filtered",
+                work_id: undefined,
+                anchor_work_id: currentWorkId,
+                exclude_work_id: currentWorkId,
+                exclude_chapter_id: currentChapterId,
+              };
 
       try {
         const picked = await pickRandomChapter(requestScope);
@@ -816,11 +831,19 @@ export function App() {
           showNotice(
             pool === "good_doujin"
               ? "珍藏已抽完，重新随机"
-              : "本轮已抽完，重新随机",
+              : pool === "in_work"
+                ? "本合集已抽完，重新随机"
+                : "本轮已抽完，重新随机",
           );
         }
       } catch (err) {
-        showNotice(err instanceof Error ? err.message : "没有更多可抽取的作品");
+        showNotice(
+          err instanceof Error
+            ? err.message
+            : pool === "in_work"
+              ? "当前作者下没有其他可抽篇目"
+              : "没有更多可抽取的作品",
+        );
       }
     },
     [buildActiveShelfRandomScope, shelfFilter.selectedRootId, showNotice],
@@ -906,6 +929,9 @@ export function App() {
           <WorkDetailView
             workId={selectedWork.workId}
             initialMarkFilter={selectedWork.markFilter}
+            suspended={
+              Boolean(readerSession) || importModalPaths !== null || closeModalOpen
+            }
             onBack={() => {
               setSelectedWork(null);
               void loadRoots();
@@ -944,6 +970,9 @@ export function App() {
               bumpRefresh();
             }}
             refreshSignal={refreshSignal}
+            suspended={
+              Boolean(readerSession) || importModalPaths !== null || closeModalOpen
+            }
           />
         ) : activeTab === "lists" ? (
           <PersonalListsView

@@ -57,6 +57,7 @@ import {
   type WorkSummary,
 } from "../api/client";
 import { useGridDensity } from "../hooks/useGridDensity";
+import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
 import {
   dateAxisFullLabel,
   dateBucketLabel,
@@ -85,6 +86,7 @@ import { SelectionActionBar } from "./SelectionActionBar";
 import { getPersonalListColor, getPersonalListIcon } from "./personalListTheme";
 import {
   formatShortcutLabel,
+  isEditableElement,
   matchesShortcut,
   useShortcuts,
 } from "../shortcuts";
@@ -130,6 +132,7 @@ interface LibraryViewProps {
   onNotify: (msg: string) => void;
   onLibraryChanged: () => void;
   refreshSignal: number;
+  suspended?: boolean;
 }
 
 const DISPLAY_MODE_KEY = "mienna.shelf.displayMode";
@@ -219,6 +222,7 @@ export function LibraryView({
   onNotify,
   onLibraryChanged,
   refreshSignal,
+  suspended = false,
 }: LibraryViewProps) {
   const [displayMode, setDisplayMode] =
     useState<ShelfDisplayMode>(loadDisplayMode);
@@ -541,16 +545,77 @@ export function LibraryView({
     [selectedRootId],
   );
 
-  // 书架快捷键（与设置中的自定义绑定实时同步）
+  const hasModalOpen = Boolean(
+    suspended ||
+      openMenu ||
+      contextMenu ||
+      categoryMenu ||
+      categoryPickerWork ||
+      personalListPickerWork ||
+      creatingCategory ||
+      renamingCategory ||
+      trashingWork ||
+      batchCategoryWorkIds ||
+      batchListWorkIds ||
+      batchTrashingWorkIds,
+  );
+
+  // 展平可见顺序，保证日期分组视图也能跨组丝滑键盘游走
+  const navOrderedWorks = useMemo(
+    () => (groupedByDate ? groupedByDate.flatMap((sec) => sec.items) : works),
+    [groupedByDate, works],
+  );
+  const navIndexMap = useMemo(() => {
+    const map = new Map<number, number>();
+    navOrderedWorks.forEach((w, i) => map.set(w.id, i));
+    return map;
+  }, [navOrderedWorks]);
+
+  const kbNav = useKeyboardGridNav({
+    containerRef: galleryScrollRef,
+    itemCount: navOrderedWorks.length,
+    shortcuts,
+    disabled: hasModalOpen || marquee.selectionMode,
+    layout: displayMode === "list" ? "list" : "grid",
+    resetKey: `${selectedRootId ?? "all"}-${selectedCategoryId ?? "all"}-${selectedPersonalListId ?? "all"}-${statusFilter}-${markMode}-${debouncedQuery}-${displayMode}`,
+    onConfirm: (idx) => {
+      const work = navOrderedWorks[idx];
+      if (work) {
+        onOpenWork(work.id, markMode !== "none" ? markMode : undefined);
+      }
+    },
+  });
+
+  // 书架快捷键（与设置中的自定义绑定实时同步；阅读器/弹窗覆盖时自动暂停）
   useEffect(() => {
+    if (suspended) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        document.activeElement?.tagName === "INPUT" ||
-        document.activeElement?.tagName === "TEXTAREA" ||
-        document.activeElement?.tagName === "SELECT"
-      ) {
+      if (isEditableElement(e.target)) {
+        // 输入搜索词时按 Escape 可直接退出输入框，继续用单手键盘选本
+        if (e.key === "Escape" && document.activeElement === searchInputRef.current) {
+          e.preventDefault();
+          searchInputRef.current?.blur();
+        }
         return;
       }
+      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
+        if (marquee.selectionMode) {
+          e.preventDefault();
+          marquee.clearSelection();
+          return;
+        }
+        if (kbNav.keyboardActive) {
+          e.preventDefault();
+          kbNav.setKeyboardActive(false);
+          return;
+        }
+        if (queryText) {
+          e.preventDefault();
+          setQueryText("");
+          return;
+        }
+      }
+      if (hasModalOpen) return;
       if (matchesShortcut(e, shortcuts.focusSearch)) {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -565,7 +630,13 @@ export function LibraryView({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    suspended,
+    hasModalOpen,
     shortcuts,
+    marquee,
+    kbNav,
+    queryText,
+    setQueryText,
     onRandomPick,
     currentFilteredRandomScope,
     currentGoodDoujinRandomScope,
@@ -1485,6 +1556,8 @@ export function LibraryView({
                   const isLatestOpened = work.id === latestOpenedWorkId;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
+                  const navIdx = navIndexMap.get(work.id) ?? idx;
+                  const isKbFocused = kbNav.activeFocusIndex === navIdx;
                   const pct =
                     work.chapter_count > 0
                       ? Math.round(
@@ -1496,6 +1569,7 @@ export function LibraryView({
                       key={work.id}
                       data-selectable-card="true"
                       data-selectable-id={work.id}
+                      data-kb-nav-index={navIdx}
                       onClick={(e) => {
                         if (marquee.handleItemClick(e, work.id)) return;
                         handleCardClick(work);
@@ -1507,7 +1581,9 @@ export function LibraryView({
                       className={`group flex min-h-[68px] shrink-0 cursor-pointer items-center gap-3.5 px-4 py-2 transition-colors select-none ${
                         isSelected
                           ? "bg-secondary-container/65"
-                          : "hover:bg-surface-container-high"
+                          : isKbFocused
+                            ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
+                            : "hover:bg-surface-container-high"
                       }`}
                     >
                       {marquee.selectionMode && (
@@ -1630,11 +1706,14 @@ export function LibraryView({
                   const isLatestOpened = work.id === latestOpenedWorkId;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
+                  const navIdx = navIndexMap.get(work.id) ?? idx;
+                  const isKbFocused = kbNav.activeFocusIndex === navIdx;
                   return (
                     <article
                       key={work.id}
                       data-selectable-card="true"
                       data-selectable-id={work.id}
+                      data-kb-nav-index={navIdx}
                       onClick={(e) => {
                         if (marquee.handleItemClick(e, work.id)) return;
                         handleCardClick(work);
@@ -1644,7 +1723,7 @@ export function LibraryView({
                         setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
                       className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-                        isSelected
+                        isSelected || isKbFocused
                           ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
                           : ""
                       }`}

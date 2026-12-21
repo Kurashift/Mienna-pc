@@ -14,6 +14,7 @@ import {
   Info,
   Keyboard,
   Languages,
+  Mouse,
   Palette,
   Plus,
   RefreshCw,
@@ -42,12 +43,16 @@ import {
   type TachibkImportReport,
 } from "../api/client";
 import {
+  MAX_SHORTCUT_SLOTS,
   SHORTCUT_DEFS,
+  SHORTCUT_GROUPS,
   formatShortcutLabel,
   keyboardEventToBinding,
   useCloseBehavior,
+  useMouseGesturePrefs,
   useShortcuts,
   type CloseBehavior,
+  type MouseGesturePrefs,
   type ShortcutAction,
 } from "../shortcuts";
 import { AboutPanel } from "./AboutPanel";
@@ -156,9 +161,10 @@ export function SettingsView({
   const [scanningId, setScanningId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 常规：快捷键（主/副双绑定）与关闭行为
+  // 常规：快捷键（左手 / 右手 / 小键盘三槽绑定）、鼠标手势与关闭行为
   const { shortcuts, updateShortcut, removeShortcutSlot, resetShortcuts } =
     useShortcuts();
+  const [mousePrefs, updateMousePrefs] = useMouseGesturePrefs();
   const [recordingSlot, setRecordingSlot] = useState<{
     action: ShortcutAction;
     slotIndex: number;
@@ -651,11 +657,82 @@ export function SettingsView({
               </section>
 
               <section className="rounded-2xl bg-surface-container-low p-5">
+                <div className="mb-3 flex items-center gap-2">
+                  <Mouse className="h-4 w-4 text-primary" />
+                  <span className="text-sm font-medium text-on-surface">
+                    鼠标单手手势
+                  </span>
+                </div>
+                <div className="divide-y divide-outline-variant/30">
+                  {(
+                    [
+                      {
+                        key: "rightWheelRandom",
+                        label: "按住右键 + 滚轮上 / 下",
+                        desc: "普通随机 / 珍藏随机（短按右键仍弹菜单）",
+                      },
+                      {
+                        key: "leftWheelZoom",
+                        label: "按住左键 + 滚轮",
+                        desc: "阅读器单手缩放画布",
+                      },
+                      {
+                        key: "sideButtonsNav",
+                        label: "鼠标后退 / 前进侧键",
+                        desc: "阅读器切上一集 / 下一集；详情页返回上一层",
+                      },
+                      {
+                        key: "middleClickEpisodes",
+                        label: "鼠标中键（滚轮按下）",
+                        desc: "阅读器打开 / 关闭选集抽屉",
+                      },
+                    ] as Array<{
+                      key: keyof MouseGesturePrefs;
+                      label: string;
+                      desc: string;
+                    }>
+                  ).map((item) => {
+                    const enabled = mousePrefs[item.key];
+                    return (
+                      <div
+                        key={item.key}
+                        className="flex items-center justify-between gap-4 py-2.5 first:pt-0.5 last:pb-0.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-on-surface">
+                            {item.label}
+                          </div>
+                          <div className="mt-0.5 text-[11px] text-on-surface-variant">
+                            {item.desc}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          onClick={() =>
+                            updateMousePrefs({ [item.key]: !enabled })
+                          }
+                          className={`shrink-0 cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                            enabled
+                              ? "bg-primary text-on-primary"
+                              : "bg-surface-container-high text-on-surface-variant"
+                          }`}
+                        >
+                          {enabled ? "已开启" : "已关闭"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="rounded-2xl bg-surface-container-low p-5">
                 <div className="mb-3 flex items-center justify-between gap-3">
                   <div className="flex items-center gap-2">
                     <Keyboard className="h-4 w-4 text-primary" />
                     <span className="text-sm font-medium text-on-surface">
-                      快捷键
+                      快捷键（左手 / 右手 / 小键盘并行）
                     </span>
                   </div>
                   <button
@@ -672,95 +749,127 @@ export function SettingsView({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
-                  {SHORTCUT_DEFS.map((def) => {
-                    const bindings = shortcuts[def.action] ?? [];
-                    const primary = bindings[0] ?? "";
-                    const secondary = bindings[1] ?? "";
-                    const isRec0 =
-                      recordingSlot?.action === def.action &&
-                      recordingSlot.slotIndex === 0;
-                    const isRec1 =
-                      recordingSlot?.action === def.action &&
-                      recordingSlot.slotIndex === 1;
-                    return (
-                      <div
-                        key={def.action}
-                        className="flex items-center justify-between gap-2 border-b border-outline-variant/30 py-2"
-                      >
-                        <span className="truncate text-xs text-on-surface">
-                          {def.label}
-                        </span>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setRecordingSlot(
-                                isRec0
-                                  ? null
-                                  : { action: def.action, slotIndex: 0 },
-                              )
-                            }
-                            className={`min-w-12 cursor-pointer rounded-lg px-2 py-1 text-center font-mono text-[11px] font-medium transition-colors ${
-                              isRec0
-                                ? "bg-primary text-on-primary"
-                                : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
-                            }`}
-                          >
-                            {isRec0
-                              ? "按键…"
-                              : formatShortcutLabel(primary)}
-                          </button>
+                {/* 固定方向键与修饰层紧凑速查 */}
+                <div className="mb-4 flex flex-wrap gap-x-4 gap-y-1.5 rounded-xl bg-surface-container px-3.5 py-2 text-[11px] text-on-surface-variant">
+                  <span>
+                    <strong className="font-mono text-on-surface">WASD / ↑←↓→ / Num8426</strong> 导航与翻页
+                  </span>
+                  <span>
+                    <strong className="font-mono text-on-surface">Shift + 方向</strong> 加速翻页/滚屏
+                  </span>
+                  <span>
+                    <strong className="font-mono text-on-surface">Ctrl + W/S · ↑/↓</strong> 单手缩放（<strong className="font-mono text-on-surface">Ctrl+R/0</strong> 重置）
+                  </span>
+                </div>
 
-                          {secondary || isRec1 ? (
-                            <div className="flex items-center">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setRecordingSlot(
-                                    isRec1
-                                      ? null
-                                      : { action: def.action, slotIndex: 1 },
-                                  )
-                                }
-                                className={`min-w-10 cursor-pointer rounded-lg px-2 py-1 text-center font-mono text-[11px] font-medium transition-colors ${
-                                  isRec1
-                                    ? "bg-primary text-on-primary"
-                                    : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
-                                }`}
+                <div className="flex flex-col gap-4">
+                  {SHORTCUT_GROUPS.map((group) => {
+                    const groupDefs = SHORTCUT_DEFS.filter(
+                      (d) => d.group === group.id,
+                    );
+                    return (
+                      <div key={group.id}>
+                        <div className="mb-1.5 text-[11px] font-medium text-on-surface-variant">
+                          {group.label}
+                        </div>
+                        <div className="grid grid-cols-1 gap-x-6 gap-y-0.5 lg:grid-cols-2">
+                          {groupDefs.map((def) => {
+                            const bindings = shortcuts[def.action] ?? [];
+                            const isRecordingAction =
+                              recordingSlot?.action === def.action;
+                            const visibleSlotCount = Math.min(
+                              MAX_SHORTCUT_SLOTS,
+                              Math.max(
+                                1,
+                                bindings.length,
+                                isRecordingAction
+                                  ? recordingSlot.slotIndex + 1
+                                  : 0,
+                              ),
+                            );
+                            return (
+                              <div
+                                key={def.action}
+                                title={def.hint}
+                                className="flex items-center justify-between gap-2 border-b border-outline-variant/30 py-2"
                               >
-                                {isRec1
-                                  ? "按键…"
-                                  : formatShortcutLabel(secondary)}
-                              </button>
-                              {secondary && !isRec1 && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    removeShortcutSlot(def.action, 1)
-                                  }
-                                  title="清除副键"
-                                  className="ml-0.5 flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-on-surface-variant/60 hover:bg-surface-container-highest hover:text-on-surface"
-                                >
-                                  <X className="h-3 w-3" />
-                                </button>
-                              )}
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setRecordingSlot({
-                                  action: def.action,
-                                  slotIndex: 1,
-                                })
-                              }
-                              title="添加备用快捷键"
-                              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-on-surface-variant/60 transition-colors hover:bg-surface-container-high hover:text-on-surface"
-                            >
-                              <Plus className="h-3 w-3" />
-                            </button>
-                          )}
+                                <span className="truncate text-xs text-on-surface">
+                                  {def.label}
+                                </span>
+                                <div className="flex shrink-0 items-center gap-1">
+                                  {Array.from(
+                                    { length: visibleSlotCount },
+                                    (_, slotIdx) => {
+                                      const val = bindings[slotIdx] ?? "";
+                                      const isRec =
+                                        recordingSlot?.action === def.action &&
+                                        recordingSlot.slotIndex === slotIdx;
+                                      return (
+                                        <div
+                                          key={slotIdx}
+                                          className="flex items-center"
+                                        >
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setRecordingSlot(
+                                                isRec
+                                                  ? null
+                                                  : {
+                                                      action: def.action,
+                                                      slotIndex: slotIdx,
+                                                    },
+                                              )
+                                            }
+                                            className={`min-w-10 cursor-pointer rounded-lg px-2 py-1 text-center font-mono text-[11px] font-medium transition-colors ${
+                                              isRec
+                                                ? "bg-primary text-on-primary"
+                                                : "bg-surface-container-high text-on-surface hover:bg-surface-container-highest"
+                                            }`}
+                                          >
+                                            {isRec
+                                              ? "按键…"
+                                              : formatShortcutLabel(val)}
+                                          </button>
+                                          {slotIdx > 0 && val && !isRec && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                removeShortcutSlot(
+                                                  def.action,
+                                                  slotIdx,
+                                                )
+                                              }
+                                              title="清除此键位"
+                                              className="ml-0.5 flex h-4.5 w-4.5 cursor-pointer items-center justify-center rounded-full text-on-surface-variant/60 hover:bg-surface-container-highest hover:text-on-surface"
+                                            >
+                                              <X className="h-2.5 w-2.5" />
+                                            </button>
+                                          )}
+                                        </div>
+                                      );
+                                    },
+                                  )}
+
+                                  {visibleSlotCount < MAX_SHORTCUT_SLOTS && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setRecordingSlot({
+                                          action: def.action,
+                                          slotIndex: visibleSlotCount,
+                                        })
+                                      }
+                                      title="添加备用快捷键"
+                                      className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-on-surface-variant/60 transition-colors hover:bg-surface-container-high hover:text-on-surface"
+                                    >
+                                      <Plus className="h-3 w-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
                       </div>
                     );

@@ -92,6 +92,13 @@ import {
 } from "../api/client";
 import { useChapterGestures } from "../hooks/useChapterGestures";
 import { useGridDensity } from "../hooks/useGridDensity";
+import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
+import {
+  isEditableElement,
+  matchesShortcut,
+  useMouseGesturePrefs,
+  useShortcuts,
+} from "../shortcuts";
 import { computeChapterProgressUi } from "../reader/readingSession";
 import { CategoryPickerModal } from "./CategoryPickerModal";
 import {
@@ -128,6 +135,7 @@ interface WorkDetailViewProps {
   onFilterByTag?: (tag: TagItem) => void;
   onNotify: (msg: string) => void;
   refreshSignal: number;
+  suspended?: boolean;
 }
 
 const CHAPTER_VIEW_KEY = "mienna.detail.chapterView";
@@ -183,7 +191,10 @@ export function WorkDetailView({
   onRandomPick,
   onNotify,
   refreshSignal,
+  suspended = false,
 }: WorkDetailViewProps) {
+  const { shortcuts } = useShortcuts();
+  const [mousePrefs] = useMouseGesturePrefs();
   const [detail, setDetail] = useState<WorkDetailResponse | null>(null);
   const [transferBusy, setTransferBusy] = useState(false);
   const [allPersonalLists, setAllPersonalLists] = useState<
@@ -470,54 +481,83 @@ export function WorkDetailView({
     }
   }, [activeFolderRelPath, detail, activeFolder]);
 
-  // 钻入子文件夹时支持 Esc / 鼠标返回侧键退出子文件夹
+  const hasDetailModalOpen = Boolean(
+    suspended ||
+      prefsOpen ||
+      moreMenuPos ||
+      chapterMenu ||
+      folderMenu ||
+      promptAction ||
+      confirmTrash ||
+      pendingFolderSwipe ||
+      movingChapterIds ||
+      movingFolder ||
+      categoryPickerOpen ||
+      listPickerTarget,
+  );
+
+  // 详情页统一单手返回与侧键返回：子文件夹 → 作者顶层 → 书架，并支持单手随机开读
   useEffect(() => {
-    if (!activeFolderRelPath) return;
+    if (suspended) return;
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.key === "Escape" &&
-        !prefsOpen &&
-        !moreMenuPos &&
-        !chapterMenu &&
-        !folderMenu &&
-        !promptAction &&
-        !confirmTrash &&
-        !pendingFolderSwipe &&
-        !movingChapterIds &&
-        !movingFolder &&
-        !categoryPickerOpen &&
-        !listPickerTarget
-      ) {
+      if (isEditableElement(e.target)) return;
+      if (hasDetailModalOpen) return;
+
+      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
         e.preventDefault();
         e.stopPropagation();
-        setActiveFolderRelPath(null);
+        if (activeFolderRelPath) {
+          setActiveFolderRelPath(null);
+        } else {
+          onBack();
+        }
+        return;
       }
-    };
-    const onMouseUp = (e: MouseEvent) => {
-      if (e.button === 3) {
+
+      if (matchesShortcut(e, shortcuts.randomFiltered)) {
         e.preventDefault();
-        setActiveFolderRelPath(null);
+        onRandomPick({ pool: "in_work", work_id: workId });
+      } else if (matchesShortcut(e, shortcuts.randomGoodDoujin)) {
+        e.preventDefault();
+        onRandomPick({ pool: "good_doujin" });
       }
     };
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 3 && mousePrefs.sideButtonsNav && !hasDetailModalOpen) {
+        e.preventDefault();
+      }
+    };
+
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3 && mousePrefs.sideButtonsNav && !hasDetailModalOpen) {
+        e.preventDefault();
+        if (activeFolderRelPath) {
+          setActiveFolderRelPath(null);
+        } else {
+          onBack();
+        }
+      }
+    };
+
     window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mousedown", onMouseDown, true);
     window.addEventListener("mouseup", onMouseUp);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mousedown", onMouseDown, true);
       window.removeEventListener("mouseup", onMouseUp);
     };
   }, [
+    suspended,
+    hasDetailModalOpen,
+    shortcuts,
+    mousePrefs.sideButtonsNav,
     activeFolderRelPath,
-    prefsOpen,
-    moreMenuPos,
-    chapterMenu,
-    folderMenu,
-    promptAction,
-    confirmTrash,
-    pendingFolderSwipe,
-    movingChapterIds,
-    movingFolder,
-    categoryPickerOpen,
-    listPickerTarget,
+    onBack,
+    onRandomPick,
+    workId,
   ]);
 
   const matchesFilters = useCallback(
@@ -932,6 +972,41 @@ export function WorkDetailView({
     }
     return out.length === topEntries.length ? out : topEntries;
   }, [activeFolder, activePreviewIds, topEntries, topEntryMap]);
+
+  const detailNavCount = activeFolder
+    ? renderedChapters.length
+    : renderedTopEntries.length;
+
+  const detailKbNav = useKeyboardGridNav({
+    containerRef: chapterScrollRef,
+    itemCount: detailNavCount,
+    shortcuts,
+    disabled: hasDetailModalOpen || marquee.selectionMode,
+    layout: chapterView === "list" ? "list" : "grid",
+    resetKey: `${workId}-${activeFolderRelPath ?? "top"}-${chapterView}-${readFilter}-${scopeFilter.kind}`,
+    onConfirm: (idx) => {
+      if (!detail) return;
+      if (activeFolder) {
+        const ch = renderedChapters[idx];
+        if (ch) {
+          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
+            anchor_work_id: detail.work.id,
+          });
+        }
+      } else {
+        const entry = renderedTopEntries[idx];
+        if (!entry) return;
+        if (entry.kind === "folder") {
+          openFolder(entry.folder.rel_path);
+        } else {
+          const ch = entry.chapter;
+          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
+            anchor_work_id: detail.work.id,
+          });
+        }
+      }
+    },
+  });
 
   const renderedOrderSig = useMemo(
     () =>
@@ -1716,6 +1791,7 @@ export function WorkDetailView({
         showFallbackFlag);
 
     const isSelected = marquee.selectedIds.has(ch.id);
+    const isKbFocused = detailKbNav.activeFocusIndex === idx;
     const swipe =
       gestures.swipeState?.id === ch.id ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === ch.id;
@@ -1729,6 +1805,7 @@ export function WorkDetailView({
         data-selectable-card="true"
         data-selectable-id={ch.id}
         data-chapter-card-id={ch.id}
+        data-kb-nav-index={idx}
         data-cover-drop-chapter={ch.id}
         onPointerDown={gestures.createCardPointerDown(ch.id)}
         onDragStart={(e) => e.preventDefault()}
@@ -1760,7 +1837,7 @@ export function WorkDetailView({
         className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow] duration-150 select-none will-change-transform ${
           isDragged
             ? "rounded-lg border-2 border-dashed border-primary/55 bg-primary/8 opacity-40"
-            : isSelected
+            : isSelected || isKbFocused
               ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
               : isChCoverHover
                 ? "ring-2 ring-primary"
@@ -1913,6 +1990,7 @@ export function WorkDetailView({
     const isSelected = marquee.selectedIds.has(gid);
     const swipe = gestures.swipeState?.id === gid ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === gid;
+    const isKbFocused = detailKbNav.activeFocusIndex === idx;
     const isCoverHover =
       coverHoverTarget?.kind === "folder" && coverHoverTarget.id === folder.id;
 
@@ -1923,6 +2001,7 @@ export function WorkDetailView({
         data-selectable-card="true"
         data-selectable-id={gid}
         data-chapter-card-id={gid}
+        data-kb-nav-index={idx}
         data-cover-drop-folder={folder.id}
         onPointerDown={gestures.createCardPointerDown(gid)}
         onDragStart={(e) => e.preventDefault()}
@@ -1953,11 +2032,9 @@ export function WorkDetailView({
         className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow] duration-150 select-none will-change-transform ${
           isDragged
             ? "rounded-lg border-2 border-dashed border-primary/55 bg-primary/8 opacity-40"
-            : isCoverHover
+            : isCoverHover || isSelected || isKbFocused
               ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-              : isSelected
-                ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                : ""
+              : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -2083,6 +2160,8 @@ export function WorkDetailView({
       gestures.swipeState?.id === ch.id ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === ch.id;
 
+    const isKbFocused = detailKbNav.activeFocusIndex === idx;
+
     return (
       <div
         key={`ch-${ch.id}`}
@@ -2090,6 +2169,7 @@ export function WorkDetailView({
         data-selectable-card="true"
         data-selectable-id={ch.id}
         data-chapter-card-id={ch.id}
+        data-kb-nav-index={idx}
         data-cover-drop-chapter={ch.id}
         onPointerDown={gestures.createCardPointerDown(ch.id)}
         onDragStart={(e) => e.preventDefault()}
@@ -2121,7 +2201,9 @@ export function WorkDetailView({
         className={`relative shrink-0 overflow-hidden transition-opacity duration-150 select-none will-change-transform ${
           isDragged
             ? "border-y border-dashed border-primary/60 bg-primary/10 opacity-40"
-            : ""
+            : isKbFocused
+              ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
+              : ""
         }`}
       >
         {swipe && swipe.dx !== 0 && (
@@ -2302,6 +2384,8 @@ export function WorkDetailView({
     const swipe = gestures.swipeState?.id === gid ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === gid;
 
+    const isKbFocused = detailKbNav.activeFocusIndex === idx;
+
     return (
       <div
         key={`fld-${folder.id}`}
@@ -2309,6 +2393,7 @@ export function WorkDetailView({
         data-selectable-card="true"
         data-selectable-id={gid}
         data-chapter-card-id={gid}
+        data-kb-nav-index={idx}
         data-cover-drop-folder={folder.id}
         onPointerDown={gestures.createCardPointerDown(gid)}
         onDragStart={(e) => e.preventDefault()}
@@ -2339,7 +2424,9 @@ export function WorkDetailView({
         className={`relative shrink-0 overflow-hidden transition-opacity duration-150 select-none will-change-transform ${
           isDragged
             ? "border-y border-dashed border-primary/60 bg-primary/10 opacity-40"
-            : ""
+            : isKbFocused
+              ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
+              : ""
         }`}
       >
         {swipe && swipe.dx !== 0 && (

@@ -64,9 +64,14 @@ import {
 import { CoverImage } from "./CoverImage";
 import { DiceHeartIcon, DiceIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
+import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
 import {
   formatShortcutLabel,
+  isEditableElement,
   matchesShortcut,
+  resolveNavDirection,
+  resolveVerticalAxisKey,
+  useMouseGesturePrefs,
   useShortcuts,
 } from "../shortcuts";
 
@@ -237,6 +242,21 @@ export function ReaderView({
   const progressTimerRef = useRef<number | null>(null);
   const webtoonContainerRef = useRef<HTMLDivElement>(null);
   const activeEpisodeRef = useRef<HTMLButtonElement>(null);
+  const episodesScrollRef = useRef<HTMLDivElement>(null);
+  const overviewScrollRef = useRef<HTMLDivElement>(null);
+
+  // 鼠标单手进阶手势状态（按住右键+滚轮双向随机 / 按住左键+滚轮单手缩放 / 侧键与中键防误触）
+  const rightHoldRef = useRef<{
+    down: boolean;
+    wheelUsed: boolean;
+    lastTriggerAt: number;
+  }>({ down: false, wheelUsed: false, lastTriggerAt: 0 });
+  const leftHoldRef = useRef<{
+    down: boolean;
+    wheelUsed: boolean;
+  }>({ down: false, wheelUsed: false });
+  const suppressNextClickUntilRef = useRef<number>(0);
+  const suppressNextContextMenuUntilRef = useRef<number>(0);
 
   // Mihon Vienna 严格阅读会话机 + 精确活跃阅读时长追踪
   const readingSessionRef = useRef<ChapterReadingSession | null>(null);
@@ -245,6 +265,7 @@ export function ReaderView({
   const activeSinceRef = useRef<number | null>(null);
   const pendingDurationMsRef = useRef<number>(0);
   const { shortcuts } = useShortcuts();
+  const [mousePrefs] = useMouseGesturePrefs();
 
   const pauseDurationClock = useCallback(() => {
     if (activeSinceRef.current !== null) {
@@ -656,8 +677,8 @@ export function ReaderView({
   );
 
   const stepPage = useCallback(
-    (delta: 1 | -1) => {
-      if (pages.length === 0) return;
+    (delta: number) => {
+      if (pages.length === 0 || delta === 0) return;
       readingSessionRef.current?.markUserInteraction();
       resetZoom();
 
@@ -797,10 +818,90 @@ export function ReaderView({
     try {
       const next = await toggleAppFullscreen();
       setIsFullscreen(next);
+      window.dispatchEvent(
+        new CustomEvent<boolean>("mienna:fullscreen-changed", {
+          detail: next,
+        }),
+      );
     } catch {
       // 忽略
     }
   }, []);
+
+  // 同步全局快捷键（F / \ / F11 / Num*）切换后的全屏状态
+  useEffect(() => {
+    const onFsChanged = (e: Event) => {
+      const detail = (e as CustomEvent<boolean>).detail;
+      if (typeof detail === "boolean") {
+        setIsFullscreen(detail);
+      }
+    };
+    window.addEventListener("mienna:fullscreen-changed", onFsChanged);
+    return () =>
+      window.removeEventListener("mienna:fullscreen-changed", onFsChanged);
+  }, []);
+
+  const handleToggleEpisodesOrHud = useCallback(() => {
+    if (workChapters.length > 1) {
+      setOverviewOpen(false);
+      setSettingsOpen(false);
+      setEpisodesOpen((v) => !v);
+    } else {
+      setHudVisible((v) => !v);
+    }
+  }, [workChapters.length]);
+
+  const handleGoPrevEpisode = useCallback(() => {
+    if (prevEpisode) {
+      handleSwitchEpisode(prevEpisode);
+    } else {
+      showToast("已是第一篇");
+    }
+  }, [prevEpisode, handleSwitchEpisode, showToast]);
+
+  // 选集抽屉单手键盘导航（WASD / 方向键 / Num8426 + Space/Enter/Num5 确认切集）
+  const episodesNav = useKeyboardGridNav({
+    containerRef: episodesScrollRef,
+    itemCount: workChapters.length,
+    shortcuts,
+    disabled: !episodesOpen || !payload || listPickerOpen,
+    layout: "list",
+    initialIndex: Math.max(0, currentEpisodeIndex),
+    initiallyActive: true,
+    resetKey: episodesOpen ? `ep-${chapterId}` : "ep-closed",
+    onConfirm: (idx) => {
+      const ch = workChapters[idx];
+      if (ch) handleSwitchEpisode(ch);
+    },
+  });
+
+  // 缩略页总览单手键盘导航（WASD / 方向键 / Num8426 + Space/Enter/Num5 跳页或勾选）
+  const overviewNav = useKeyboardGridNav({
+    containerRef: overviewScrollRef,
+    itemCount: pages.length,
+    shortcuts,
+    disabled: !overviewOpen || !payload || pages.length === 0 || listPickerOpen,
+    layout: "grid",
+    initialIndex: currentPage,
+    initiallyActive: true,
+    resetKey: overviewOpen ? `ov-${chapterId}` : "ov-closed",
+    onConfirm: (idx) => {
+      const p = pages[idx];
+      if (!p) return;
+      if (!overviewSelectMode) {
+        jumpToPageByUser(p.index);
+        setOverviewOpen(false);
+      } else {
+        overviewAnchorRef.current = p.index;
+        setOverviewSelectedEntries((prev) => {
+          const next = new Set(prev);
+          if (next.has(p.entry_name)) next.delete(p.entry_name);
+          else next.add(p.entry_name);
+          return next;
+        });
+      }
+    },
+  });
 
   const handleToggleGoodDoujin = useCallback(async () => {
     if (!payload) return;
@@ -817,17 +918,26 @@ export function ReaderView({
     }
   }, [payload, isGoodDoujin, showToast]);
 
-  // 键盘快捷键（保留完整效率，界面不写冗余提示字）
+  const adjustZoomBy = useCallback((delta: number) => {
+    setZoom((z) => {
+      const next = Math.max(0.5, Math.min(4, Number((z + delta).toFixed(2))));
+      if (next <= 1.01) {
+        setPan({ x: 0, y: 0 });
+      }
+      return next;
+    });
+  }, []);
+
+  // 三态同构键盘快捷键（左手热区 / 右手主区 / 小键盘同时生效、零冲突）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement
-      ) {
+      if (isEditableElement(e.target)) {
         return;
       }
 
-      if (e.key === "Escape") {
+      // 1. 高频返回 / 逐层退出（Tab / Backspace / Num0，Esc 始终兜底）
+      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
+        e.preventDefault();
         if (contextMenu) {
           setContextMenu(null);
           return;
@@ -864,100 +974,187 @@ export function ReaderView({
 
       if (listPickerOpen) return;
 
-      if (!overviewOpen && !episodesOpen && !settingsOpen && mode !== "webtoon") {
-        const goNext = () => stepPage(1);
-        const goPrev = () => stepPage(-1);
-
-        // 翻页方向与双页左右拼版顺序彻底解耦：左=上一页，右=下一页
-        if (e.key === "ArrowLeft" || e.key === "a" || e.key === "A") {
+      // 2. 单手修饰层缩放：Ctrl + W/S 或 Ctrl + ↑/↓ 缩放，Ctrl + R/0 重置
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const vAxis = resolveVerticalAxisKey(e);
+        if (vAxis) {
           e.preventDefault();
-          goPrev();
+          adjustZoomBy(vAxis === "up" ? 0.25 : -0.25);
           return;
         }
-        if (e.key === "ArrowRight" || e.key === "d" || e.key === "D") {
+        if (
+          e.code === "KeyR" ||
+          e.code === "Digit0" ||
+          e.code === "Numpad0"
+        ) {
           e.preventDefault();
-          goNext();
-          return;
-        }
-        if (e.key === " ") {
-          e.preventDefault();
-          if (e.shiftKey) goPrev();
-          else goNext();
-          return;
-        }
-        // 双页/单页未缩放状态下，↑ 切上一篇，↓ 切下一篇
-        if (zoom <= 1.01 && e.key === "ArrowUp") {
-          e.preventDefault();
-          if (prevEpisode) {
-            handleSwitchEpisode(prevEpisode);
-          } else {
-            showToast("已是第一篇");
-          }
-          return;
-        }
-        if (zoom <= 1.01 && e.key === "ArrowDown") {
-          e.preventDefault();
-          handleGoNextEpisode();
+          resetZoom();
+          showToast("缩放 100%");
           return;
         }
       }
 
-      if (e.key === "+" || e.key === "=") {
+      // 兼容传统 + / - / 0 与小键盘 Num+ / Num-
+      if (
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        (e.key === "+" || e.key === "=" || e.code === "NumpadAdd")
+      ) {
         e.preventDefault();
-        setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))));
-      } else if (e.key === "-") {
+        adjustZoomBy(0.25);
+        return;
+      }
+      if (
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        (e.key === "-" || e.code === "NumpadSubtract")
+      ) {
         e.preventDefault();
-        setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))));
-      } else if (e.key === "0") {
+        adjustZoomBy(-0.25);
+        return;
+      }
+      if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key === "0") {
         e.preventDefault();
         resetZoom();
-      } else if (matchesShortcut(e, shortcuts.toggleHud)) {
+        return;
+      }
+
+      // 3. 全模式稳定肩键：上一集 / 下一集（Q/E、[/]、Num7/Num9）
+      if (matchesShortcut(e, shortcuts.prevEpisode)) {
         e.preventDefault();
-        setHudVisible((v) => !v);
-      } else if (matchesShortcut(e, shortcuts.toggleOffset)) {
+        handleGoPrevEpisode();
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.nextEpisode)) {
         e.preventDefault();
-        toggleSpreadOffset();
-      } else if (matchesShortcut(e, shortcuts.cycleMode)) {
+        handleGoNextEpisode();
+        return;
+      }
+
+      // 4. 随机三连（Z X C ↔ , . / ↔ Num1 Num3 Num.）+ 同作者内随机（Shift+Z / Shift+,）
+      if (matchesShortcut(e, shortcuts.randomInWork)) {
         e.preventDefault();
-        cycleMode();
-      } else if (matchesShortcut(e, shortcuts.toggleOverview)) {
+        handleTriggerRandom("in_work");
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.randomFiltered)) {
+        e.preventDefault();
+        handleTriggerRandom("filtered");
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.randomGoodDoujin)) {
+        e.preventDefault();
+        handleTriggerRandom("good_doujin");
+        return;
+      }
+      if (
+        matchesShortcut(e, shortcuts.randomBack) ||
+        (e.key === "R" && e.shiftKey)
+      ) {
+        e.preventDefault();
+        if (canStepBackRandom) {
+          handleTriggerRandomBack();
+        } else {
+          showToast("暂无上一随机记录");
+        }
+        return;
+      }
+
+      // 5. 收藏、清单与阅读工具快捷键
+      if (matchesShortcut(e, shortcuts.toggleGoodDoujin)) {
+        e.preventDefault();
+        void handleToggleGoodDoujin();
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.toggleFlag)) {
+        e.preventDefault();
+        setSettingsOpen(false);
+        setListPickerOpen(true);
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.toggleOverview)) {
         e.preventDefault();
         setEpisodesOpen(false);
         setSettingsOpen(false);
         setOverviewOpen((v) => !v);
-      } else if (matchesShortcut(e, shortcuts.toggleEpisodes)) {
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.toggleHud)) {
         e.preventDefault();
-        setOverviewOpen(false);
-        setSettingsOpen(false);
-        setEpisodesOpen((v) => !v);
-      } else if (matchesShortcut(e, shortcuts.prevEpisode)) {
+        setHudVisible((v) => !v);
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.toggleOffset)) {
         e.preventDefault();
-        if (prevEpisode) handleSwitchEpisode(prevEpisode);
-        else showToast("已是第一篇");
-      } else if (matchesShortcut(e, shortcuts.nextEpisode)) {
+        toggleSpreadOffset();
+        return;
+      }
+      if (matchesShortcut(e, shortcuts.cycleMode)) {
         e.preventDefault();
-        handleGoNextEpisode();
-      } else if (matchesShortcut(e, shortcuts.toggleGoodDoujin)) {
+        cycleMode();
+        return;
+      }
+
+      // 选集/缩略页/设置打开时，方向键与确认键交给对应列表导航 Hook 处理
+      if (overviewOpen || episodesOpen || settingsOpen) {
+        return;
+      }
+
+      // 6. 阅读正文确认键（Space / Enter / Num5）：打开/关闭选集抽屉（单篇时切换 HUD）
+      if (matchesShortcut(e, shortcuts.confirm)) {
         e.preventDefault();
-        void handleToggleGoodDoujin();
-      } else if (matchesShortcut(e, shortcuts.toggleFlag)) {
-        e.preventDefault();
-        setSettingsOpen(false);
-        setListPickerOpen(true);
-      } else if (matchesShortcut(e, shortcuts.randomFiltered)) {
-        e.preventDefault();
-        handleTriggerRandom("filtered");
-      } else if (matchesShortcut(e, shortcuts.randomGoodDoujin)) {
-        e.preventDefault();
-        handleTriggerRandom("good_doujin");
-      } else if (
-        matchesShortcut(e, shortcuts.randomBack) ||
-        (e.key === "R" && e.shiftKey)
-      ) {
-        if (canStepBackRandom) {
-          e.preventDefault();
-          handleTriggerRandomBack();
+        handleToggleEpisodesOrHud();
+        return;
+      }
+
+      // 7. 阅读正文十字键（WASD / ↑←↓→ / Num8426；按住 Shift 加速）
+      const navDir = resolveNavDirection(e);
+      if (!navDir) return;
+      e.preventDefault();
+
+      if (mode === "webtoon") {
+        const el = webtoonContainerRef.current;
+        if (!el) return;
+        const unit = Math.max(240, Math.round(el.clientHeight * (e.shiftKey ? 1.05 : 0.55)));
+        if (navDir === "down" || navDir === "right") {
+          el.scrollBy({ top: unit, behavior: "smooth" });
+        } else {
+          el.scrollBy({ top: -unit, behavior: "smooth" });
         }
+        return;
+      }
+
+      // 放大态下：方向键平滑平移视角（Shift 加速）
+      if (zoom > 1.01) {
+        const panStep = e.shiftKey ? 280 : 120;
+        setPan((prev) => ({
+          x:
+            navDir === "left"
+              ? prev.x + panStep
+              : navDir === "right"
+                ? prev.x - panStep
+                : prev.x,
+          y:
+            navDir === "up"
+              ? prev.y + panStep
+              : navDir === "down"
+                ? prev.y - panStep
+                : prev.y,
+        }));
+        return;
+      }
+
+      // 单双页未放大：左/右翻页（Shift 一次跳 5 页），上/下快捷切集
+      if (navDir === "left") {
+        stepPage(e.shiftKey ? -5 : -1);
+      } else if (navDir === "right") {
+        stepPage(e.shiftKey ? 5 : 1);
+      } else if (navDir === "up") {
+        handleGoPrevEpisode();
+      } else if (navDir === "down") {
+        handleGoNextEpisode();
       }
     };
 
@@ -967,37 +1164,168 @@ export function ReaderView({
     shortcuts,
     contextMenu,
     overviewOpen,
+    overviewSelectMode,
     episodesOpen,
     settingsOpen,
     listPickerOpen,
     isFullscreen,
     mode,
     zoom,
-    prevEpisode,
-    handleGoNextEpisode,
     canStepBackRandom,
     stepPage,
     resetZoom,
+    adjustZoomBy,
     showToast,
     handleToggleFullscreen,
     toggleSpreadOffset,
     cycleMode,
-    handleSwitchEpisode,
+    handleGoPrevEpisode,
+    handleGoNextEpisode,
+    handleToggleEpisodesOrHud,
     handleToggleGoodDoujin,
     handleCloseSafely,
     handleTriggerRandom,
     handleTriggerRandomBack,
   ]);
 
+  // 阅读器全局鼠标侧键（上一集/下一集）、中键（选集）与左右键抬起清理
+  useEffect(() => {
+    const onWinMouseDown = (e: MouseEvent) => {
+      if (e.button === 2) {
+        rightHoldRef.current = {
+          down: true,
+          wheelUsed: false,
+          lastTriggerAt: rightHoldRef.current.lastTriggerAt,
+        };
+      } else if (e.button === 0) {
+        leftHoldRef.current = { down: true, wheelUsed: false };
+      } else if (e.button === 1 && mousePrefs.middleClickEpisodes) {
+        // 阻止浏览器默认中键自动滚屏图标
+        const target = e.target as HTMLElement | null;
+        if (!target?.closest("input, textarea, select")) {
+          e.preventDefault();
+        }
+      } else if ((e.button === 3 || e.button === 4) && mousePrefs.sideButtonsNav) {
+        e.preventDefault();
+      }
+    };
+
+    const onWinMouseUp = (e: MouseEvent) => {
+      if (e.button === 2) {
+        if (rightHoldRef.current.wheelUsed) {
+          suppressNextContextMenuUntilRef.current = performance.now() + 320;
+        }
+        rightHoldRef.current.down = false;
+        rightHoldRef.current.wheelUsed = false;
+      } else if (e.button === 0) {
+        if (leftHoldRef.current.wheelUsed) {
+          suppressNextClickUntilRef.current = performance.now() + 320;
+        }
+        leftHoldRef.current.down = false;
+        leftHoldRef.current.wheelUsed = false;
+        dragRef.current.active = false;
+      } else if (
+        e.button === 1 &&
+        mousePrefs.middleClickEpisodes &&
+        !listPickerOpen &&
+        !contextMenu
+      ) {
+        const target = e.target as HTMLElement | null;
+        if (!target?.closest("button, input, textarea, select, a")) {
+          e.preventDefault();
+          handleToggleEpisodesOrHud();
+        }
+      } else if (
+        mousePrefs.sideButtonsNav &&
+        !listPickerOpen &&
+        !contextMenu &&
+        !overviewOpen &&
+        !episodesOpen &&
+        !settingsOpen
+      ) {
+        if (e.button === 3) {
+          e.preventDefault();
+          handleGoPrevEpisode();
+        } else if (e.button === 4) {
+          e.preventDefault();
+          handleGoNextEpisode();
+        }
+      }
+    };
+
+    const onAuxClick = (e: MouseEvent) => {
+      if (
+        (e.button === 1 && mousePrefs.middleClickEpisodes) ||
+        ((e.button === 3 || e.button === 4) && mousePrefs.sideButtonsNav)
+      ) {
+        e.preventDefault();
+      }
+    };
+
+    window.addEventListener("mousedown", onWinMouseDown, true);
+    window.addEventListener("mouseup", onWinMouseUp, true);
+    window.addEventListener("auxclick", onAuxClick, true);
+    return () => {
+      window.removeEventListener("mousedown", onWinMouseDown, true);
+      window.removeEventListener("mouseup", onWinMouseUp, true);
+      window.removeEventListener("auxclick", onAuxClick, true);
+    };
+  }, [
+    mousePrefs,
+    listPickerOpen,
+    contextMenu,
+    overviewOpen,
+    episodesOpen,
+    settingsOpen,
+    handleToggleEpisodesOrHud,
+    handleGoPrevEpisode,
+    handleGoNextEpisode,
+  ]);
+
   const handleWheel = (e: React.WheelEvent) => {
+    if (listPickerOpen) return;
+
+    // 1. 按住右键 + 滚轮上/下 = 普通随机 / 珍藏随机（复刻手机端双向随机手势）
+    if (
+      mousePrefs.rightWheelRandom &&
+      (rightHoldRef.current.down || (e.buttons & 2) !== 0)
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      rightHoldRef.current.wheelUsed = true;
+      suppressNextContextMenuUntilRef.current = performance.now() + 450;
+      const now = performance.now();
+      if (now - rightHoldRef.current.lastTriggerAt < 320) return;
+      if (Math.abs(e.deltaY) < 8) return;
+      rightHoldRef.current.lastTriggerAt = now;
+      if (e.deltaY < 0) {
+        handleTriggerRandom("filtered");
+      } else {
+        handleTriggerRandom("good_doujin");
+      }
+      return;
+    }
+
     if (overviewOpen || episodesOpen) return;
+
+    // 2. 按住左键 + 滚轮 = 纯单手无键盘缩放
+    if (
+      mousePrefs.leftWheelZoom &&
+      mode !== "webtoon" &&
+      (leftHoldRef.current.down || (e.buttons & 1) !== 0)
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      leftHoldRef.current.wheelUsed = true;
+      suppressNextClickUntilRef.current = performance.now() + 450;
+      dragRef.current.active = false;
+      adjustZoomBy(e.deltaY < 0 ? 0.18 : -0.18);
+      return;
+    }
 
     if (e.ctrlKey) {
       e.preventDefault();
-      const factor = e.deltaY < 0 ? 0.15 : -0.15;
-      setZoom((z) =>
-        Math.max(0.5, Math.min(4, Number((z + factor).toFixed(2)))),
-      );
+      adjustZoomBy(e.deltaY < 0 ? 0.15 : -0.15);
       return;
     }
 
@@ -1055,6 +1383,13 @@ export function ReaderView({
   ) => {
     e.preventDefault();
     e.stopPropagation();
+    // 若刚才执行了「按住右键 + 滚轮随机」，松手时静默吞掉右键菜单
+    if (
+      rightHoldRef.current.wheelUsed ||
+      performance.now() < suppressNextContextMenuUntilRef.current
+    ) {
+      return;
+    }
     const menuHeight =
       canDeleteCurrentChapterPages && pages.length > 1 ? 236 : 190;
     setContextMenu({
@@ -1290,6 +1625,15 @@ export function ReaderView({
         setContextMenu(null);
         setSettingsOpen(false);
       }}
+      onContextMenu={(e) => {
+        if (
+          rightHoldRef.current.wheelUsed ||
+          performance.now() < suppressNextContextMenuUntilRef.current
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
       onWheel={handleWheel}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
@@ -1308,7 +1652,7 @@ export function ReaderView({
             type="button"
             onClick={handleCloseSafely}
             className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface hover:bg-surface-container-high"
-            title="返回 (Esc)"
+            title={`返回 (${formatShortcutLabel(shortcuts.goBack)} / Esc)`}
           >
             <ArrowLeft className="h-4 w-4" />
           </button>
@@ -1442,7 +1786,7 @@ export function ReaderView({
             }}
             title={
               workChapters.length > 1
-                ? `选集 (${formatShortcutLabel(shortcuts.toggleEpisodes)})`
+                ? `选集 (${formatShortcutLabel(shortcuts.confirm)})`
                 : "当前作品仅 1 篇"
             }
             className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
@@ -1804,10 +2148,14 @@ export function ReaderView({
               </button>
             </div>
 
-            <div className="min-h-0 flex-1 overflow-y-auto p-2.5">
+            <div
+              ref={episodesScrollRef}
+              className="min-h-0 flex-1 overflow-y-auto p-2.5"
+            >
               <div className="flex flex-col gap-1.5">
                 {workChapters.map((ch, idx) => {
                   const active = ch.id === chapterId;
+                  const kbFocused = episodesNav.activeFocusIndex === idx;
                   const prevFolder =
                     idx > 0 ? workChapters[idx - 1]?.folder_rel_path ?? null : null;
                   const curFolder = ch.folder_rel_path ?? null;
@@ -1838,13 +2186,16 @@ export function ReaderView({
                       <button
                         ref={active ? activeEpisodeRef : undefined}
                         type="button"
+                        data-kb-nav-index={idx}
                         onClick={() => handleSwitchEpisode(ch)}
                         className={`flex w-full cursor-pointer items-center gap-3 rounded-xl p-2 text-left transition-colors ${
                           curFolder ? "pl-3" : ""
                         } ${
-                          active
-                            ? "bg-secondary-container/80 ring-1 ring-primary"
-                            : "bg-surface-container-low hover:bg-surface-container-high"
+                          kbFocused
+                            ? "bg-secondary-container/90 ring-2 ring-primary"
+                            : active
+                              ? "bg-secondary-container/80 ring-1 ring-primary"
+                              : "bg-surface-container-low hover:bg-surface-container-high"
                         }`}
                       >
                         <div className="relative h-15 w-10 shrink-0 overflow-hidden rounded">
@@ -1961,6 +2312,7 @@ export function ReaderView({
           </div>
 
           <div
+            ref={overviewScrollRef}
             onClick={(e) => e.stopPropagation()}
             className="min-h-0 flex-1 overflow-y-auto p-6 pb-24"
           >
@@ -1971,10 +2323,12 @@ export function ReaderView({
                     ? activeSpread.pages.includes(p.index)
                     : p.index === currentPage;
                 const isSelected = overviewSelectedEntries.has(p.entry_name);
+                const isKbFocused = overviewNav.activeFocusIndex === p.index;
                 return (
                   <button
                     key={p.entry_name}
                     type="button"
+                    data-kb-nav-index={p.index}
                     onClick={(e) =>
                       handleOverviewCardClick(e, p.index, p.entry_name)
                     }
@@ -1983,10 +2337,14 @@ export function ReaderView({
                     }
                     className={`group relative flex cursor-pointer flex-col overflow-hidden rounded-lg bg-surface-container p-1 transition-all ${
                       overviewSelectMode && isSelected
-                        ? "ring-2 ring-error"
-                        : isActive
-                          ? "ring-2 ring-primary"
-                          : "hover:bg-surface-container-high"
+                        ? isKbFocused
+                          ? "ring-2 ring-error ring-offset-2 ring-offset-background"
+                          : "ring-2 ring-error"
+                        : isKbFocused
+                          ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+                          : isActive
+                            ? "ring-2 ring-primary/70"
+                            : "hover:bg-surface-container-high"
                     }`}
                   >
                     <div className="relative flex aspect-[2/3] w-full items-center justify-center overflow-hidden rounded bg-surface-container-lowest">
@@ -2127,7 +2485,14 @@ export function ReaderView({
           onMouseDown={handleMouseDown}
           onDoubleClick={() => void handleToggleFullscreen()}
           onClick={(e) => {
-            if (zoom > 1.01 || contextMenu || settingsOpen) return;
+            if (
+              performance.now() < suppressNextClickUntilRef.current ||
+              zoom > 1.01 ||
+              contextMenu ||
+              settingsOpen
+            ) {
+              return;
+            }
             const rect = e.currentTarget.getBoundingClientRect();
             const ratio = (e.clientX - rect.left) / rect.width;
             // 点击翻页与阅读拼版顺序解耦：左侧上一页，右侧下一页
@@ -2358,7 +2723,7 @@ export function ReaderView({
               setSettingsOpen(false);
               setOverviewOpen(true);
             }}
-            title="缩略页 (V)"
+            title={`缩略页 (${formatShortcutLabel(shortcuts.toggleOverview)})`}
             className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
           >
             <Grid2x2 className="h-4 w-4" />
