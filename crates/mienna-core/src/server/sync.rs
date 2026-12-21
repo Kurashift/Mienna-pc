@@ -56,10 +56,22 @@ pub async fn merge_sync_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SyncMergeRequest>,
 ) -> CoreResult<Json<SyncMergeResponse>> {
-    let db = state.db.clone();
+    let st = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        let mut conn = db.get_conn()?;
-        sync::merge_sync_changes(&mut conn, &req)
+        let mut conn = st.db.get_conn()?;
+        let resp = sync::merge_sync_changes(&mut conn, &req)?;
+        for wid in &resp.cover_changed_work_ids {
+            if let Err(err) = crate::server::reader::materialize_work_local_cover_from_db(
+                &conn,
+                &st.thumb_cache,
+                &st.archive_cache,
+                *wid,
+                true,
+            ) {
+                tracing::warn!(work_id = wid, error = %err, "局域网同步后落盘作品 cover.jpg 失败");
+            }
+        }
+        Ok::<_, CoreError>(resp)
     })
     .await??;
     Ok(Json(resp))
@@ -88,7 +100,7 @@ pub async fn get_sync_cover_handler(
     Ok(resp)
 }
 
-/// 上传内容寻址自定义封面，按声明哈希落盘并返回存储哈希。
+/// 上传内容寻址自定义封面，按声明哈希落盘并返回存储哈希；若已有关联作品使用该哈希，同步落盘目录 cover.jpg。
 pub async fn put_sync_cover_handler(
     State(state): State<Arc<AppState>>,
     AxumPath(expected_hash): AxumPath<String>,
@@ -97,10 +109,28 @@ pub async fn put_sync_cover_handler(
     if body.is_empty() || body.len() > 16 * 1024 * 1024 {
         return Err(CoreError::InvalidInput("封面大小需在 1B - 16MB 之间".to_string()));
     }
-    let cache = state.thumb_cache.clone();
+    let st = Arc::clone(&state);
     let raw = body.to_vec();
     let hash = tokio::task::spawn_blocking(move || {
-        sync::store_sync_cover_for_hash(&cache, &expected_hash, &raw)
+        let stored = sync::store_sync_cover_for_hash(&st.thumb_cache, &expected_hash, &raw)?;
+        if let Ok(conn) = st.db.get_conn() {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id FROM works WHERE custom_cover_hash = ?1 AND deleted_at IS NULL",
+            ) {
+                if let Ok(rows) = stmt.query_map([&stored], |r| r.get::<_, i64>(0)) {
+                    for wid in rows.flatten() {
+                        let _ = crate::server::reader::materialize_work_local_cover_from_db(
+                            &conn,
+                            &st.thumb_cache,
+                            &st.archive_cache,
+                            wid,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        Ok::<_, CoreError>(stored)
     })
     .await??;
     Ok(Json(serde_json::json!({ "hash": hash })))

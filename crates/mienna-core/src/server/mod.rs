@@ -381,6 +381,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/ops/duplicates", get(ops::find_duplicates_handler))
         .route("/ops/duplicates/merge", post(ops::merge_duplicates_handler))
+        .route(
+            "/ops/covers/materialize",
+            post(reader::materialize_work_covers_handler),
+        )
         .route("/ops/journal", get(ops::list_journal_handler))
         .route("/ops/reveal", post(ops::reveal_path_handler))
         // P3: 局域网安全访问管理（仅本机环回可开关和轮换 Token）
@@ -643,7 +647,7 @@ mod tests {
         assert_eq!(json["database"]["connected"], true);
         assert_eq!(json["database"]["journal_mode"], "wal");
         assert_eq!(json["database"]["foreign_keys"], true);
-        assert_eq!(json["database"]["schema_version"], 8);
+        assert_eq!(json["database"]["schema_version"], 9);
     }
 
     #[tokio::test]
@@ -1073,21 +1077,38 @@ mod tests {
                 .unwrap();
         let hash = set_json["cover_hash"].as_str().unwrap();
         assert!(!hash.is_empty());
+        assert_eq!(set_json["local_cover_written"].as_bool(), Some(true));
+
+        // 确认作品目录下已自动写出标准 JPEG 格式的 cover.jpg
+        let local_cover_file = work_dir.join("cover.jpg");
+        assert!(local_cover_file.exists());
+        let cover_disk_bytes = std::fs::read(&local_cover_file).unwrap();
+        assert!(cover_disk_bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
 
         let conn = state.db.get_conn().unwrap();
-        let (db_hash, db_rel, db_page): (Option<String>, Option<String>, Option<i64>) = conn
+        let (db_hash, db_rel, db_page, db_local_path, db_local_mtime): (
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            i64,
+        ) = conn
             .query_row(
-                "SELECT custom_cover_hash, cover_source_chapter_rel, cover_source_page_index FROM works WHERE id = ?1",
+                "SELECT custom_cover_hash, cover_source_chapter_rel, cover_source_page_index, local_cover_path, local_cover_mtime FROM works WHERE id = ?1",
                 [work_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .unwrap();
         assert_eq!(db_hash.as_deref(), Some(hash));
         assert!(db_rel.as_deref().unwrap().ends_with("ch02.cbz"));
         assert_eq!(db_page, Some(0));
+        assert!(db_local_path.as_deref().unwrap().ends_with("cover.jpg"));
+        assert!(db_local_mtime > 0);
+        drop(conn);
 
         // 确认 /api/v1/covers/{work_id} 可正常返回 WebP
         let cover_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/v1/covers/{work_id}"))
@@ -1099,5 +1120,165 @@ mod tests {
         assert_eq!(cover_resp.status(), axum::http::StatusCode::OK);
         let cover_bytes = cover_resp.into_body().collect().await.unwrap().to_bytes();
         assert!(cover_bytes.starts_with(b"RIFF"));
+
+        // 还原默认封面应同时清除目录中的 cover.jpg 并清空 local_cover_path
+        let reset_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/works/{work_id}/cover"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_resp.status(), axum::http::StatusCode::OK);
+        assert!(!local_cover_file.exists());
+    }
+
+    #[tokio::test]
+    async fn materialize_work_covers_writes_legacy_custom_and_skips_loose_archive() {
+        let dir = tempdir().unwrap();
+        let lib = dir.path().join("library");
+        let work_dir = lib.join("AuthorDir");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        // 1) 目录形态作品（含 2 篇）
+        for (name, rgb) in [("a.cbz", [20, 30, 40]), ("b.cbz", [220, 40, 40])] {
+            let file = std::fs::File::create(work_dir.join(name)).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("01.png", opts).unwrap();
+            zip.write_all(&make_png(400, 600, rgb)).unwrap();
+            zip.finish().unwrap();
+        }
+        // 2) 根目录裸放的单文件压缩包（无独立目录，绝不拆包）
+        {
+            let file = std::fs::File::create(lib.join("solo.cbz")).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("01.png", opts).unwrap();
+            zip.write_all(&make_png(400, 600, [40, 200, 80])).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let state = make_test_state(dir.path());
+        let app = build_router(Arc::clone(&state));
+
+        let create_body = serde_json::json!({
+            "path": lib.display().to_string(),
+            "name": "测试库",
+            "watch_enabled": false,
+            "scan_immediately": true
+        })
+        .to_string();
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/roots")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+        // 模拟老版本存量自定义主封面：只存在于 sync_covers 与 DB，磁盘无 cover.jpg（local_cover_mtime = 0）
+        let custom_png = make_png(360, 540, [90, 120, 240]);
+        let webp = crate::archive::cache::encode_thumbnail_webp(&custom_png, 480, 720).unwrap();
+        let hash = crate::sync::store_sync_cover(&state.thumb_cache, &webp).unwrap();
+        let now = crate::now_unix_ms();
+        {
+            let conn = state.db.get_conn().unwrap();
+            conn.execute(
+                "UPDATE works SET custom_cover_hash = ?1, custom_cover_updated_at = ?2, local_cover_mtime = 0",
+                rusqlite::params![&hash, now],
+            )
+            .unwrap();
+        }
+
+        // 第一次一键补写：目录作品写入 cover.jpg，裸单包跳过
+        let mat_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/ops/covers/materialize")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mat_resp.status(), axum::http::StatusCode::OK);
+        let mat_json: serde_json::Value =
+            serde_json::from_slice(&mat_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(mat_json["total_custom_works"].as_u64(), Some(2));
+        assert_eq!(mat_json["written"].as_u64(), Some(1));
+        assert_eq!(mat_json["skipped_no_dir"].as_u64(), Some(1));
+        assert!(work_dir.join("cover.jpg").exists());
+        assert!(!lib.join("cover.jpg").exists());
+
+        // 第二次一键补写：幂等，已一致直接跳过不重复写盘
+        let mat_resp2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/ops/covers/materialize")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mat_json2: serde_json::Value =
+            serde_json::from_slice(&mat_resp2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(mat_json2["written"].as_u64(), Some(0));
+        assert_eq!(mat_json2["already_synced"].as_u64(), Some(1));
+        assert_eq!(mat_json2["skipped_no_dir"].as_u64(), Some(1));
+
+        // 模拟用户在资源管理器手动替换目录中的 cover.jpg（确保 mtime 前进），GET /covers 应自动感知新图
+        let dir_work_id: i64 = state
+            .db
+            .get_conn()
+            .unwrap()
+            .query_row(
+                "SELECT id FROM works WHERE rel_path = 'AuthorDir'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let external_png = make_png(360, 540, [250, 220, 10]);
+        let external_jpg = crate::archive::local_cover::encode_local_cover_jpeg(&external_png).unwrap();
+        std::fs::write(work_dir.join("cover.jpg"), &external_jpg).unwrap();
+
+        let cover_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/covers/{dir_work_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cover_resp.status(), axum::http::StatusCode::OK);
+        let new_hash: Option<String> = state
+            .db
+            .get_conn()
+            .unwrap()
+            .query_row(
+                "SELECT custom_cover_hash FROM works WHERE id = ?1",
+                [dir_work_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(new_hash.as_deref(), Some(hash.as_str()));
     }
 }

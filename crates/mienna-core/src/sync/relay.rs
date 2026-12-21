@@ -438,6 +438,7 @@ fn collect_missing_local_cover_hashes(
 
 fn apply_peer_envelope(
     conn: &mut Connection,
+    thumb_cache: Option<&ThumbnailCache>,
     env: SyncRelayEnvelope,
     consumed_fingerprint: Option<&str>,
     report: &mut RelaySyncReport,
@@ -468,6 +469,19 @@ fn apply_peer_envelope(
     report.applied_ledger_records += merged.applied_ledger_records;
     report.applied_cooldowns += merged.applied_cooldowns;
     report.unmatched_details.extend(merged.unmatched_details);
+
+    if let Some(tc) = thumb_cache {
+        if !merged.cover_changed_work_ids.is_empty() {
+            let arc_cache = crate::archive::cache::ArchiveMemoryCache::new(64 * 1024 * 1024);
+            for wid in &merged.cover_changed_work_ids {
+                if let Err(err) = crate::server::reader::materialize_work_local_cover_from_db(
+                    conn, tc, &arc_cache, *wid, true,
+                ) {
+                    tracing::warn!(work_id = wid, error = %err, "中转同步后落盘作品 cover.jpg 失败");
+                }
+            }
+        }
+    }
 
     let now = now_unix_ms();
     let fp = consumed_fingerprint.unwrap_or("");
@@ -713,7 +727,7 @@ pub fn run_folder_relay_sync(
                 }
             }
 
-            apply_peer_envelope(conn, env, None, &mut report)?;
+            apply_peer_envelope(conn, Some(thumb_cache), env, None, &mut report)?;
         }
     }
 
@@ -861,12 +875,13 @@ pub async fn run_webdav_relay_sync(
 
     // 2) 在阻塞线程池执行数据库合并并生成本机最新包
     let db_clone = db.clone();
+    let thumb_clone = thumb_cache.clone();
     let cfg_clone = cfg.clone();
     let (mut report, local_payload, local_covers) = tokio::task::spawn_blocking(move || {
         let mut conn = db_clone.get_conn()?;
         let mut report = RelaySyncReport::new(RelayMode::Webdav, downloaded_covers);
         for env in peer_envelopes {
-            apply_peer_envelope(&mut conn, env, None, &mut report)?;
+            apply_peer_envelope(&mut conn, Some(&thumb_clone), env, None, &mut report)?;
         }
         let (local_env, local_covers) =
             build_local_envelope(&conn, &cfg_clone.client_id, &cfg_clone.device_name)?;
@@ -1487,7 +1502,7 @@ pub async fn run_cloud_relay_sync(
         }
 
         for (env, fp) in peer_envelopes {
-            apply_peer_envelope(&mut conn, env, Some(&fp), &mut report)?;
+            apply_peer_envelope(&mut conn, Some(&thumb_clone), env, Some(&fp), &mut report)?;
         }
 
         // 上传短路判断：本机无待推改动、本次未合并入新变更、且服务器上自己的槽位存在且指纹匹配上次上传
@@ -1848,7 +1863,7 @@ mod tests {
         .unwrap();
 
         let mut report = RelaySyncReport::new(RelayMode::Cloud, 0);
-        apply_peer_envelope(&mut conn, env, Some("test-sha"), &mut report).unwrap();
+        apply_peer_envelope(&mut conn, None, env, Some("test-sha"), &mut report).unwrap();
         assert_eq!(report.peers_merged, 1);
 
         let dropped_cnt: i64 = conn

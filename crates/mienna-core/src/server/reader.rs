@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     archive::{
-        cache::encode_thumbnail_webp, compute_content_hash, delete_chapter_pages, file_mtime_secs,
+        cache::{encode_thumbnail_webp, ArchiveMemoryCache, ThumbnailCache},
+        compute_content_hash, delete_chapter_pages, file_mtime_secs, local_cover,
         probe_chapter_pages, read_page_bytes, PageMeta, SourceType,
     },
     db::queries::{self, ChapterItem},
@@ -471,33 +472,73 @@ pub async fn set_cover_handler(
             }
             _ => {
                 let ts = now_unix_ms();
-                let key = format!("work_{}_{}", loc.work_id, ts);
-                let path = st.thumb_cache.cover_cache_path(&key);
-                std::fs::write(&path, &webp)?;
                 let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
+                let work_dir = {
+                    let conn = st.db.get_conn()?;
+                    queries::get_work_cover_dir(&conn, loc.work_id)?
+                };
+                let local_written = match work_dir {
+                    Some(ref dir) => match local_cover::write_work_local_cover(dir, &raw) {
+                        Ok((p, mtime_ms)) => Some((p.display().to_string(), mtime_ms)),
+                        Err(err) => {
+                            tracing::warn!(
+                                work_id = loc.work_id,
+                                error = %err,
+                                "写入作品目录 cover.jpg 失败，已回退内部缓存"
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 let conn = st.db.get_conn()?;
-                queries::set_work_custom_cover(&conn, loc.work_id, &path.display().to_string())?;
-                conn.execute(
-                    "UPDATE works
-                     SET custom_cover_hash = ?1,
-                         cover_source_chapter_rel = ?2,
-                         cover_source_page_index = ?3,
-                         custom_cover_updated_at = ?4,
-                         updated_at = ?4
-                     WHERE id = ?5",
-                    rusqlite::params![
-                        hash,
-                        &loc.rel_path,
-                        req.page_index as i64,
-                        ts,
-                        loc.work_id
-                    ],
-                )?;
+                if let Some((ref cover_path, cover_mtime)) = local_written {
+                    conn.execute(
+                        "UPDATE works
+                         SET custom_cover_hash = ?1,
+                             custom_cover_path = NULL,
+                             cover_source_chapter_rel = ?2,
+                             cover_source_page_index = ?3,
+                             local_cover_path = ?4,
+                             local_cover_mtime = ?5,
+                             custom_cover_updated_at = ?6,
+                             updated_at = ?6
+                         WHERE id = ?7",
+                        rusqlite::params![
+                            hash,
+                            &loc.rel_path,
+                            req.page_index as i64,
+                            cover_path,
+                            cover_mtime,
+                            ts,
+                            loc.work_id
+                        ],
+                    )?;
+                } else {
+                    conn.execute(
+                        "UPDATE works
+                         SET custom_cover_hash = ?1,
+                             custom_cover_path = NULL,
+                             cover_source_chapter_rel = ?2,
+                             cover_source_page_index = ?3,
+                             custom_cover_updated_at = ?4,
+                             updated_at = ?4
+                         WHERE id = ?5",
+                        rusqlite::params![
+                            hash,
+                            &loc.rel_path,
+                            req.page_index as i64,
+                            ts,
+                            loc.work_id
+                        ],
+                    )?;
+                }
                 st.sync.mark_dirty();
                 Ok::<_, CoreError>(serde_json::json!({
                     "target": "work",
                     "work_id": loc.work_id,
                     "cover_hash": hash,
+                    "local_cover_written": local_written.is_some(),
                     "updated_at": ts
                 }))
             }
@@ -533,7 +574,7 @@ fn resolve_uploaded_cover_bytes(body: &[u8]) -> CoreResult<Vec<u8>> {
     Ok(body.to_vec())
 }
 
-/// 桌面端直接上传/拖拽本地图片替换作品主封面（自动转码为轻量 WebP 并写入跨端同步寻址池）。
+/// 桌面端直接上传/拖拽本地图片替换作品主封面（同步写入作品目录 cover.jpg 与跨端同步寻址池）。
 pub async fn upload_work_cover_handler(
     State(state): State<Arc<AppState>>,
     Path(work_id): Path<i64>,
@@ -544,19 +585,53 @@ pub async fn upload_work_cover_handler(
         let raw_bytes = resolve_uploaded_cover_bytes(&body)?;
         let webp = encode_thumbnail_webp(&raw_bytes, 480, 720)?;
         let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
+        let work_dir = {
+            let conn = st.db.get_conn()?;
+            queries::get_work_cover_dir(&conn, work_id)?
+        };
+        let local_written = match work_dir {
+            Some(ref dir) => match local_cover::write_work_local_cover(dir, &raw_bytes) {
+                Ok((p, mtime_ms)) => Some((p.display().to_string(), mtime_ms)),
+                Err(err) => {
+                    tracing::warn!(
+                        work_id = work_id,
+                        error = %err,
+                        "上传封面写入作品目录 cover.jpg 失败，已回退内部缓存"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
         let now = now_unix_ms();
         let conn = st.db.get_conn()?;
-        let affected = conn.execute(
-            "UPDATE works
-             SET custom_cover_hash = ?1,
-                 custom_cover_path = NULL,
-                 cover_source_chapter_rel = NULL,
-                 cover_source_page_index = NULL,
-                 custom_cover_updated_at = ?2,
-                 updated_at = ?2
-             WHERE id = ?3 AND deleted_at IS NULL",
-            rusqlite::params![&hash, now, work_id],
-        )?;
+        let affected = if let Some((ref cover_path, cover_mtime)) = local_written {
+            conn.execute(
+                "UPDATE works
+                 SET custom_cover_hash = ?1,
+                     custom_cover_path = NULL,
+                     cover_source_chapter_rel = NULL,
+                     cover_source_page_index = NULL,
+                     local_cover_path = ?2,
+                     local_cover_mtime = ?3,
+                     custom_cover_updated_at = ?4,
+                     updated_at = ?4
+                 WHERE id = ?5 AND deleted_at IS NULL",
+                rusqlite::params![&hash, cover_path, cover_mtime, now, work_id],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE works
+                 SET custom_cover_hash = ?1,
+                     custom_cover_path = NULL,
+                     cover_source_chapter_rel = NULL,
+                     cover_source_page_index = NULL,
+                     custom_cover_updated_at = ?2,
+                     updated_at = ?2
+                 WHERE id = ?3 AND deleted_at IS NULL",
+                rusqlite::params![&hash, now, work_id],
+            )?
+        };
         if affected == 0 {
             return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
         }
@@ -565,6 +640,7 @@ pub async fn upload_work_cover_handler(
             "target": "work",
             "work_id": work_id,
             "cover_hash": hash,
+            "local_cover_written": local_written.is_some(),
             "updated_at": now
         }))
     })
@@ -577,7 +653,7 @@ pub struct SetWorkCoverFromChapterRequest {
     pub chapter_id: i64,
 }
 
-/// 一键将指定篇目的当前有效封面设为所属作品的主封面（支持右键一键设置与拖放篇目到主封面替换，自动跨端同步）。
+/// 一键将指定篇目的当前有效封面设为所属作品的主封面（支持右键一键设置与拖放篇目到主封面替换，同步写回目录 cover.jpg 与跨端同步）。
 pub async fn set_work_cover_from_chapter_handler(
     State(state): State<Arc<AppState>>,
     Path(work_id): Path<i64>,
@@ -586,7 +662,7 @@ pub async fn set_work_cover_from_chapter_handler(
     let st = Arc::clone(&state);
     let chapter_id = req.chapter_id;
     let result = tokio::task::spawn_blocking(move || {
-        let (loc, ch_info) = {
+        let (loc, ch_info, work_dir) = {
             let conn = st.db.get_conn()?;
             let loc = queries::get_chapter_disk_location(&conn, chapter_id)?;
             if loc.work_id != work_id {
@@ -595,7 +671,8 @@ pub async fn set_work_cover_from_chapter_handler(
                 )));
             }
             let ch_info = queries::get_chapter_cover_info(&conn, chapter_id)?;
-            (loc, ch_info)
+            let work_dir = queries::get_work_cover_dir(&conn, work_id)?;
+            (loc, ch_info, work_dir)
         };
 
         // 沿用篇目 5 级封面解析优先级（自定义哈希 / 页指针 / 历史自定义 / 默认首图）
@@ -603,7 +680,7 @@ pub async fn set_work_cover_from_chapter_handler(
         let hash = crate::sync::store_sync_cover(&st.thumb_cache, &webp)?;
 
         // 若篇目本身源自归档内某页（默认第 0 页或页指针），同时写入零字节页指针便于手机端零流量直出；
-        // 若篇目使用了独立上传的自定义外图，则仅写入 custom_cover_hash 走内容寻址同步。
+        // 并优先读取原图高清字节用于落盘作品目录 cover.jpg。
         let has_uploaded_override = ch_info.cover_source_page_index.is_none()
             && (ch_info.custom_cover_hash.is_some() || ch_info.custom_cover_path.is_some());
         let (source_rel, source_page): (Option<String>, Option<i64>) = if has_uploaded_override {
@@ -615,19 +692,68 @@ pub async fn set_work_cover_from_chapter_handler(
             )
         };
 
+        let local_written = match work_dir {
+            Some(ref dir) => {
+                let raw_for_disk = if let Some(pidx) = source_page.filter(|&p| p >= 0) {
+                    read_chapter_page_raw(&st, chapter_id, pidx as usize)
+                        .ok()
+                        .filter(|b| !b.is_empty())
+                } else {
+                    None
+                };
+                let disk_bytes = raw_for_disk.as_deref().unwrap_or(&webp);
+                match local_cover::write_work_local_cover(dir, disk_bytes) {
+                    Ok((p, mtime_ms)) => Some((p.display().to_string(), mtime_ms)),
+                    Err(err) => {
+                        tracing::warn!(
+                            work_id = work_id,
+                            error = %err,
+                            "篇目设为作品主封面写入 cover.jpg 失败，已回退内部缓存"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
         let now = now_unix_ms();
         let conn = st.db.get_conn()?;
-        let affected = conn.execute(
-            "UPDATE works
-             SET custom_cover_hash = ?1,
-                 custom_cover_path = NULL,
-                 cover_source_chapter_rel = ?2,
-                 cover_source_page_index = ?3,
-                 custom_cover_updated_at = ?4,
-                 updated_at = ?4
-             WHERE id = ?5 AND deleted_at IS NULL",
-            rusqlite::params![&hash, source_rel, source_page, now, work_id],
-        )?;
+        let affected = if let Some((ref cover_path, cover_mtime)) = local_written {
+            conn.execute(
+                "UPDATE works
+                 SET custom_cover_hash = ?1,
+                     custom_cover_path = NULL,
+                     cover_source_chapter_rel = ?2,
+                     cover_source_page_index = ?3,
+                     local_cover_path = ?4,
+                     local_cover_mtime = ?5,
+                     custom_cover_updated_at = ?6,
+                     updated_at = ?6
+                 WHERE id = ?7 AND deleted_at IS NULL",
+                rusqlite::params![
+                    &hash,
+                    source_rel,
+                    source_page,
+                    cover_path,
+                    cover_mtime,
+                    now,
+                    work_id
+                ],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE works
+                 SET custom_cover_hash = ?1,
+                     custom_cover_path = NULL,
+                     cover_source_chapter_rel = ?2,
+                     cover_source_page_index = ?3,
+                     custom_cover_updated_at = ?4,
+                     updated_at = ?4
+                 WHERE id = ?5 AND deleted_at IS NULL",
+                rusqlite::params![&hash, source_rel, source_page, now, work_id],
+            )?
+        };
         if affected == 0 {
             return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
         }
@@ -637,6 +763,7 @@ pub async fn set_work_cover_from_chapter_handler(
             "work_id": work_id,
             "chapter_id": chapter_id,
             "cover_hash": hash,
+            "local_cover_written": local_written.is_some(),
             "updated_at": now
         }))
     })
@@ -644,13 +771,31 @@ pub async fn set_work_cover_from_chapter_handler(
     Ok(Json(result))
 }
 
-/// 还原作品封面为默认（清空自定义哈希、路径与页指针，回退至目录 cover.* 或首篇封面）。
+/// 还原作品封面为默认（安全将目录 cover.* 移入回收站并清空自定义字段，回退至首篇封面，对齐 Mihon 行为）。
 pub async fn reset_work_cover_handler(
     State(state): State<Arc<AppState>>,
     Path(work_id): Path<i64>,
 ) -> CoreResult<Json<serde_json::Value>> {
     let st = Arc::clone(&state);
     let result = tokio::task::spawn_blocking(move || {
+        let work_dir = {
+            let conn = st.db.get_conn()?;
+            queries::get_work_cover_dir(&conn, work_id)?
+        };
+        let removed_local = match work_dir {
+            Some(ref dir) => match local_cover::remove_work_local_cover(dir) {
+                Ok(n) => n,
+                Err(err) => {
+                    tracing::warn!(
+                        work_id = work_id,
+                        error = %err,
+                        "还原默认封面时移除目录 cover.* 失败"
+                    );
+                    0
+                }
+            },
+            None => 0,
+        };
         let now = now_unix_ms();
         let conn = st.db.get_conn()?;
         let affected = conn.execute(
@@ -659,6 +804,8 @@ pub async fn reset_work_cover_handler(
                  custom_cover_path = NULL,
                  cover_source_chapter_rel = NULL,
                  cover_source_page_index = NULL,
+                 local_cover_path = NULL,
+                 local_cover_mtime = 0,
                  custom_cover_updated_at = ?1,
                  updated_at = ?1
              WHERE id = ?2 AND deleted_at IS NULL",
@@ -672,6 +819,7 @@ pub async fn reset_work_cover_handler(
             "target": "work",
             "work_id": work_id,
             "reset": true,
+            "removed_local_covers": removed_local,
             "updated_at": now
         }))
     })
@@ -768,6 +916,54 @@ pub async fn get_work_cover_handler(
             queries::get_work_cover_info(&conn, work_id)?
         };
 
+        // 0) 外部改动自动感知：若用户在资源管理器或通过外部同步更新了目录中的 cover.*，
+        //    立即以文件夹最新 cover.* 为准，同步刷新内部同步缓存与数据库指纹。
+        if let Some(ref local_cover) = info.local_cover_path {
+            let p = std::path::PathBuf::from(local_cover);
+            if p.exists() && p.is_file() {
+                let disk_mtime_ms = local_cover::file_mtime_ms(&p);
+                let external_newer = disk_mtime_ms > 0
+                    && ((info.local_cover_mtime > 0 && disk_mtime_ms > info.local_cover_mtime)
+                        || (info.local_cover_mtime == 0
+                            && info.custom_cover_updated_at > 0
+                            && disk_mtime_ms > info.custom_cover_updated_at + 1000));
+                if external_newer {
+                    if let Ok(raw) = std::fs::read(&p) {
+                        if let Ok(webp) = encode_thumbnail_webp(&raw, 480, 720) {
+                            if !webp.is_empty() {
+                                if let Ok(new_hash) =
+                                    crate::sync::store_sync_cover(&st.thumb_cache, &webp)
+                                {
+                                    let now = now_unix_ms();
+                                    if let Ok(conn) = st.db.get_conn() {
+                                        let _ = conn.execute(
+                                            "UPDATE works
+                                             SET custom_cover_hash = ?1,
+                                                 custom_cover_path = NULL,
+                                                 cover_source_chapter_rel = NULL,
+                                                 cover_source_page_index = NULL,
+                                                 local_cover_mtime = ?2,
+                                                 custom_cover_updated_at = ?3,
+                                                 updated_at = ?3
+                                             WHERE id = ?4 AND deleted_at IS NULL",
+                                            rusqlite::params![
+                                                &new_hash,
+                                                disk_mtime_ms,
+                                                now,
+                                                work_id
+                                            ],
+                                        );
+                                        st.sync.mark_dirty();
+                                    }
+                                }
+                                return Ok(webp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 1) 跨端同步或本机落盘的自定义封面哈希（sync_covers/<hash>.webp）
         if let Some(ref hash) = info.custom_cover_hash {
             if let Ok(Some(bytes)) = crate::sync::load_sync_cover(&st.thumb_cache, hash) {
@@ -811,8 +1007,8 @@ pub async fn get_work_cover_handler(
         if let Some(local_cover) = info.local_cover_path {
             let p = std::path::PathBuf::from(&local_cover);
             if p.exists() && p.is_file() {
-                let mtime = crate::archive::file_mtime_secs(&p);
-                let cache_key = format!("work_local_{work_id}_{mtime}");
+                let mtime_ms = local_cover::file_mtime_ms(&p);
+                let cache_key = format!("work_local_{work_id}_{mtime_ms}");
                 let cache_path = st.thumb_cache.cover_cache_path(&cache_key);
                 if let Ok(webp) = st.thumb_cache.get_or_generate(&cache_path, 380, 570, || {
                     let raw = std::fs::read(&p)?;
@@ -834,6 +1030,207 @@ pub async fn get_work_cover_handler(
     .await??;
 
     Ok(image_response(bytes, "image/webp", "public, max-age=3600"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterializeWorkCoverOutcome {
+    Written,
+    Removed,
+    AlreadySynced,
+    SkippedNoDir,
+    NoSourceBytes,
+}
+
+/// 根据数据库当前作品主封面状态，将其同步落盘到作品独立目录的 `cover.jpg`（或显式还原时移除 `cover.*`）。
+///
+/// - 孤立单文件压缩包无独立作品目录时返回 `SkippedNoDir`（绝不拆包）；
+/// - 优先从页指针读取原图高清字节，其次回退 `sync_covers/<hash>.webp` 与旧 `custom_cover_path`；
+/// - 幂等：若磁盘 `cover.*` 的 `mtime_ms` 与 `local_cover_mtime` 已一致且非强制重写，返回 `AlreadySynced`。
+pub fn materialize_work_local_cover_from_db(
+    conn: &rusqlite::Connection,
+    thumb_cache: &ThumbnailCache,
+    archive_cache: &ArchiveMemoryCache,
+    work_id: i64,
+    force_overwrite: bool,
+) -> CoreResult<MaterializeWorkCoverOutcome> {
+    let Some(work_dir) = queries::get_work_cover_dir(conn, work_id)? else {
+        return Ok(MaterializeWorkCoverOutcome::SkippedNoDir);
+    };
+    let info = queries::get_work_cover_info(conn, work_id)?;
+    let has_custom = info.custom_cover_hash.is_some()
+        || info.custom_cover_path.is_some()
+        || (info.cover_source_chapter_rel.is_some()
+            && info.cover_source_page_index.is_some_and(|p| p >= 0));
+
+    if !has_custom {
+        if info.custom_cover_updated_at > 0 {
+            let removed = local_cover::remove_work_local_cover(&work_dir)?;
+            if removed > 0 || info.local_cover_path.is_some() || info.local_cover_mtime != 0 {
+                conn.execute(
+                    "UPDATE works
+                     SET local_cover_path = NULL, local_cover_mtime = 0
+                     WHERE id = ?1 AND deleted_at IS NULL",
+                    [work_id],
+                )?;
+                return Ok(MaterializeWorkCoverOutcome::Removed);
+            }
+        }
+        return Ok(MaterializeWorkCoverOutcome::AlreadySynced);
+    }
+
+    if !force_overwrite && info.local_cover_mtime > 0 {
+        if let Some(ref lp) = info.local_cover_path {
+            let p = std::path::PathBuf::from(lp);
+            if p.exists() && p.is_file() && local_cover::file_mtime_ms(&p) == info.local_cover_mtime
+            {
+                return Ok(MaterializeWorkCoverOutcome::AlreadySynced);
+            }
+        }
+    }
+
+    // 1) 优先从页指针读取原图高清字节
+    let mut source_bytes: Option<Vec<u8>> = None;
+    if let (Some(ch_rel), Some(page_idx)) = (
+        info.cover_source_chapter_rel.as_deref(),
+        info.cover_source_page_index.filter(|&p| p >= 0),
+    ) {
+        if let Ok(Some(ch_id)) = queries::find_chapter_id_by_rel_path(conn, work_id, ch_rel) {
+            if let Ok(loc) = queries::get_chapter_disk_location(conn, ch_id) {
+                if let Ok(pages) = probe_chapter_pages(&loc.abs_path, loc.source_type, archive_cache)
+                {
+                    if let Some(page) = pages.get(page_idx as usize) {
+                        if let Ok((raw, _)) = read_page_bytes(
+                            &loc.abs_path,
+                            loc.source_type,
+                            page.page_index,
+                            &page.entry_name,
+                            archive_cache,
+                        ) {
+                            if !raw.is_empty() {
+                                source_bytes = Some(raw);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) 回退 sync_covers/<hash>.webp
+    if source_bytes.is_none() {
+        if let Some(ref hash) = info.custom_cover_hash {
+            if let Ok(Some(bytes)) = crate::sync::load_sync_cover(thumb_cache, hash) {
+                if !bytes.is_empty() {
+                    source_bytes = Some(bytes);
+                }
+            }
+        }
+    }
+
+    // 3) 回退历史 custom_cover_path
+    if source_bytes.is_none() {
+        if let Some(ref cp) = info.custom_cover_path {
+            let p = std::path::PathBuf::from(cp);
+            if p.exists() && p.is_file() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if !bytes.is_empty() {
+                        source_bytes = Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(raw) = source_bytes else {
+        return Ok(MaterializeWorkCoverOutcome::NoSourceBytes);
+    };
+
+    let (written_path, mtime_ms) = local_cover::write_work_local_cover(&work_dir, &raw)?;
+    conn.execute(
+        "UPDATE works
+         SET local_cover_path = ?1, local_cover_mtime = ?2
+         WHERE id = ?3 AND deleted_at IS NULL",
+        rusqlite::params![written_path.display().to_string(), mtime_ms, work_id],
+    )?;
+    Ok(MaterializeWorkCoverOutcome::Written)
+}
+
+#[derive(Debug, Serialize)]
+pub struct MaterializeWorkCoversReport {
+    pub total_custom_works: usize,
+    pub written: usize,
+    pub already_synced: usize,
+    pub skipped_no_dir: usize,
+    pub missing_source: usize,
+    pub failed: usize,
+    pub failures: Vec<String>,
+}
+
+/// 将全库已设置的存量自定义作品主封面一次性写回各自作品目录的 `cover.jpg`（孤立单文件压缩包自动跳过、绝不拆包）。
+pub async fn materialize_work_covers_handler(
+    State(state): State<Arc<AppState>>,
+) -> CoreResult<Json<MaterializeWorkCoversReport>> {
+    let st = Arc::clone(&state);
+    let report = tokio::task::spawn_blocking(move || {
+        let conn = st.db.get_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, COALESCE(NULLIF(TRIM(translated_title), ''), original_title)
+             FROM works
+             WHERE deleted_at IS NULL
+               AND (
+                    custom_cover_hash IS NOT NULL
+                    OR custom_cover_path IS NOT NULL
+                    OR (cover_source_chapter_rel IS NOT NULL AND cover_source_page_index >= 0)
+               )
+             ORDER BY id ASC",
+        )?;
+        let work_rows: Vec<(i64, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut report = MaterializeWorkCoversReport {
+            total_custom_works: work_rows.len(),
+            written: 0,
+            already_synced: 0,
+            skipped_no_dir: 0,
+            missing_source: 0,
+            failed: 0,
+            failures: Vec::new(),
+        };
+
+        for (work_id, title) in work_rows {
+            match materialize_work_local_cover_from_db(
+                &conn,
+                &st.thumb_cache,
+                &st.archive_cache,
+                work_id,
+                false,
+            ) {
+                Ok(MaterializeWorkCoverOutcome::Written | MaterializeWorkCoverOutcome::Removed) => {
+                    report.written += 1;
+                }
+                Ok(MaterializeWorkCoverOutcome::AlreadySynced) => {
+                    report.already_synced += 1;
+                }
+                Ok(MaterializeWorkCoverOutcome::SkippedNoDir) => {
+                    report.skipped_no_dir += 1;
+                }
+                Ok(MaterializeWorkCoverOutcome::NoSourceBytes) => {
+                    report.missing_source += 1;
+                }
+                Err(err) => {
+                    report.failed += 1;
+                    if report.failures.len() < 20 {
+                        report.failures.push(format!("{title}: {err}"));
+                    }
+                }
+            }
+        }
+        Ok::<_, CoreError>(report)
+    })
+    .await??;
+
+    Ok(Json(report))
 }
 
 pub async fn get_chapter_cover_handler(

@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod epub;
+pub mod local_cover;
 pub mod pdf;
 
 use std::{
@@ -267,16 +268,26 @@ fn list_entry_names_fast(path: &Path, source_type: SourceType) -> CoreResult<Vec
 }
 
 pub fn list_dir_image_entries(dir: &Path) -> CoreResult<Vec<String>> {
-    let mut entries = Vec::new();
+    let mut all_entries = Vec::new();
+    let mut non_cover_entries = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if path.is_file() && is_image_path(&path) {
             if let Some(name) = entry.file_name().to_str() {
-                entries.push(name.to_string());
+                if !local_cover::is_cover_image_file(&path) {
+                    non_cover_entries.push(name.to_string());
+                }
+                all_entries.push(name.to_string());
             }
         }
     }
+    // 对齐 Mihon LocalSource：目录内存在正文图片时，自动排除外置 cover.* 避免误当正文页
+    let mut entries = if !non_cover_entries.is_empty() {
+        non_cover_entries
+    } else {
+        all_entries
+    };
     entries.sort_by(|a, b| natural_cmp(a, b));
     Ok(entries)
 }
@@ -1018,5 +1029,18 @@ mod tests {
         let pages = probe_chapter_pages(&tar_path, SourceType::Tar, &cache).unwrap();
         assert_eq!(pages.len(), 1);
         assert_eq!(pages[0].entry_name, "02.png");
+    }
+
+    #[test]
+    fn list_dir_image_entries_excludes_external_cover_when_pages_exist() {
+        let dir = tempdir().expect("tempdir");
+        let p = make_png_bytes(200, 300, [10, 20, 30]);
+        std::fs::write(dir.path().join("cover.jpg"), &p).unwrap();
+        std::fs::write(dir.path().join("Cover.PNG"), &p).unwrap();
+        std::fs::write(dir.path().join("01.png"), &p).unwrap();
+        std::fs::write(dir.path().join("02.png"), &p).unwrap();
+
+        let entries = list_dir_image_entries(dir.path()).unwrap();
+        assert_eq!(entries, vec!["01.png", "02.png"]);
     }
 }

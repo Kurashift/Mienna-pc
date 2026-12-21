@@ -201,6 +201,10 @@ struct ExistingWork {
     id: i64,
     rel_path: String,
     is_single_chapter: bool,
+    local_cover_path: Option<String>,
+    local_cover_mtime: i64,
+    custom_cover_hash: Option<String>,
+    custom_cover_updated_at: i64,
     deleted_at: Option<i64>,
 }
 
@@ -513,7 +517,9 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
     let mut conn = db.get_conn()?;
     let existing_works: Vec<ExistingWork> = {
         let mut stmt = conn.prepare(
-            "SELECT id, rel_path, is_single_chapter, deleted_at FROM works WHERE root_id = ?1",
+            "SELECT id, rel_path, is_single_chapter, local_cover_path, local_cover_mtime,
+                    custom_cover_hash, custom_cover_updated_at, deleted_at
+             FROM works WHERE root_id = ?1",
         )?;
         let rows = stmt
             .query_map([root_id], |row| {
@@ -521,7 +527,11 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                     id: row.get(0)?,
                     rel_path: row.get(1)?,
                     is_single_chapter: row.get::<_, i64>(2)? != 0,
-                    deleted_at: row.get(3)?,
+                    local_cover_path: row.get(3)?,
+                    local_cover_mtime: row.get(4)?,
+                    custom_cover_hash: row.get(5)?,
+                    custom_cover_updated_at: row.get(6)?,
+                    deleted_at: row.get(7)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -643,26 +653,84 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
     let mut chapters_reclaimed = 0usize;
 
     for w in &discovered_works {
-        // 1) 解析或认领 Work（严格保留既有 hidden_at / translated_title / favorite / custom_cover_path）
+        let disk_cover_mtime = w
+            .local_cover_path
+            .as_deref()
+            .map(|p| crate::archive::local_cover::file_mtime_ms(Path::new(p)))
+            .unwrap_or(0);
+
+        // 1) 解析或认领 Work（严格保留既有 hidden_at / translated_title / favorite；
+        //    当外部新增或修改了目录 cover.* 且比上次记录更新时，自动接管以文件夹 cover.* 为准）
         let work_id = if let Some(existing_w) = work_by_rel.get(&w.rel_path) {
-            tx.execute(
-                "UPDATE works
-                 SET is_single_chapter = ?1,
-                     original_title = ?2,
-                     artist = COALESCE(artist, ?3),
-                     local_cover_path = ?4,
-                     deleted_at = NULL,
-                     updated_at = ?5
-                 WHERE id = ?6",
-                params![
-                    i64::from(w.is_single_chapter),
-                    &w.original_title,
-                    &w.artist,
-                    &w.local_cover_path,
-                    now,
-                    existing_w.id
-                ],
-            )?;
+            let external_cover_updated = disk_cover_mtime > 0
+                && ((existing_w.local_cover_mtime > 0
+                    && disk_cover_mtime > existing_w.local_cover_mtime)
+                    || (existing_w.local_cover_path.is_none()
+                        && (existing_w.custom_cover_updated_at == 0
+                            || disk_cover_mtime > existing_w.custom_cover_updated_at + 1000))
+                    || (existing_w.local_cover_mtime == 0
+                        && existing_w.custom_cover_updated_at > 0
+                        && disk_cover_mtime > existing_w.custom_cover_updated_at + 1000));
+
+            if external_cover_updated {
+                tx.execute(
+                    "UPDATE works
+                     SET is_single_chapter = ?1,
+                         original_title = ?2,
+                         artist = COALESCE(artist, ?3),
+                         local_cover_path = ?4,
+                         local_cover_mtime = ?5,
+                         custom_cover_hash = NULL,
+                         custom_cover_path = NULL,
+                         cover_source_chapter_rel = NULL,
+                         cover_source_page_index = NULL,
+                         custom_cover_updated_at = ?6,
+                         deleted_at = NULL,
+                         updated_at = ?6
+                     WHERE id = ?7",
+                    params![
+                        i64::from(w.is_single_chapter),
+                        &w.original_title,
+                        &w.artist,
+                        &w.local_cover_path,
+                        disk_cover_mtime,
+                        now,
+                        existing_w.id
+                    ],
+                )?;
+            } else {
+                // 若为老存量自定义封面（local_cover_mtime == 0 且有 custom_cover_hash），保留 0 避免误覆盖，
+                // 等用户执行一键写回或下次换封面时再对齐；无自定义封面则顺手记录磁盘基线 mtime。
+                let next_local_mtime = if disk_cover_mtime == 0 {
+                    0
+                } else if existing_w.local_cover_mtime > 0 {
+                    existing_w.local_cover_mtime
+                } else if existing_w.custom_cover_hash.is_none() {
+                    disk_cover_mtime
+                } else {
+                    0
+                };
+                tx.execute(
+                    "UPDATE works
+                     SET is_single_chapter = ?1,
+                         original_title = ?2,
+                         artist = COALESCE(artist, ?3),
+                         local_cover_path = ?4,
+                         local_cover_mtime = ?5,
+                         deleted_at = NULL,
+                         updated_at = ?6
+                     WHERE id = ?7",
+                    params![
+                        i64::from(w.is_single_chapter),
+                        &w.original_title,
+                        &w.artist,
+                        &w.local_cover_path,
+                        next_local_mtime,
+                        now,
+                        existing_w.id
+                    ],
+                )?;
+            }
             existing_w.id
         } else {
             // 若为单篇 Work 且其唯一篇目能通过 content_hash 认领旧单篇 Work，则连同 Work 身份原位迁移
@@ -688,20 +756,36 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
             };
 
             if let Some(old_work_id) = reclaimed_single_work_id {
+                let next_local_mtime = work_by_id
+                    .get(&old_work_id)
+                    .map(|ow| {
+                        if disk_cover_mtime == 0 {
+                            0
+                        } else if ow.local_cover_mtime > 0 {
+                            ow.local_cover_mtime
+                        } else if ow.custom_cover_hash.is_none() {
+                            disk_cover_mtime
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(disk_cover_mtime);
                 tx.execute(
                     "UPDATE works
                      SET rel_path = ?1,
                          is_single_chapter = ?2,
                          original_title = ?3,
                          local_cover_path = ?4,
+                         local_cover_mtime = ?5,
                          deleted_at = NULL,
-                         updated_at = ?5
-                     WHERE id = ?6",
+                         updated_at = ?6
+                     WHERE id = ?7",
                     params![
                         &w.rel_path,
                         i64::from(w.is_single_chapter),
                         &w.original_title,
                         &w.local_cover_path,
+                        next_local_mtime,
                         now,
                         old_work_id
                     ],
@@ -712,8 +796,9 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                 tx.execute(
                     "INSERT INTO works (
                         sync_uid, root_id, rel_path, is_single_chapter,
-                        original_title, artist, local_cover_path, date_added, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)",
+                        original_title, artist, local_cover_path, local_cover_mtime,
+                        date_added, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)",
                     params![
                         sync_uid,
                         root_id,
@@ -722,6 +807,7 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                         &w.original_title,
                         &w.artist,
                         &w.local_cover_path,
+                        disk_cover_mtime,
                         now
                     ],
                 )?;

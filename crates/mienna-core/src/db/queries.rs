@@ -3093,7 +3093,9 @@ pub struct WorkCoverInfo {
     pub cover_source_chapter_rel: Option<String>,
     pub cover_source_page_index: Option<i64>,
     pub custom_cover_path: Option<String>,
+    pub custom_cover_updated_at: i64,
     pub local_cover_path: Option<String>,
+    pub local_cover_mtime: i64,
     pub first_chapter_id: Option<i64>,
 }
 
@@ -3104,21 +3106,56 @@ pub struct ChapterCoverInfo {
     pub custom_cover_path: Option<String>,
 }
 
+/// 返回作品对应的独立磁盘目录（若作品为孤立单文件压缩包则返回 None，绝不拆包）。
+pub fn get_work_cover_dir(conn: &Connection, work_id: i64) -> CoreResult<Option<PathBuf>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT r.path, w.rel_path
+             FROM works w
+             JOIN library_roots r ON r.id = w.root_id
+             WHERE w.id = ?1 AND w.deleted_at IS NULL",
+            [work_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((root_path, rel_path)) = row else {
+        return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+    };
+    let abs_path = PathBuf::from(root_path).join(rel_path);
+    if abs_path.exists() && abs_path.is_dir() {
+        Ok(Some(abs_path))
+    } else {
+        Ok(None)
+    }
+}
+
 pub fn get_work_cover_info(conn: &Connection, work_id: i64) -> CoreResult<WorkCoverInfo> {
     let row: Option<(
         Option<String>,
         Option<String>,
         Option<i64>,
         Option<String>,
+        i64,
         Option<String>,
+        i64,
     )> = conn
         .query_row(
             "SELECT custom_cover_hash, cover_source_chapter_rel, cover_source_page_index,
-                    custom_cover_path, local_cover_path
+                    custom_cover_path, custom_cover_updated_at, local_cover_path, local_cover_mtime
              FROM works
              WHERE id = ?1 AND deleted_at IS NULL",
             [work_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
         )
         .optional()?;
     let Some((
@@ -3126,7 +3163,9 @@ pub fn get_work_cover_info(conn: &Connection, work_id: i64) -> CoreResult<WorkCo
         cover_source_chapter_rel,
         cover_source_page_index,
         custom_cover_path,
+        custom_cover_updated_at,
         local_cover_path,
+        local_cover_mtime,
     )) = row
     else {
         return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
@@ -3147,7 +3186,9 @@ pub fn get_work_cover_info(conn: &Connection, work_id: i64) -> CoreResult<WorkCo
         cover_source_chapter_rel,
         cover_source_page_index,
         custom_cover_path,
+        custom_cover_updated_at,
         local_cover_path,
+        local_cover_mtime,
         first_chapter_id,
     })
 }

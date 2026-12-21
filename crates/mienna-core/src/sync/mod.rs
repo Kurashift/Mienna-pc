@@ -520,6 +520,9 @@ pub struct SyncMergeResponse {
     pub server_ledger_records: Vec<ReadingLedgerSyncRecord>,
     #[serde(default)]
     pub server_random_cooldowns: Vec<RandomCooldownSyncRecord>,
+    /// 本次合流中被远端更新或还原了作品主封面的本地 `work_id` 列表（仅进程内用于落盘目录 `cover.jpg`，不序列化到网络协议）。
+    #[serde(skip)]
+    pub cover_changed_work_ids: Vec<i64>,
 }
 
 pub fn normalize_rel_path(raw: &str) -> String {
@@ -924,6 +927,7 @@ pub fn merge_sync_changes(
     let mut unmatched_works = 0usize;
     let mut unmatched_chapters = 0usize;
     let mut unmatched_details: Vec<UnmatchedSyncItem> = Vec::new();
+    let mut cover_changed_work_ids: Vec<i64> = Vec::new();
 
     let tx = conn.transaction()?;
 
@@ -1338,6 +1342,9 @@ pub fn merge_sync_changes(
                 ],
             )?;
             applied_works += 1;
+            if cover_overwritten_by_remote {
+                cover_changed_work_ids.push(work_id);
+            }
         }
     }
 
@@ -2290,6 +2297,7 @@ pub fn merge_sync_changes(
         server_personal_list_items: delta.personal_list_items,
         server_ledger_records: delta.ledger_records,
         server_random_cooldowns: delta.random_cooldowns,
+        cover_changed_work_ids,
     })
 }
 

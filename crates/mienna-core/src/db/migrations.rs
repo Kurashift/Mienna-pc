@@ -52,6 +52,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0008_chapter_order_and_display_prefs",
         sql: include_str!("../../migrations/0008_chapter_order_and_display_prefs.sql"),
     },
+    Migration {
+        version: 9,
+        name: "0009_local_cover_sync",
+        sql: include_str!("../../migrations/0009_local_cover_sync.sql"),
+    },
 ];
 
 fn now_unix_ms() -> i64 {
