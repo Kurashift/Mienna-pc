@@ -82,19 +82,26 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build Tauri Windows NSIS installer
-        run: pnpm tauri build --bundles nsis
+      - name: Build Mienna executable
+        run: pnpm tauri build --no-bundle
+
+      - name: Build custom Mienna Windows installer
+        shell: pwsh
+        env:
+          MIENNA_REQUIRE_PAYLOAD: "1"
+        run: |
+          cargo build --release --package mienna-setup
 
       - name: Collect Windows installer
         shell: pwsh
         run: |
+          $version = (Get-Content -Raw "package.json" | ConvertFrom-Json).version
+          $assetName = "Mienna_${version}_x64-setup.exe"
           New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
-          Get-ChildItem -Path "target\release\bundle\nsis\*.exe" | ForEach-Object {
-            $dest = Join-Path "dist-windows" $_.Name
-            Copy-Item $_.FullName -Destination $dest
-            $hash = (Get-FileHash -Algorithm SHA256 -Path $dest).Hash.ToLowerInvariant()
-            "$hash  $($_.Name)" | Set-Content -Encoding ASCII -Path "$dest.sha256"
-          }
+          $dest = Join-Path "dist-windows" $assetName
+          Copy-Item "target\release\mienna-setup.exe" -Destination $dest
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $dest).Hash.ToLowerInvariant()
+          "$hash  $assetName" | Set-Content -Encoding ASCII -Path "$dest.sha256"
           Get-ChildItem dist-windows\
 
       - name: Upload Windows artifact

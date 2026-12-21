@@ -42,27 +42,6 @@
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico"
-    ],
-    "windows": {
-      "nsis": {
-        "headerImage": "nsis/header.bmp",
-        "uninstallerHeaderImage": "nsis/header.bmp",
-        "sidebarImage": "nsis/sidebar.bmp",
-        "installerIcon": "icons/icon.ico",
-        "uninstallerIcon": "icons/icon.ico",
-        "installMode": "currentUser",
-        "languages": [
-          "SimpChinese",
-          "English"
-        ],
-        "displayLanguageSelector": false,
-        "customLanguageFiles": {
-          "SimpChinese": "nsis/SimpChinese.nsh",
-          "English": "nsis/English.nsh"
-        },
-        "installerHooks": "nsis/hooks.nsh",
-        "compression": "lzma"
-      }
-    }
+    ]
   }
 }

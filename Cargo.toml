@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mienna-core",
     "crates/mienna-relay",
+    "crates/mienna-setup",
     "src-tauri",
 ]
 

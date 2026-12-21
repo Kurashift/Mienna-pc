@@ -1,0 +1,853 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Mienna 安装程序</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f6f1e6;
+      --surface-low: #fcf9f2;
+      --surface: #efe8da;
+      --surface-high: #e6decd;
+      --on-surface: #24211d;
+      --on-surface-muted: #686259;
+      --primary: #455c4c;
+      --primary-hover: #3a4f40;
+      --primary-active: #314336;
+      --on-primary: #f8f4ec;
+      --primary-container: #dce8db;
+      --primary-text: #364e3d;
+      --outline: #ddd5c6;
+      --outline-focus: #6e8873;
+      --danger: #b84239;
+      --danger-bg: #c64b42;
+      --danger-hover: #b23f36;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--on-surface);
+      font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      background:
+        radial-gradient(440px 220px at 50% -25%, rgba(118, 152, 124, 0.14), transparent 72%),
+        var(--bg);
+      border: 1px solid rgba(110, 102, 90, 0.14);
+    }
+
+    /* 顶部极简拖拽栏 */
+    .titlebar {
+      height: 36px;
+      padding: 0 8px 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+      cursor: default;
+    }
+
+    .titlebar-drag {
+      flex: 1;
+      height: 100%;
+      display: flex;
+      align-items: center;
+    }
+
+    .titlebar-label {
+      font-size: 12px;
+      color: var(--on-surface-muted);
+      letter-spacing: 0.2px;
+      opacity: 0.78;
+    }
+
+    .win-controls {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .win-btn {
+      width: 30px;
+      height: 26px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--on-surface-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+
+    .win-btn:hover {
+      background: rgba(36, 33, 29, 0.07);
+      color: var(--on-surface);
+    }
+
+    .win-btn.close:hover {
+      background: #c84b42;
+      color: #fff;
+    }
+
+    .win-btn:disabled {
+      opacity: 0.35;
+      pointer-events: none;
+    }
+
+    /* 主内容区域 */
+    .content {
+      flex: 1;
+      padding: 6px 28px 24px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    /* 顶部品牌区 */
+    .hero {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      padding: 4px 0 12px;
+    }
+
+    .app-icon {
+      width: 54px;
+      height: 54px;
+      border-radius: 14px;
+      flex-shrink: 0;
+      box-shadow: 0 5px 14px rgba(36, 48, 39, 0.14);
+    }
+
+    .brand-meta {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .brand-name {
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: 0.3px;
+      color: var(--on-surface);
+      line-height: 1.15;
+    }
+
+    .version-pill {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--primary-container);
+      color: var(--primary-text);
+      letter-spacing: 0.2px;
+    }
+
+    .brand-sub {
+      font-size: 12.5px;
+      color: var(--on-surface-muted);
+    }
+
+    .upgrade-hint {
+      display: none;
+      margin-top: 2px;
+      font-size: 12px;
+      color: var(--primary-text);
+    }
+
+    .upgrade-hint.visible {
+      display: block;
+    }
+
+    /* 面板切换 */
+    .view {
+      display: none;
+      flex-direction: column;
+      flex: 1;
+      justify-content: space-between;
+    }
+
+    .view.active {
+      display: flex;
+    }
+
+    /* 设置卡片 */
+    .card {
+      background: var(--surface-low);
+      border: 1px solid var(--outline);
+      border-radius: 12px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      box-shadow: 0 1px 3px rgba(36, 33, 29, 0.04);
+    }
+
+    .field-label {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--on-surface-muted);
+      margin-bottom: 6px;
+    }
+
+    .space-info {
+      font-size: 11.5px;
+      color: var(--on-surface-muted);
+      opacity: 0.85;
+    }
+
+    .path-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .path-input {
+      flex: 1;
+      min-width: 0;
+      height: 34px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--outline);
+      background: var(--bg);
+      color: var(--on-surface);
+      font-family: inherit;
+      font-size: 12.5px;
+      outline: none;
+      user-select: text;
+      -webkit-user-select: text;
+      transition: border-color 140ms ease;
+    }
+
+    .path-input:focus {
+      border-color: var(--outline-focus);
+    }
+
+    .btn-secondary {
+      height: 34px;
+      padding: 0 14px;
+      border-radius: 8px;
+      border: 1px solid var(--outline);
+      background: var(--surface);
+      color: var(--on-surface);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-high);
+      border-color: #cfc6b5;
+    }
+
+    .btn-secondary:active {
+      background: var(--surface-low);
+    }
+
+    /* 勾选行 */
+    .checks {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      padding-top: 2px;
+      flex-wrap: wrap;
+    }
+
+    .check-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      cursor: pointer;
+      font-size: 12.5px;
+      color: var(--on-surface);
+    }
+
+    .check-item input[type="checkbox"] {
+      appearance: none;
+      -webkit-appearance: none;
+      width: 16px;
+      height: 16px;
+      border-radius: 5px;
+      border: 1.5px solid #b8b0a1;
+      background: var(--surface-low);
+      display: inline-grid;
+      place-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background 120ms ease, border-color 120ms ease;
+    }
+
+    .check-item input[type="checkbox"]:hover {
+      border-color: var(--primary);
+    }
+
+    .check-item input[type="checkbox"]:checked {
+      background: var(--primary);
+      border-color: var(--primary);
+    }
+
+    .check-item input[type="checkbox"]:checked::after {
+      content: "";
+      width: 9px;
+      height: 5px;
+      border-left: 2px solid var(--on-primary);
+      border-bottom: 2px solid var(--on-primary);
+      transform: rotate(-45deg) translate(0.5px, -1px);
+    }
+
+    /* 底部按钮栏 */
+    .footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-top: 14px;
+    }
+
+    .error-msg {
+      flex: 1;
+      min-width: 0;
+      font-size: 12px;
+      color: var(--danger);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-left: auto;
+    }
+
+    .btn-primary {
+      height: 38px;
+      min-width: 124px;
+      padding: 0 22px;
+      border: none;
+      border-radius: 999px;
+      background: var(--primary);
+      color: var(--on-primary);
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease, transform 80ms ease;
+    }
+
+    .btn-primary:hover {
+      background: var(--primary-hover);
+    }
+
+    .btn-primary:active {
+      background: var(--primary-active);
+      transform: scale(0.985);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.5;
+      pointer-events: none;
+    }
+
+    .btn-danger {
+      height: 38px;
+      min-width: 112px;
+      padding: 0 20px;
+      border: none;
+      border-radius: 999px;
+      background: var(--danger-bg);
+      color: #fff;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 120ms ease;
+    }
+
+    .btn-danger:hover {
+      background: var(--danger-hover);
+    }
+
+    /* 安装/卸载进度视图 */
+    .progress-box {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 12px;
+      padding: 8px 4px;
+    }
+
+    .progress-meta {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+    }
+
+    .progress-text {
+      font-size: 13px;
+      color: var(--on-surface);
+    }
+
+    .progress-pct {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .progress-track {
+      width: 100%;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--surface-high);
+      overflow: hidden;
+    }
+
+    .progress-fill {
+      width: 0%;
+      height: 100%;
+      border-radius: 999px;
+      background: var(--primary);
+      transition: width 160ms ease-out;
+    }
+
+    /* 完成视图 */
+    .done-box {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      background: var(--surface-low);
+      border: 1px solid var(--outline);
+      border-radius: 12px;
+      padding: 18px 20px;
+      margin-bottom: 4px;
+    }
+
+    .done-badge {
+      width: 40px;
+      height: 40px;
+      border-radius: 999px;
+      background: var(--primary-container);
+      color: var(--primary-text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .done-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--on-surface);
+      margin-bottom: 4px;
+    }
+
+    .done-path {
+      font-size: 12px;
+      color: var(--on-surface-muted);
+      word-break: break-all;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    /* 卸载说明卡片 */
+    .uninstall-desc {
+      font-size: 12.5px;
+      color: var(--on-surface-muted);
+      line-height: 1.55;
+    }
+
+    .uninstall-dir {
+      font-size: 12px;
+      color: var(--on-surface-muted);
+      background: var(--bg);
+      border: 1px solid var(--outline);
+      border-radius: 8px;
+      padding: 8px 11px;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="titlebar">
+      <div class="titlebar-drag" id="drag-region">
+        <span class="titlebar-label" id="window-title">Mienna 安装程序</span>
+      </div>
+      <div class="win-controls">
+        <button class="win-btn" id="btn-min" title="最小化" aria-label="最小化">
+          <svg width="11" height="11" viewBox="0 0 11 11"><path d="M1.5 5.5h8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+        <button class="win-btn close" id="btn-close" title="关闭" aria-label="关闭">
+          <svg width="11" height="11" viewBox="0 0 11 11"><path d="M2 2l7 7M9 2l-7 7" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="content">
+      <section class="hero">
+        <img class="app-icon" id="app-icon" alt="Mienna" />
+        <div class="brand-meta">
+          <div class="brand-row">
+            <h1 class="brand-name">Mienna</h1>
+            <span class="version-pill" id="version-pill">v0.1.3</span>
+          </div>
+          <p class="brand-sub" id="brand-sub">本地漫画阅读器</p>
+          <p class="upgrade-hint" id="upgrade-hint"></p>
+        </div>
+      </section>
+
+      <!-- 安装配置页 -->
+      <section class="view" id="view-install">
+        <div class="card">
+          <div>
+            <div class="field-label">
+              <span>安装位置</span>
+              <span class="space-info" id="space-info"></span>
+            </div>
+            <div class="path-row">
+              <input class="path-input" id="install-dir" type="text" spellcheck="false" autocomplete="off" />
+              <button class="btn-secondary" id="btn-browse" type="button">浏览</button>
+            </div>
+          </div>
+
+          <div class="checks">
+            <label class="check-item">
+              <input type="checkbox" id="chk-desktop" checked />
+              <span>创建桌面快捷方式</span>
+            </label>
+            <label class="check-item">
+              <input type="checkbox" id="chk-start" checked />
+              <span>创建开始菜单快捷方式</span>
+            </label>
+          </div>
+        </div>
+
+        <footer class="footer">
+          <span class="error-msg" id="install-error"></span>
+          <div class="footer-actions">
+            <button class="btn-primary" id="btn-install" type="button">立即安装</button>
+          </div>
+        </footer>
+      </section>
+
+      <!-- 卸载确认页 -->
+      <section class="view" id="view-uninstall">
+        <div class="card">
+          <p class="uninstall-desc">将从当前电脑移除 Mienna 程序文件与快捷方式。</p>
+          <div class="uninstall-dir" id="uninstall-dir"></div>
+          <label class="check-item">
+            <input type="checkbox" id="chk-delete-data" />
+            <span>同时清除本地索引、缓存与设置（绝不删除漫画文件）</span>
+          </label>
+        </div>
+
+        <footer class="footer">
+          <span class="error-msg" id="uninstall-error"></span>
+          <div class="footer-actions">
+            <button class="btn-secondary" id="btn-cancel-uninstall" type="button">取消</button>
+            <button class="btn-danger" id="btn-uninstall" type="button">卸载</button>
+          </div>
+        </footer>
+      </section>
+
+      <!-- 进行中视图 -->
+      <section class="view" id="view-progress">
+        <div class="progress-box">
+          <div class="progress-meta">
+            <span class="progress-text" id="progress-text">正在准备…</span>
+            <span class="progress-pct" id="progress-pct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill" id="progress-fill"></div>
+          </div>
+        </div>
+        <footer class="footer">
+          <span class="error-msg"></span>
+        </footer>
+      </section>
+
+      <!-- 完成视图 -->
+      <section class="view" id="view-done">
+        <div class="done-box">
+          <div class="done-badge">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+              <path d="M5 13l4.2 4.2L19 7.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div>
+            <div class="done-title" id="done-title">Mienna 安装完成</div>
+            <div class="done-path" id="done-detail"></div>
+          </div>
+        </div>
+
+        <footer class="footer">
+          <span class="error-msg" id="done-error"></span>
+          <div class="footer-actions">
+            <button class="btn-secondary" id="btn-finish" type="button">完成</button>
+            <button class="btn-primary" id="btn-launch" type="button">立即启动</button>
+          </div>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    const state = {
+      mode: "install",
+      installDir: "",
+      busy: false,
+      requiredBytes: 0,
+      freeBytes: null,
+    };
+
+    function send(cmd, payload = {}) {
+      window.ipc.postMessage(JSON.stringify({ cmd, ...payload }));
+    }
+
+    function formatSize(bytes) {
+      if (bytes == null || isNaN(bytes)) return "";
+      const gb = 1024 * 1024 * 1024;
+      const mb = 1024 * 1024;
+      if (bytes >= gb) return (bytes / gb).toFixed(1) + " GB";
+      return Math.max(1, Math.round(bytes / mb)) + " MB";
+    }
+
+    function updateSpaceInfo() {
+      const el = document.getElementById("space-info");
+      const req = formatSize(state.requiredBytes);
+      const free = state.freeBytes != null ? formatSize(state.freeBytes) : "";
+      el.textContent = free ? `所需约 ${req} · 可用 ${free}` : `所需约 ${req}`;
+    }
+
+    function showView(name) {
+      for (const id of ["view-install", "view-uninstall", "view-progress", "view-done"]) {
+        document.getElementById(id).classList.toggle("active", id === name);
+      }
+    }
+
+    function setBusy(busy) {
+      state.busy = busy;
+      document.getElementById("btn-close").disabled = busy;
+    }
+
+    // Rust -> JS 回调
+    window.__setupReceive = function (msg) {
+      switch (msg.type) {
+        case "init": {
+          state.mode = msg.data.mode;
+          state.installDir = msg.data.installDir;
+          state.requiredBytes = msg.data.requiredBytes;
+          state.freeBytes = msg.data.freeBytes;
+
+          document.getElementById("app-icon").src = msg.data.iconDataUri;
+          document.getElementById("version-pill").textContent = "v" + msg.data.version;
+
+          if (msg.data.mode === "uninstall") {
+            document.getElementById("window-title").textContent = "卸载 Mienna";
+            document.getElementById("brand-sub").textContent = "移除应用程序";
+            document.getElementById("uninstall-dir").textContent = msg.data.installDir;
+            showView("view-uninstall");
+          } else {
+            document.getElementById("window-title").textContent = "Mienna 安装程序";
+            document.getElementById("install-dir").value = msg.data.installDir;
+            document.getElementById("chk-desktop").checked = !!msg.data.createDesktopShortcut;
+            document.getElementById("chk-start").checked = !!msg.data.createStartMenuShortcut;
+            updateSpaceInfo();
+
+            if (msg.data.isUpgrade) {
+              const curVer = (msg.data.existingVersion || "").replace(/^v/i, "");
+              const targetVer = (msg.data.version || "").replace(/^v/i, "");
+              const hint = document.getElementById("upgrade-hint");
+              if (curVer && curVer === targetVer) {
+                hint.textContent = `已安装当前版本（v${curVer}），覆盖安装将保留本地数据`;
+                document.getElementById("btn-install").textContent = "重新安装";
+              } else {
+                const verTag = curVer ? `（v${curVer}）` : "";
+                hint.textContent = `已检测到旧版本${verTag}，覆盖更新将保留本地数据`;
+                document.getElementById("btn-install").textContent = "立即更新";
+              }
+              hint.classList.add("visible");
+            }
+            showView("view-install");
+          }
+          send("ready");
+          break;
+        }
+        case "dirPicked": {
+          state.installDir = msg.dir;
+          state.freeBytes = msg.freeBytes;
+          document.getElementById("install-dir").value = msg.dir;
+          document.getElementById("install-error").textContent = "";
+          updateSpaceInfo();
+          break;
+        }
+        case "freeSpace": {
+          state.freeBytes = msg.freeBytes;
+          updateSpaceInfo();
+          break;
+        }
+        case "progress": {
+          document.getElementById("progress-text").textContent = msg.message;
+          document.getElementById("progress-pct").textContent = msg.percent + "%";
+          document.getElementById("progress-fill").style.width = msg.percent + "%";
+          break;
+        }
+        case "installDone": {
+          setBusy(false);
+          state.installDir = msg.installDir;
+          document.getElementById("done-title").textContent = "Mienna 安装完成";
+          document.getElementById("done-detail").textContent = msg.installDir;
+          document.getElementById("btn-launch").style.display = "inline-flex";
+          document.getElementById("btn-launch").style.alignItems = "center";
+          document.getElementById("btn-launch").style.justifyContent = "center";
+          showView("view-done");
+          break;
+        }
+        case "uninstallDone": {
+          setBusy(false);
+          document.getElementById("done-title").textContent = "Mienna 已卸载";
+          document.getElementById("done-detail").textContent = "所有程序文件已移除，漫画文件不受影响。";
+          document.getElementById("btn-launch").style.display = "none";
+          showView("view-done");
+          break;
+        }
+        case "error": {
+          setBusy(false);
+          if (state.mode === "uninstall") {
+            document.getElementById("uninstall-error").textContent = msg.message;
+            showView("view-uninstall");
+          } else {
+            document.getElementById("install-error").textContent = msg.message;
+            showView("view-install");
+          }
+          break;
+        }
+        case "launchError": {
+          document.getElementById("done-error").textContent = msg.message;
+          break;
+        }
+      }
+    };
+
+    // 窗口控制与拖拽
+    document.getElementById("drag-region").addEventListener("mousedown", (e) => {
+      if (e.button === 0) send("drag");
+    });
+    document.getElementById("btn-min").addEventListener("click", () => send("minimize"));
+    document.getElementById("btn-close").addEventListener("click", () => {
+      if (!state.busy) send("close");
+    });
+
+    // 浏览目录
+    document.getElementById("btn-browse").addEventListener("click", () => {
+      const current = document.getElementById("install-dir").value.trim();
+      send("browseDir", { currentDir: current });
+    });
+
+    // 手动输入路径时动态更新磁盘空间
+    let spaceTimer = null;
+    document.getElementById("install-dir").addEventListener("input", (e) => {
+      const val = e.target.value.trim();
+      state.installDir = val;
+      document.getElementById("install-error").textContent = "";
+      clearTimeout(spaceTimer);
+      spaceTimer = setTimeout(() => {
+        if (val) send("querySpace", { path: val });
+      }, 220);
+    });
+
+    // 开始安装
+    document.getElementById("btn-install").addEventListener("click", () => {
+      const installDir = document.getElementById("install-dir").value.trim();
+      if (!installDir) {
+        document.getElementById("install-error").textContent = "请先填写或选择安装位置";
+        return;
+      }
+      document.getElementById("install-error").textContent = "";
+      setBusy(true);
+      document.getElementById("progress-text").textContent = "正在准备安装…";
+      document.getElementById("progress-pct").textContent = "0%";
+      document.getElementById("progress-fill").style.width = "0%";
+      showView("view-progress");
+      send("startInstall", {
+        installDir,
+        createDesktopShortcut: document.getElementById("chk-desktop").checked,
+        createStartMenuShortcut: document.getElementById("chk-start").checked,
+      });
+    });
+
+    // 卸载操作
+    document.getElementById("btn-cancel-uninstall").addEventListener("click", () => send("close"));
+    document.getElementById("btn-uninstall").addEventListener("click", () => {
+      document.getElementById("uninstall-error").textContent = "";
+      setBusy(true);
+      document.getElementById("progress-text").textContent = "正在卸载 Mienna…";
+      document.getElementById("progress-pct").textContent = "0%";
+      document.getElementById("progress-fill").style.width = "0%";
+      showView("view-progress");
+      send("startUninstall", {
+        deleteAppData: document.getElementById("chk-delete-data").checked,
+      });
+    });
+
+    // 完成页按钮
+    document.getElementById("btn-finish").addEventListener("click", () => send("close"));
+    document.getElementById("btn-launch").addEventListener("click", () => {
+      send("launch", { installDir: state.installDir });
+    });
+
+    // 禁用右键默认浏览器菜单与刷新快捷键
+    window.addEventListener("contextmenu", (e) => {
+      if (e.target.tagName !== "INPUT") e.preventDefault();
+    });
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "F5" || (e.ctrlKey && e.key.toLowerCase() === "r")) {
+        e.preventDefault();
+      }
+    });
+
+    document.addEventListener("DOMContentLoaded", () => {
+      send("bootstrap");
+    });
+  </script>
+</body>
+</html>
