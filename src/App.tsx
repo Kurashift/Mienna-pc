@@ -488,6 +488,8 @@ export function App() {
       /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(p.trim());
     const isTranslationFile = (p: string) =>
       /\.(json|csv|txt)$/i.test(p.trim());
+    const isTachibkFile = (p: string) =>
+      /\.(tachibk|gz)$/i.test(p.trim());
     const findHit = (pos: { x: number; y: number } | undefined, selector: string) => {
       if (!pos) return null;
       const dpr = window.devicePixelRatio || 1;
@@ -515,16 +517,26 @@ export function App() {
       return null;
     };
 
+    const clearDropHovers = () => {
+      window.dispatchEvent(
+        new CustomEvent("mienna:cover-drag-hover", { detail: null }),
+      );
+      window.dispatchEvent(
+        new CustomEvent("mienna:translation-drag-hover", { detail: false }),
+      );
+      window.dispatchEvent(
+        new CustomEvent("mienna:tachibk-drag-hover", { detail: false }),
+      );
+      window.dispatchEvent(
+        new CustomEvent("mienna:import-drag-hover", { detail: false }),
+      );
+    };
+
     void getCurrentWebview()
       .onDragDropEvent((event) => {
         if (event.payload.type === "over" || event.payload.type === "enter") {
           if (importModalOpenRef.current) {
-            window.dispatchEvent(
-              new CustomEvent("mienna:cover-drag-hover", { detail: null }),
-            );
-            window.dispatchEvent(
-              new CustomEvent("mienna:translation-drag-hover", { detail: false }),
-            );
+            clearDropHovers();
             window.dispatchEvent(
               new CustomEvent("mienna:import-drag-hover", { detail: true }),
             );
@@ -535,6 +547,10 @@ export function App() {
           const transHit = coverHit
             ? null
             : findHit(event.payload.position, "[data-translation-drop-zone]");
+          const tachibkHit =
+            coverHit || transHit
+              ? null
+              : findHit(event.payload.position, "[data-tachibk-drop-zone]");
           window.dispatchEvent(
             new CustomEvent("mienna:cover-drag-hover", { detail: coverHit }),
           );
@@ -544,30 +560,19 @@ export function App() {
             }),
           );
           window.dispatchEvent(
+            new CustomEvent("mienna:tachibk-drag-hover", {
+              detail: Boolean(tachibkHit),
+            }),
+          );
+          window.dispatchEvent(
             new CustomEvent("mienna:import-drag-hover", { detail: false }),
           );
-          setDragHovering(!coverHit && !transHit);
+          setDragHovering(!coverHit && !transHit && !tachibkHit);
         } else if (event.payload.type === "leave") {
-          window.dispatchEvent(
-            new CustomEvent("mienna:cover-drag-hover", { detail: null }),
-          );
-          window.dispatchEvent(
-            new CustomEvent("mienna:translation-drag-hover", { detail: false }),
-          );
-          window.dispatchEvent(
-            new CustomEvent("mienna:import-drag-hover", { detail: false }),
-          );
+          clearDropHovers();
           setDragHovering(false);
         } else if (event.payload.type === "drop") {
-          window.dispatchEvent(
-            new CustomEvent("mienna:cover-drag-hover", { detail: null }),
-          );
-          window.dispatchEvent(
-            new CustomEvent("mienna:translation-drag-hover", { detail: false }),
-          );
-          window.dispatchEvent(
-            new CustomEvent("mienna:import-drag-hover", { detail: false }),
-          );
+          clearDropHovers();
           setDragHovering(false);
 
           const droppedPaths = event.payload.paths ?? [];
@@ -605,6 +610,22 @@ export function App() {
             if (matched.length > 0) {
               window.dispatchEvent(
                 new CustomEvent("mienna:translation-drop-files", {
+                  detail: matched,
+                }),
+              );
+              return;
+            }
+          }
+
+          const tachibkHit = findHit(
+            event.payload.position,
+            "[data-tachibk-drop-zone]",
+          );
+          if (tachibkHit) {
+            const matched = droppedPaths.find(isTachibkFile);
+            if (matched) {
+              window.dispatchEvent(
+                new CustomEvent("mienna:tachibk-drop-file", {
                   detail: matched,
                 }),
               );

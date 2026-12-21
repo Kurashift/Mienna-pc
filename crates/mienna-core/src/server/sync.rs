@@ -107,16 +107,37 @@ pub async fn put_sync_cover_handler(
 }
 
 /// 原生导入 Mihon / Mihon Vienna `.tachibk` 备份文件。
+fn resolve_tachibk_bytes(body: Bytes) -> CoreResult<Vec<u8>> {
+    if body.is_empty() {
+        return Err(CoreError::InvalidInput("备份文件为空".to_string()));
+    }
+    if body.first() == Some(&b'{') {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&body) {
+            if let Some(fp) = val.get("file_path").and_then(|v| v.as_str()) {
+                let p = std::path::PathBuf::from(fp.trim());
+                if !p.exists() || !p.is_file() {
+                    return Err(CoreError::NotFound(format!("备份文件不存在: {}", p.display())));
+                }
+                let meta = std::fs::metadata(&p)?;
+                if meta.len() == 0 || meta.len() > 128 * 1024 * 1024 {
+                    return Err(CoreError::InvalidInput(
+                        "备份文件大小需在 1B 至 128MB 之间".to_string(),
+                    ));
+                }
+                return Ok(std::fs::read(&p)?);
+            }
+        }
+    }
+    Ok(body.to_vec())
+}
+
 pub async fn import_tachibk_handler(
     State(state): State<Arc<AppState>>,
     body: Bytes,
 ) -> CoreResult<Json<TachibkImportReport>> {
-    if body.is_empty() {
-        return Err(CoreError::InvalidInput("备份文件为空".to_string()));
-    }
+    let raw = resolve_tachibk_bytes(body)?;
     let db = state.db.clone();
     let cache = state.thumb_cache.clone();
-    let raw = body.to_vec();
     let report = tokio::task::spawn_blocking(move || {
         let mut conn = db.get_conn()?;
         import_tachibk_bytes(&mut conn, &cache, &raw)

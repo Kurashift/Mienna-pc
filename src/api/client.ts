@@ -1689,6 +1689,15 @@ export async function importTachibkFile(
   return (await res.json()) as TachibkImportReport;
 }
 
+export async function importTachibkFromPath(
+  filePath: string,
+): Promise<TachibkImportReport> {
+  return apiRequest<TachibkImportReport>("/api/v1/backup/tachibk/import", {
+    method: "POST",
+    body: JSON.stringify({ file_path: filePath }),
+  });
+}
+
 export async function exportTachibkDownload(): Promise<void> {
   const endpoint = await resolveApiEndpoint();
   const res = await fetch(`${endpoint.baseUrl}/api/v1/backup/tachibk/export`, {

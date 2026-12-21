@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ComponentType } from "react";
+import { useCallback, useEffect, useRef, useState, type ComponentType } from "react";
 import {
   AlertTriangle,
   ArchiveRestore,
@@ -32,6 +32,7 @@ import {
   exportTachibkDownload,
   fetchSafetySnapshots,
   importTachibkFile,
+  importTachibkFromPath,
   pickFolderDialog,
   restoreSafetySnapshot,
   triggerScan,
@@ -180,6 +181,7 @@ export function SettingsView({
 
   // 数据与存储：.tachibk 备份与恢复 + 同步前自动安全快照
   const tachibkInputRef = useRef<HTMLInputElement | null>(null);
+  const [tachibkDragActive, setTachibkDragActive] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
   const [backupError, setBackupError] = useState<string | null>(null);
   const [backupReport, setBackupReport] = useState<TachibkImportReport | null>(
@@ -332,6 +334,47 @@ export function SettingsView({
       setBackupBusy(false);
     }
   };
+
+  const handleImportTachibkPath = useCallback(
+    async (filePath: string) => {
+      setBackupBusy(true);
+      setBackupError(null);
+      setBackupReport(null);
+      try {
+        const rep = await importTachibkFromPath(filePath);
+        setBackupReport(rep);
+        onRootsChanged();
+        onNotify(`已还原备份：匹配作品 ${rep.matched_works}/${rep.local_works_in_backup}`);
+      } catch (err) {
+        setBackupError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setBackupBusy(false);
+      }
+    },
+    [onRootsChanged, onNotify],
+  );
+
+  // 监听来自 App.tsx 的 Tauri 原生 .tachibk 备份拖放还原事件
+  useEffect(() => {
+    if (category !== "data" || dataSubPage !== "backup") return;
+    const onHover = (ev: Event) => {
+      setTachibkDragActive(Boolean((ev as CustomEvent<boolean>).detail));
+    };
+    const onDrop = (ev: Event) => {
+      const filePath = (ev as CustomEvent<string>).detail;
+      setTachibkDragActive(false);
+      if (typeof filePath === "string" && filePath.trim()) {
+        void handleImportTachibkPath(filePath);
+      }
+    };
+    window.addEventListener("mienna:tachibk-drag-hover", onHover);
+    window.addEventListener("mienna:tachibk-drop-file", onDrop);
+    return () => {
+      window.removeEventListener("mienna:tachibk-drag-hover", onHover);
+      window.removeEventListener("mienna:tachibk-drop-file", onDrop);
+      setTachibkDragActive(false);
+    };
+  }, [category, dataSubPage, handleImportTachibkPath]);
 
   const handleExportTachibk = async () => {
     setBackupBusy(true);
@@ -853,7 +896,29 @@ export function SettingsView({
                 </h2>
               </div>
 
-              <section className="flex flex-col gap-4 rounded-2xl bg-surface-container-low p-5">
+              <section
+                data-tachibk-drop-zone="true"
+                onDragOver={(e) => {
+                  if (e.dataTransfer?.types?.includes("Files")) {
+                    e.preventDefault();
+                    setTachibkDragActive(true);
+                  }
+                }}
+                onDragLeave={() => setTachibkDragActive(false)}
+                onDrop={(e) => {
+                  const f = e.dataTransfer?.files?.[0];
+                  if (!f || !/\.(tachibk|gz)$/i.test(f.name)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setTachibkDragActive(false);
+                  void handleImportTachibk(f);
+                }}
+                className={`flex flex-col gap-4 rounded-2xl border p-5 transition-colors ${
+                  tachibkDragActive
+                    ? "border-dashed border-primary bg-primary/8 ring-2 ring-primary/30"
+                    : "border-transparent bg-surface-container-low"
+                }`}
+              >
                 <input
                   ref={tachibkInputRef}
                   type="file"
@@ -884,6 +949,18 @@ export function SettingsView({
                     <Upload className="h-3.5 w-3.5" />
                     还原备份（.tachibk）
                   </button>
+                </div>
+
+                <div
+                  className={`rounded-xl border border-dashed px-4 py-3 text-center text-xs transition-colors ${
+                    tachibkDragActive
+                      ? "border-primary bg-primary/10 font-medium text-primary"
+                      : "border-outline-variant/45 bg-surface-container/60 text-on-surface-variant"
+                  }`}
+                >
+                  {tachibkDragActive
+                    ? "松开即可还原 .tachibk 备份"
+                    : "也可以直接将 .tachibk / .proto.gz 备份文件拖到这里还原"}
                 </div>
 
                 {backupError && (
