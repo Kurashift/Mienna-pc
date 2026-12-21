@@ -67,8 +67,11 @@ import { useUndoPill } from "./hooks/useUndoPill";
 
 interface ReaderSession {
   chapterId: number;
+  workId?: number;
   initialPage?: number;
   randomScope: RandomPickRequest;
+  /** 退出阅读器时是否落回当前作品详情页（从详情页进入、点随机进入、或阅读中触发过随机跳转均为 true） */
+  returnToWorkDetail: boolean;
 }
 
 interface SelectedWorkState {
@@ -784,17 +787,25 @@ export function App() {
         rememberVisitedWork(randomScope.anchor_work_id);
       }
       setRandomStack([]);
-      setReaderSession({ chapterId, initialPage, randomScope: mergedScope });
+      setReaderSession({
+        chapterId,
+        workId: randomScope?.anchor_work_id,
+        initialPage,
+        randomScope: mergedScope,
+        returnToWorkDetail: selectedWork !== null,
+      });
     },
-    [buildActiveShelfRandomScope, rememberVisitedWork],
+    [buildActiveShelfRandomScope, rememberVisitedWork, selectedWork],
   );
 
   const handleSelectChapterInReader = useCallback(
     (chapterId: number, initialPage?: number) => {
       setReaderSession((prev) => ({
         chapterId,
+        workId: prev?.workId,
         initialPage,
         randomScope: prev?.randomScope ?? buildActiveShelfRandomScope(),
+        returnToWorkDetail: prev?.returnToWorkDetail ?? false,
       }));
     },
     [buildActiveShelfRandomScope],
@@ -805,6 +816,7 @@ export function App() {
       try {
         const picked = await pickRandomChapter(scope);
         setRandomStack([]);
+        rememberVisitedWork(picked.work_id);
         // 即便单次抽取来自详情页「本合集随机」（pool: in_work），进入阅读器后的后续普通随机仍跨作者遵循当前书架筛选 + 锚点分类
         const readerScope: RandomPickRequest =
           scope.pool === "good_doujin"
@@ -821,8 +833,10 @@ export function App() {
               };
         setReaderSession({
           chapterId: picked.chapter_id,
+          workId: picked.work_id,
           initialPage: picked.read_page,
           randomScope: readerScope,
+          returnToWorkDetail: true,
         });
         if (picked.cooldown_reset) {
           showNotice("本轮已抽完，重新随机");
@@ -831,7 +845,7 @@ export function App() {
         showNotice(err instanceof Error ? err.message : "没有可抽取的作品");
       }
     },
-    [buildActiveShelfRandomScope, showNotice],
+    [buildActiveShelfRandomScope, rememberVisitedWork, showNotice],
   );
 
   const handleRandomNextInReader = useCallback(
@@ -867,14 +881,21 @@ export function App() {
 
       try {
         const picked = await pickRandomChapter(requestScope);
+        rememberVisitedWork(picked.work_id);
         setRandomStack((prev) => [
           ...prev,
-          { chapterId: currentChapterId, pageIndex: currentPage },
+          {
+            workId: currentWorkId,
+            chapterId: currentChapterId,
+            pageIndex: currentPage,
+          },
         ]);
         setReaderSession({
           chapterId: picked.chapter_id,
+          workId: picked.work_id,
           initialPage: picked.read_page,
           randomScope: buildActiveShelfRandomScope(picked.work_id),
+          returnToWorkDetail: true,
         });
         if (picked.cooldown_reset) {
           showNotice(
@@ -895,31 +916,55 @@ export function App() {
         );
       }
     },
-    [buildActiveShelfRandomScope, shelfFilter.selectedRootId, showNotice],
+    [
+      buildActiveShelfRandomScope,
+      rememberVisitedWork,
+      shelfFilter.selectedRootId,
+      showNotice,
+    ],
   );
 
   const handleRandomBackInReader = useCallback(() => {
     setRandomStack((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
+      rememberVisitedWork(last.workId);
       setReaderSession((curr) => ({
         chapterId: last.chapterId,
+        workId: last.workId,
         initialPage: last.pageIndex,
         randomScope: curr?.randomScope ?? buildActiveShelfRandomScope(),
+        returnToWorkDetail: curr?.returnToWorkDetail ?? true,
       }));
       return prev.slice(0, -1);
     });
-  }, [buildActiveShelfRandomScope]);
+  }, [buildActiveShelfRandomScope, rememberVisitedWork]);
 
-  const handleCloseReader = useCallback(() => {
-    setReaderSession(null);
-    setRandomStack([]);
-    bumpRefresh();
-    // 退出阅读器后在后台静默推送最新阅读进度（仅在启用云同步/离线中转时生效）
-    void triggerSilentRelaySync(3_000).then((synced) => {
-      if (synced) bumpRefresh();
-    });
-  }, [bumpRefresh]);
+  const handleCloseReader = useCallback(
+    (closedWorkId?: number) => {
+      const targetWorkId = closedWorkId ?? readerSession?.workId;
+      const shouldReturnToWork = Boolean(
+        readerSession?.returnToWorkDetail && targetWorkId,
+      );
+      if (targetWorkId) {
+        rememberVisitedWork(targetWorkId);
+      }
+      setReaderSession(null);
+      setRandomStack([]);
+      if (shouldReturnToWork && targetWorkId) {
+        setActiveTab("library");
+        setSelectedWork((prev) =>
+          prev?.workId === targetWorkId ? prev : { workId: targetWorkId },
+        );
+      }
+      bumpRefresh();
+      // 退出阅读器后在后台静默推送最新阅读进度（仅在启用云同步/离线中转时生效）
+      void triggerSilentRelaySync(3_000).then((synced) => {
+        if (synced) bumpRefresh();
+      });
+    },
+    [bumpRefresh, readerSession, rememberVisitedWork],
+  );
 
   const handleOpenWorkDetailFromReader = useCallback(
     (workId: number) => {

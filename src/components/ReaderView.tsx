@@ -76,6 +76,7 @@ import {
 } from "../shortcuts";
 
 export interface RandomHistoryEntry {
+  workId: number;
   chapterId: number;
   pageIndex: number;
 }
@@ -95,7 +96,7 @@ interface ReaderViewProps {
     token: number;
   } | null;
   onQueueDeletePages: (chapterId: number, entryNames: string[]) => void;
-  onClose: () => void;
+  onClose: (currentWorkId?: number) => void;
   onOpenWorkDetail: (workId: number) => void;
   onSelectChapter: (chapterId: number, initialPage?: number) => void;
   onRandomNext: (
@@ -702,8 +703,8 @@ export function ReaderView({
 
   const handleCloseSafely = useCallback(() => {
     flushExitProgress();
-    onClose();
-  }, [flushExitProgress, onClose]);
+    onClose(payload?.chapter.work_id);
+  }, [flushExitProgress, onClose, payload]);
 
   const handleOpenWorkDetailSafely = useCallback(() => {
     if (!payload) return;
