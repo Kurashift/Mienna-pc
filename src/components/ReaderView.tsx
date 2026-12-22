@@ -351,6 +351,11 @@ export function ReaderView({
   const wheelLockRef = useRef<number>(0);
   const chapterSwitchLockRef = useRef<number>(0);
   const progressTimerRef = useRef<number | null>(null);
+  const modePatchTimerRef = useRef<number | null>(null);
+  const pendingModePatchRef = useRef<{
+    workId: number;
+    mode: ReadingMode;
+  } | null>(null);
   const webtoonContainerRef = useRef<HTMLDivElement>(null);
   const webtoonSuppressObserverRef = useRef<boolean>(false);
   const webtoonHudScrollOriginRef = useRef<number | null>(null);
@@ -651,6 +656,17 @@ export function ReaderView({
       if (baseScaleCommitTimerRef.current) {
         window.clearTimeout(baseScaleCommitTimerRef.current);
       }
+      if (modePatchTimerRef.current !== null) {
+        window.clearTimeout(modePatchTimerRef.current);
+        modePatchTimerRef.current = null;
+      }
+      if (pendingModePatchRef.current) {
+        const pending = pendingModePatchRef.current;
+        pendingModePatchRef.current = null;
+        void patchWork(pending.workId, { reading_mode: pending.mode }).catch(
+          () => {},
+        );
+      }
       stopWebtoonMotion(true);
       void flushExitProgress();
     };
@@ -909,8 +925,8 @@ export function ReaderView({
     };
   }, [payload, pages.length, reportedPage, prefetchNextEpisode]);
 
-  // 条漫模式：首帧精准对齐至中途未读页（复刻手机端 WebtoonViewer 首帧锁定，绝不被 Observer 重置回第 1 页）
-  useEffect(() => {
+  // 条漫模式：在首帧绘制前同步对齐至目标页（配合每页精确 aspectRatio，彻底消除切入条漫时的首帧回顶与塌陷闪烁）
+  useLayoutEffect(() => {
     if (
       mode !== "webtoon" ||
       loading ||
@@ -928,24 +944,66 @@ export function ReaderView({
     webtoonSuppressObserverRef.current = true;
     webtoonHudScrollOriginRef.current = null;
 
+    if (targetIdx === 0) {
+      container.scrollTop = 0;
+      webtoonHudScrollOriginRef.current = 0;
+    } else {
+      const node = container.querySelector<HTMLElement>(
+        `[data-page-index="${targetIdx}"]`,
+      );
+      if (node) {
+        const cRect = container.getBoundingClientRect();
+        const nRect = node.getBoundingClientRect();
+        const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        const nextTop = Math.max(
+          0,
+          Math.min(maxTop, container.scrollTop + (nRect.top - cRect.top)),
+        );
+        container.scrollTop = nextTop;
+        webtoonHudScrollOriginRef.current = nextTop;
+      }
+    }
+  }, [mode, loading, payload, pages.length, chapterId]);
+
+  // 条漫模式：绑定交互解锁、HUD 自动收起与 IntersectionObserver 页码追踪
+  useEffect(() => {
+    if (
+      mode !== "webtoon" ||
+      loading ||
+      !payload ||
+      !webtoonContainerRef.current ||
+      pages.length === 0
+    ) {
+      return;
+    }
+    const container = webtoonContainerRef.current;
+    const targetIdx = Math.max(
+      0,
+      Math.min(latestReportedPageRef.current, pages.length - 1),
+    );
+    const hasUnknownDimensions = pages.some((p) => p.width <= 0 || p.height <= 0);
     const alignToTarget = () => {
       const node = container.querySelector<HTMLElement>(
         `[data-page-index="${targetIdx}"]`,
       );
       if (node) {
-        node.scrollIntoView({ behavior: "instant" as ScrollBehavior, block: "start" });
+        const cRect = container.getBoundingClientRect();
+        const nRect = node.getBoundingClientRect();
+        const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        container.scrollTop = Math.max(
+          0,
+          Math.min(maxTop, container.scrollTop + (nRect.top - cRect.top)),
+        );
       }
     };
 
-    const raf1 = window.requestAnimationFrame(() => {
-      alignToTarget();
-      window.requestAnimationFrame(alignToTarget);
-    });
-    const settleTimer = window.setTimeout(() => {
-      if (webtoonSuppressObserverRef.current) {
-        alignToTarget();
-      }
-    }, 220);
+    const settleTimer = hasUnknownDimensions
+      ? window.setTimeout(() => {
+          if (webtoonSuppressObserverRef.current) {
+            alignToTarget();
+          }
+        }, 220)
+      : null;
 
     const releaseInitialLock = () => {
       if (webtoonSuppressObserverRef.current) {
@@ -998,14 +1056,13 @@ export function ReaderView({
     const nodes = container.querySelectorAll("[data-page-index]");
     nodes.forEach((n) => observer.observe(n));
     return () => {
-      window.cancelAnimationFrame(raf1);
-      window.clearTimeout(settleTimer);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
       container.removeEventListener("wheel", releaseInitialLock);
       container.removeEventListener("pointerdown", releaseInitialLock);
       container.removeEventListener("scroll", onScroll);
       observer.disconnect();
     };
-  }, [mode, loading, payload, pages.length, chapterId, recordChapterOpenedOnce]);
+  }, [mode, loading, payload, pages, chapterId, recordChapterOpenedOnce]);
 
   // 条漫宽度变化时在绘制前同帧精准还原视口中心分镜位置，彻底零闪烁零跳页
   useLayoutEffect(() => {
@@ -1391,7 +1448,20 @@ export function ReaderView({
       restoreToBaseScale();
       stopWebtoonMotion(true);
       if (payload) {
-        void patchWork(payload.chapter.work_id, { reading_mode: next });
+        const workId = payload.chapter.work_id;
+        pendingModePatchRef.current = { workId, mode: next };
+        if (modePatchTimerRef.current !== null) {
+          window.clearTimeout(modePatchTimerRef.current);
+        }
+        modePatchTimerRef.current = window.setTimeout(() => {
+          modePatchTimerRef.current = null;
+          const pending = pendingModePatchRef.current;
+          if (!pending) return;
+          pendingModePatchRef.current = null;
+          void patchWork(pending.workId, { reading_mode: pending.mode }).catch(
+            () => {},
+          );
+        }, 180);
       }
     },
     [payload, restoreToBaseScale, stopWebtoonMotion],
@@ -1913,11 +1983,13 @@ export function ReaderView({
       }
       if (matchesShortcut(e, shortcuts.toggleOffset)) {
         e.preventDefault();
+        if (e.repeat) return;
         toggleSpreadOffset();
         return;
       }
       if (matchesShortcut(e, shortcuts.cycleMode)) {
         e.preventDefault();
+        if (e.repeat) return;
         cycleMode();
         return;
       }
@@ -3383,6 +3455,7 @@ export function ReaderView({
                       <img
                         src={url}
                         alt={pageMeta.entry_name || `第 ${pageIdx + 1} 页`}
+                        decoding="sync"
                         crossOrigin="anonymous"
                         draggable={false}
                         onLoad={(e) =>
@@ -3429,6 +3502,7 @@ export function ReaderView({
                       key={`${payload.chapter.id}-${pageMeta.entry_name}`}
                       src={url}
                       alt={pageMeta.entry_name || `第 ${pageIdx + 1} 页`}
+                      decoding="sync"
                       crossOrigin="anonymous"
                       draggable={false}
                       onLoad={(e) =>
@@ -3472,17 +3546,24 @@ export function ReaderView({
                 false,
                 pageVersion,
               );
+              const isNearCurrent = Math.abs(p.index - currentPage) <= 3;
+              const hasDims = p.width > 0 && p.height > 0;
               return (
                 <div
                   key={p.entry_name}
                   data-page-index={p.index}
                   className="w-full overflow-hidden"
+                  style={
+                    hasDims
+                      ? { aspectRatio: `${p.width} / ${p.height}` }
+                      : undefined
+                  }
                 >
                   <img
                     src={url}
                     alt={p.entry_name}
-                    loading="lazy"
-                    decoding="async"
+                    loading={isNearCurrent ? "eager" : "lazy"}
+                    decoding={isNearCurrent ? "sync" : "async"}
                     crossOrigin="anonymous"
                     draggable={false}
                     onLoad={(e) =>
@@ -3491,7 +3572,7 @@ export function ReaderView({
                     onContextMenu={(e) =>
                       openPageContextMenu(e, p.index, p.backendIndex, p.entry_name)
                     }
-                    className="block w-full"
+                    className={hasDims ? "block h-full w-full" : "block w-full"}
                     style={getCropStyle(p.index)}
                   />
                 </div>
