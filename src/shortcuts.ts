@@ -227,19 +227,6 @@ export function resolveNavDirection(e: KeyboardEvent): NavDirection | null {
   }
 }
 
-/** 仅用于缩放等 Ctrl+方向 组合键判断（支持左手 Ctrl+W/S、右手 Ctrl+↑/↓）。 */
-export function resolveVerticalAxisKey(
-  e: KeyboardEvent,
-): "up" | "down" | null {
-  if (e.code === "KeyW" || e.code === "ArrowUp" || e.key === "ArrowUp") {
-    return "up";
-  }
-  if (e.code === "KeyS" || e.code === "ArrowDown" || e.key === "ArrowDown") {
-    return "down";
-  }
-  return null;
-}
-
 function normalizeKeyToken(rawKey: string): string {
   if (rawKey === " ") return "Space";
   if (rawKey === "，" || rawKey === "<") return ",";
@@ -574,8 +561,6 @@ export function useShortcuts(): {
 export interface MouseGesturePrefs {
   /** 按住右键 + 滚轮向上 = 普通随机；向下 = 珍藏随机 */
   rightWheelRandom: boolean;
-  /** 按住左键 + 滚轮 = 纯单手缩放 */
-  leftWheelZoom: boolean;
   /** 阅读器内后退/前进侧键 = 上一集/下一集；书架详情后退侧键 = 返回上一层 */
   sideButtonsNav: boolean;
   /** 阅读器内鼠标中键 = 打开/关闭选集抽屉 */
@@ -584,7 +569,6 @@ export interface MouseGesturePrefs {
 
 export const DEFAULT_MOUSE_GESTURE_PREFS: MouseGesturePrefs = {
   rightWheelRandom: true,
-  leftWheelZoom: true,
   sideButtonsNav: true,
   middleClickEpisodes: true,
 };
@@ -602,10 +586,6 @@ export function loadMouseGesturePrefs(): MouseGesturePrefs {
         typeof parsed.rightWheelRandom === "boolean"
           ? parsed.rightWheelRandom
           : DEFAULT_MOUSE_GESTURE_PREFS.rightWheelRandom,
-      leftWheelZoom:
-        typeof parsed.leftWheelZoom === "boolean"
-          ? parsed.leftWheelZoom
-          : DEFAULT_MOUSE_GESTURE_PREFS.leftWheelZoom,
       sideButtonsNav:
         typeof parsed.sideButtonsNav === "boolean"
           ? parsed.sideButtonsNav

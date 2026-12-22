@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   ArrowLeft,
   Check,
@@ -21,8 +28,6 @@ import {
   SlidersHorizontal,
   Trash2,
   X,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-react";
 import {
   chapterCoverUrl,
@@ -72,7 +77,6 @@ import {
   isEditableElement,
   matchesShortcut,
   resolveNavDirection,
-  resolveVerticalAxisKey,
   useMouseGesturePrefs,
   useShortcuts,
 } from "../shortcuts";
@@ -130,6 +134,14 @@ const CROP_STORAGE_KEY = "mienna.reader.autoCrop";
 const GAP_STORAGE_KEY = "mienna.reader.spreadGapPx";
 const SKIP_READ_STORAGE_KEY = "mienna.reader.skipRead";
 const LOOP_LOCAL_CHAPTERS_KEY = "mienna.reader.loopLocalChapters";
+const BASE_SCALE_STORAGE_KEY = "mienna.reader.baseScale";
+const WEBTOON_WIDTH_PCT_STORAGE_KEY = "mienna.reader.webtoonWidthPct";
+
+const DEFAULT_WEBTOON_WIDTH_PCT = 60;
+const MIN_WEBTOON_WIDTH_PCT = 30;
+const MAX_WEBTOON_WIDTH_PCT = 100;
+const DRAG_THRESHOLD_PX = 5;
+const WEBTOON_HOLD_CRUISE_DELAY_MS = 135;
 
 // 跨篇预加载 LRU 缓存（提前 4 页预热下一未读篇，切篇零等待零闪烁）
 const CHAPTER_PRELOAD_CACHE = new Map<number, ChapterPagesResponse>();
@@ -180,6 +192,34 @@ function loadSpreadGap(): SpreadGapPx {
   return 12;
 }
 
+function loadBaseScale(): number {
+  try {
+    const raw = Number(localStorage.getItem(BASE_SCALE_STORAGE_KEY));
+    if (Number.isFinite(raw) && raw >= 0.5 && raw <= 1) {
+      return Number(raw.toFixed(2));
+    }
+  } catch {
+    // 忽略
+  }
+  return 1;
+}
+
+function loadWebtoonWidthPct(): number {
+  try {
+    const raw = Number(localStorage.getItem(WEBTOON_WIDTH_PCT_STORAGE_KEY));
+    if (
+      Number.isFinite(raw) &&
+      raw >= MIN_WEBTOON_WIDTH_PCT &&
+      raw <= MAX_WEBTOON_WIDTH_PCT
+    ) {
+      return Math.round(raw);
+    }
+  } catch {
+    // 忽略
+  }
+  return DEFAULT_WEBTOON_WIDTH_PCT;
+}
+
 export function ReaderView({
   chapterId,
   initialPage,
@@ -220,18 +260,62 @@ export function ReaderView({
 
   const [currentPage, setCurrentPage] = useState<number>(initialPage ?? 0);
   const [singleFit, setSingleFit] = useState<SingleFitMode>("height");
-  const [webtoonMaxWidth, setWebtoonMaxWidth] = useState<number>(960);
+  const [webtoonWidthPct, setWebtoonWidthPct] =
+    useState<number>(loadWebtoonWidthPct);
 
-  // 缩放与拖拽平移
-  const [zoom, setZoom] = useState<number>(1);
+  // 单双页双层缩放（≤100% 持久基础画幅 + >100% 当前页临时放大与拖拽平移）
+  const baseScaleRef = useRef<number>(loadBaseScale());
+  const [zoom, setZoom] = useState<number>(() => baseScaleRef.current);
+  const zoomRef = useRef<number>(baseScaleRef.current);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [isDragging, setIsDragging] = useState(false);
+  const [zoomBadge, setZoomBadge] = useState<string | null>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{
     active: boolean;
+    moved: boolean;
     startX: number;
     startY: number;
     originX: number;
     originY: number;
-  }>({ active: false, startX: 0, startY: 0, originX: 0, originY: 0 });
+  }>({
+    active: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    originX: 0,
+    originY: 0,
+  });
+  const baseScaleCommitTimerRef = useRef<number | null>(null);
+  const zoomBadgeTimerRef = useRef<number | null>(null);
+  const webtoonPendingAnchorRef = useRef<{
+    pageIndex: number;
+    ratio: number;
+  } | null>(null);
+  const webtoonPhysRef = useRef<{
+    holdKeys: Map<string, -1 | 1>;
+    holdDir: -1 | 0 | 1;
+    holdStartedAt: number;
+    isCruising: boolean;
+    shiftHeld: boolean;
+    velocity: number;
+    animTargetTop: number | null;
+    boundaryBlockedDir: -1 | 0 | 1;
+    rafId: number | null;
+    lastTs: number;
+  }>({
+    holdKeys: new Map(),
+    holdDir: 0,
+    holdStartedAt: 0,
+    isCruising: false,
+    shiftHeld: false,
+    velocity: 0,
+    animTargetTop: null,
+    boundaryBlockedDir: 0,
+    rafId: null,
+    lastTs: 0,
+  });
 
   // 显示微调（全收纳在设置面板内）
   const [bgMode, setBgMode] = useState<CanvasBgMode>(() =>
@@ -275,16 +359,12 @@ export function ReaderView({
   const episodesScrollRef = useRef<HTMLDivElement>(null);
   const overviewScrollRef = useRef<HTMLDivElement>(null);
 
-  // 鼠标单手进阶手势状态（按住右键+滚轮双向随机 / 按住左键+滚轮单手缩放 / 侧键与中键防误触）
+  // 鼠标单手进阶手势状态（按住右键+滚轮双向随机 / 侧键与中键防误触）
   const rightHoldRef = useRef<{
     down: boolean;
     wheelUsed: boolean;
     lastTriggerAt: number;
   }>({ down: false, wheelUsed: false, lastTriggerAt: 0 });
-  const leftHoldRef = useRef<{
-    down: boolean;
-    wheelUsed: boolean;
-  }>({ down: false, wheelUsed: false });
   const suppressNextClickUntilRef = useRef<number>(0);
   const suppressNextContextMenuUntilRef = useRef<number>(0);
 
@@ -349,6 +429,88 @@ export function ReaderView({
     toastTimerRef.current = window.setTimeout(() => setToast(null), 1600);
   }, []);
 
+  const showZoomBadge = useCallback((label: string) => {
+    setZoomBadge(label);
+    if (zoomBadgeTimerRef.current) {
+      window.clearTimeout(zoomBadgeTimerRef.current);
+    }
+    zoomBadgeTimerRef.current = window.setTimeout(() => {
+      setZoomBadge(null);
+      zoomBadgeTimerRef.current = null;
+    }, 850);
+  }, []);
+
+  const commitBaseScale = useCallback((nextScale: number) => {
+    const clamped = Math.max(0.5, Math.min(1, Number(nextScale.toFixed(2))));
+    baseScaleRef.current = clamped;
+    try {
+      localStorage.setItem(BASE_SCALE_STORAGE_KEY, String(clamped));
+    } catch {
+      // 忽略
+    }
+  }, []);
+
+  const clampPan = useCallback((x: number, y: number, scale: number) => {
+    if (scale <= 1.01) {
+      return { x: 0, y: 0 };
+    }
+    const rect = viewportRef.current?.getBoundingClientRect();
+    const width = rect?.width || window.innerWidth;
+    const height = rect?.height || window.innerHeight;
+    const maxX = Math.max(0, (width * (scale - 1)) / 2);
+    const maxY = Math.max(0, (height * (scale - 1)) / 2);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  }, []);
+
+  const stopWebtoonMotion = useCallback((clearHolds = true) => {
+    const phys = webtoonPhysRef.current;
+    if (phys.rafId !== null) {
+      window.cancelAnimationFrame(phys.rafId);
+      phys.rafId = null;
+    }
+    phys.velocity = 0;
+    phys.animTargetTop = null;
+    phys.isCruising = false;
+    phys.lastTs = 0;
+    if (clearHolds) {
+      phys.holdKeys.clear();
+      phys.holdDir = 0;
+      phys.boundaryBlockedDir = 0;
+      phys.shiftHeld = false;
+    }
+  }, []);
+
+  const restoreToBaseScale = useCallback(() => {
+    if (baseScaleCommitTimerRef.current !== null) {
+      window.clearTimeout(baseScaleCommitTimerRef.current);
+      baseScaleCommitTimerRef.current = null;
+    }
+    // 若当前停留在 ≤100% 缩小态，直接视作最新舒适基础画幅并保持；若 >100% 临时放大则回落基础画幅
+    if (zoomRef.current <= 1.001) {
+      const target = Math.max(
+        0.5,
+        Math.min(1, Number(zoomRef.current.toFixed(2))),
+      );
+      if (Math.abs(target - baseScaleRef.current) > 0.001) {
+        commitBaseScale(target);
+      }
+      zoomRef.current = target;
+      setZoom(target);
+    } else {
+      const target = baseScaleRef.current;
+      zoomRef.current = target;
+      setZoom(target);
+    }
+    panRef.current = { x: 0, y: 0 };
+    setPan({ x: 0, y: 0 });
+    dragRef.current.active = false;
+    dragRef.current.moved = false;
+    setIsDragging(false);
+  }, [commitBaseScale]);
+
   const recordChapterOpenedOnce = useCallback((cid: number) => {
     if (cid <= 0 || openedRecordedChapterRef.current === cid) return;
     openedRecordedChapterRef.current = cid;
@@ -402,8 +564,8 @@ export function ReaderView({
       setLoading(true);
     }
     setError(null);
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    restoreToBaseScale();
+    stopWebtoonMotion(true);
     setPageVisuals({});
     setContextMenu(null);
     setOverviewOpen(false);
@@ -471,13 +633,28 @@ export function ReaderView({
       cancelled = true;
       window.clearTimeout(openTimer);
     };
-  }, [chapterId, initialPage, entryDirection, recordChapterOpenedOnce]);
+  }, [
+    chapterId,
+    initialPage,
+    entryDirection,
+    recordChapterOpenedOnce,
+    restoreToBaseScale,
+    stopWebtoonMotion,
+  ]);
 
   useEffect(() => {
     return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (zoomBadgeTimerRef.current) {
+        window.clearTimeout(zoomBadgeTimerRef.current);
+      }
+      if (baseScaleCommitTimerRef.current) {
+        window.clearTimeout(baseScaleCommitTimerRef.current);
+      }
+      stopWebtoonMotion(true);
       void flushExitProgress();
     };
-  }, [flushExitProgress]);
+  }, [flushExitProgress, stopWebtoonMotion]);
 
   // 5 秒撤销窗期满原子落盘后，若当前仍在阅读该篇目，则无感刷新页表与新版本号
   const lastDeletionTokenRef = useRef<number>(0);
@@ -830,20 +1007,100 @@ export function ReaderView({
     };
   }, [mode, loading, payload, pages.length, chapterId, recordChapterOpenedOnce]);
 
-  const resetZoom = useCallback(() => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-  }, []);
+  // 条漫宽度变化时在绘制前同帧精准还原视口中心分镜位置，彻底零闪烁零跳页
+  useLayoutEffect(() => {
+    if (mode !== "webtoon") {
+      webtoonPendingAnchorRef.current = null;
+      return;
+    }
+    const anchor = webtoonPendingAnchorRef.current;
+    const container = webtoonContainerRef.current;
+    if (!anchor || !container) return;
+    webtoonPendingAnchorRef.current = null;
+
+    const node = container.querySelector<HTMLElement>(
+      `[data-page-index="${anchor.pageIndex}"]`,
+    );
+    if (!node) return;
+
+    const cRect = container.getBoundingClientRect();
+    const nRect = node.getBoundingClientRect();
+    const viewportCenterY = cRect.top + container.clientHeight / 2;
+    const desiredPointY = nRect.top + nRect.height * anchor.ratio;
+    const delta = desiredPointY - viewportCenterY;
+    if (Math.abs(delta) > 0.5) {
+      const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+      const nextTop = Math.max(0, Math.min(maxTop, container.scrollTop + delta));
+      container.scrollTop = nextTop;
+      webtoonHudScrollOriginRef.current = nextTop;
+    }
+  }, [webtoonWidthPct, mode]);
+
+  const applyWebtoonWidthPct = useCallback(
+    (nextPct: number, withBadge = false) => {
+      const clamped = Math.max(
+        MIN_WEBTOON_WIDTH_PCT,
+        Math.min(MAX_WEBTOON_WIDTH_PCT, Math.round(nextPct)),
+      );
+      const container = webtoonContainerRef.current;
+      if (container && mode === "webtoon") {
+        const cRect = container.getBoundingClientRect();
+        const viewportCenterY = cRect.top + container.clientHeight / 2;
+        const nodes = container.querySelectorAll<HTMLElement>("[data-page-index]");
+        let bestNode: HTMLElement | null = null;
+        let bestDist = Infinity;
+        for (const node of nodes) {
+          const r = node.getBoundingClientRect();
+          if (r.top <= viewportCenterY && r.bottom >= viewportCenterY) {
+            bestNode = node;
+            break;
+          }
+          const dist = Math.min(
+            Math.abs(r.top - viewportCenterY),
+            Math.abs(r.bottom - viewportCenterY),
+          );
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestNode = node;
+          }
+        }
+        if (bestNode) {
+          const idx = Number(bestNode.dataset.pageIndex);
+          const r = bestNode.getBoundingClientRect();
+          if (!Number.isNaN(idx) && r.height > 0) {
+            webtoonPendingAnchorRef.current = {
+              pageIndex: idx,
+              ratio: Math.max(
+                0,
+                Math.min(1, (viewportCenterY - r.top) / r.height),
+              ),
+            };
+          }
+        }
+      }
+      setWebtoonWidthPct(clamped);
+      try {
+        localStorage.setItem(WEBTOON_WIDTH_PCT_STORAGE_KEY, String(clamped));
+      } catch {
+        // 忽略
+      }
+      if (withBadge) {
+        showZoomBadge(`宽 ${clamped}%`);
+      }
+    },
+    [mode, showZoomBadge],
+  );
 
   const jumpToPageByUser = useCallback(
     (targetPageIndex: number) => {
       if (pages.length === 0) return;
       const clamped = Math.max(0, Math.min(pages.length - 1, targetPageIndex));
       webtoonSuppressObserverRef.current = false;
+      stopWebtoonMotion(true);
       readingSessionRef.current?.markUserInteraction(clamped);
       if (payload) recordChapterOpenedOnce(payload.chapter.id);
       setCurrentPage(clamped);
-      resetZoom();
+      restoreToBaseScale();
       if (mode === "webtoon" && webtoonContainerRef.current) {
         const target = webtoonContainerRef.current.querySelector(
           `[data-page-index="${clamped}"]`,
@@ -851,7 +1108,14 @@ export function ReaderView({
         target?.scrollIntoView({ behavior: "smooth" });
       }
     },
-    [pages.length, mode, resetZoom, payload, recordChapterOpenedOnce],
+    [
+      pages.length,
+      mode,
+      restoreToBaseScale,
+      stopWebtoonMotion,
+      payload,
+      recordChapterOpenedOnce,
+    ],
   );
 
   const countSkippedReadBetween = useCallback(
@@ -1065,7 +1329,7 @@ export function ReaderView({
       // 首次真实翻页自动收起上下 HUD（对标手机端 PagerViewer 沉浸手感）
       setHudVisible(false);
       if (payload) recordChapterOpenedOnce(payload.chapter.id);
-      resetZoom();
+      restoreToBaseScale();
 
       if (mode === "smart_spread") {
         const nextIdx = Math.max(
@@ -1094,7 +1358,7 @@ export function ReaderView({
       spreads,
       currentSpreadIndex,
       currentPage,
-      resetZoom,
+      restoreToBaseScale,
       payload,
       recordChapterOpenedOnce,
       handleGoNextEpisode,
@@ -1124,12 +1388,13 @@ export function ReaderView({
   const updateMode = useCallback(
     (next: ReadingMode) => {
       setMode(next);
-      resetZoom();
+      restoreToBaseScale();
+      stopWebtoonMotion(true);
       if (payload) {
         void patchWork(payload.chapter.work_id, { reading_mode: next });
       }
     },
-    [payload, resetZoom],
+    [payload, restoreToBaseScale, stopWebtoonMotion],
   );
 
   const cycleMode = useCallback(() => {
@@ -1269,14 +1534,264 @@ export function ReaderView({
     }
   }, [payload, isGoodDoujin, showToast]);
 
-  const adjustZoomBy = useCallback((delta: number) => {
-    setZoom((z) => {
-      const next = Math.max(0.5, Math.min(4, Number((z + delta).toFixed(2))));
-      if (next <= 1.01) {
-        setPan({ x: 0, y: 0 });
+  const applyCanvasWheelZoom = useCallback(
+    (deltaY: number, clientX: number, clientY: number) => {
+      const prevZoom = zoomRef.current;
+      const zoomingIn = deltaY < 0;
+      let rawNext: number;
+      if (zoomingIn) {
+        if (prevZoom < 1) {
+          rawNext = prevZoom + 0.05;
+          if (rawNext > 1) rawNext = 1;
+        } else {
+          rawNext = prevZoom + 0.15;
+        }
+      } else {
+        if (prevZoom > 1) {
+          rawNext = prevZoom - 0.15;
+          if (rawNext < 1) rawNext = 1;
+        } else {
+          rawNext = prevZoom - 0.05;
+        }
       }
-      return next;
-    });
+      const nextZoom = Math.max(0.5, Math.min(4, Number(rawNext.toFixed(2))));
+
+      if (Math.abs(nextZoom - prevZoom) < 0.001) {
+        showZoomBadge(`${Math.round(nextZoom * 100)}%`);
+        return;
+      }
+
+      let nextPan = { x: 0, y: 0 };
+      if (nextZoom > 1.01) {
+        const rect = viewportRef.current?.getBoundingClientRect();
+        const centerX = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
+        const centerY = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
+        const cx = clientX - centerX;
+        const cy = clientY - centerY;
+        const prevPan = panRef.current;
+        const localX = (cx - prevPan.x) / prevZoom;
+        const localY = (cy - prevPan.y) / prevZoom;
+        nextPan = clampPan(
+          cx - localX * nextZoom,
+          cy - localY * nextZoom,
+          nextZoom,
+        );
+      }
+
+      zoomRef.current = nextZoom;
+      setZoom(nextZoom);
+      panRef.current = nextPan;
+      setPan(nextPan);
+
+      if (baseScaleCommitTimerRef.current !== null) {
+        window.clearTimeout(baseScaleCommitTimerRef.current);
+        baseScaleCommitTimerRef.current = null;
+      }
+      // 停留在 ≤100% 时短防抖落盘为基础画幅，连滚冲过 100% 临时放大不会覆盖原有基础画幅
+      if (nextZoom <= 1.001) {
+        baseScaleCommitTimerRef.current = window.setTimeout(() => {
+          baseScaleCommitTimerRef.current = null;
+          if (zoomRef.current <= 1.001) {
+            commitBaseScale(zoomRef.current);
+          }
+        }, 450);
+      }
+
+      showZoomBadge(`${Math.round(nextZoom * 100)}%`);
+    },
+    [clampPan, commitBaseScale, showZoomBadge],
+  );
+
+  // 启动条漫 60/120fps rAF 物理滚动引擎（消除原生 smooth 打断卡顿与连发延迟）
+  const ensureWebtoonRaf = useCallback(() => {
+    const phys = webtoonPhysRef.current;
+    if (phys.rafId !== null) return;
+
+    const tick = (now: number) => {
+      const el = webtoonContainerRef.current;
+      if (!el || mode !== "webtoon") {
+        phys.rafId = null;
+        phys.lastTs = 0;
+        return;
+      }
+
+      const dt =
+        phys.lastTs > 0
+          ? Math.min(0.05, Math.max(0.001, (now - phys.lastTs) / 1000))
+          : 1 / 60;
+      phys.lastTs = now;
+
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      let keepRunning = false;
+
+      // 1. 持续按住超过阈值无缝进入恒速巡航滚动
+      if (
+        phys.holdDir !== 0 &&
+        !phys.isCruising &&
+        now - phys.holdStartedAt >= WEBTOON_HOLD_CRUISE_DELAY_MS
+      ) {
+        phys.isCruising = true;
+        phys.animTargetTop = null;
+      }
+
+      if (phys.isCruising && phys.holdDir !== 0) {
+        const targetSpeed =
+          el.clientHeight * (phys.shiftHeld ? 3.0 : 1.5) * phys.holdDir;
+        const accelFactor = 1 - Math.exp(-dt * 18);
+        phys.velocity += (targetSpeed - phys.velocity) * accelFactor;
+        const nextTop = el.scrollTop + phys.velocity * dt;
+
+        if (phys.holdDir > 0 && nextTop >= maxTop - 0.5) {
+          el.scrollTop = maxTop;
+          phys.velocity = 0;
+          phys.boundaryBlockedDir = 1;
+        } else if (phys.holdDir < 0 && nextTop <= 0.5) {
+          el.scrollTop = 0;
+          phys.velocity = 0;
+          phys.boundaryBlockedDir = -1;
+        } else {
+          el.scrollTop = nextTop;
+        }
+        keepRunning = true;
+      } else if (phys.animTargetTop !== null) {
+        // 2. 短按微调（25% 屏）或左右键翻屏（85% 屏），可连按叠加目标平滑到位
+        const clampedTarget = Math.max(0, Math.min(maxTop, phys.animTargetTop));
+        const diff = clampedTarget - el.scrollTop;
+        if (Math.abs(diff) <= 1) {
+          el.scrollTop = clampedTarget;
+          phys.animTargetTop = null;
+        } else {
+          const step = diff * (1 - Math.exp(-dt * 16));
+          el.scrollTop = el.scrollTop + step;
+          keepRunning = true;
+        }
+        if (phys.holdDir !== 0) {
+          keepRunning = true;
+        }
+      } else if (Math.abs(phys.velocity) > 12) {
+        // 3. 松手极短柔和刹停（~120ms）
+        phys.velocity *= Math.exp(-dt * 18);
+        const nextTop = el.scrollTop + phys.velocity * dt;
+        if (nextTop <= 0.5) {
+          el.scrollTop = 0;
+          phys.velocity = 0;
+        } else if (nextTop >= maxTop - 0.5) {
+          el.scrollTop = maxTop;
+          phys.velocity = 0;
+        } else {
+          el.scrollTop = nextTop;
+          keepRunning = true;
+        }
+      } else {
+        phys.velocity = 0;
+        if (phys.holdDir !== 0) {
+          keepRunning = true;
+        }
+      }
+
+      if (keepRunning) {
+        phys.rafId = window.requestAnimationFrame(tick);
+      } else {
+        phys.rafId = null;
+        phys.lastTs = 0;
+      }
+    };
+
+    phys.lastTs = 0;
+    phys.rafId = window.requestAnimationFrame(tick);
+  }, [mode]);
+
+  // 窗口尺寸变化或全屏切换时重新钳制平移边界，防止放大态画布偏出视口
+  useEffect(() => {
+    const onResize = () => {
+      if (zoomRef.current <= 1.01) return;
+      const clamped = clampPan(
+        panRef.current.x,
+        panRef.current.y,
+        zoomRef.current,
+      );
+      if (clamped.x !== panRef.current.x || clamped.y !== panRef.current.y) {
+        panRef.current = clamped;
+        setPan(clamped);
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [clampPan]);
+
+  // 阻止阅读器内 Ctrl+滚轮触发 WebView 浏览器原生页面缩放
+  useEffect(() => {
+    const preventBrowserZoom = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("wheel", preventBrowserZoom, { passive: false });
+    return () => {
+      window.removeEventListener("wheel", preventBrowserZoom);
+    };
+  }, []);
+
+  // 打开抽屉/弹窗或切换模式时停止条漫键盘惯性，彻底防粘键
+  useEffect(() => {
+    if (
+      mode !== "webtoon" ||
+      overviewOpen ||
+      episodesOpen ||
+      settingsOpen ||
+      listPickerOpen
+    ) {
+      stopWebtoonMotion(true);
+    }
+  }, [
+    mode,
+    overviewOpen,
+    episodesOpen,
+    settingsOpen,
+    listPickerOpen,
+    stopWebtoonMotion,
+  ]);
+
+  // 窗口失焦或标签隐藏时清理条漫键盘持键态
+  useEffect(() => {
+    const onReleaseAll = () => stopWebtoonMotion(true);
+    const onVisChange = () => {
+      if (document.visibilityState === "hidden") stopWebtoonMotion(true);
+    };
+    window.addEventListener("blur", onReleaseAll);
+    document.addEventListener("visibilitychange", onVisChange);
+    return () => {
+      window.removeEventListener("blur", onReleaseAll);
+      document.removeEventListener("visibilitychange", onVisChange);
+    };
+  }, [stopWebtoonMotion]);
+
+  // 监听 keyup 同步条漫连续滚动松手刹停与 Shift 加速切换
+  useEffect(() => {
+    const onKeyUp = (e: KeyboardEvent) => {
+      const phys = webtoonPhysRef.current;
+      if (e.key === "Shift") {
+        phys.shiftHeld = false;
+        return;
+      }
+      if (!phys.holdKeys.has(e.code)) return;
+      phys.holdKeys.delete(e.code);
+
+      if (phys.holdKeys.size === 0) {
+        phys.holdDir = 0;
+        phys.isCruising = false;
+        phys.boundaryBlockedDir = 0;
+      } else {
+        // 若还按着另一方向键，切回该方向继续
+        let lastDir: -1 | 1 = 1;
+        for (const d of phys.holdKeys.values()) lastDir = d;
+        phys.holdDir = lastDir;
+        phys.boundaryBlockedDir = 0;
+      }
+    };
+
+    window.addEventListener("keyup", onKeyUp);
+    return () => window.removeEventListener("keyup", onKeyUp);
   }, []);
 
   // 三态同构键盘快捷键（左手热区 / 右手主区 / 小键盘同时生效、零冲突）
@@ -1325,54 +1840,13 @@ export function ReaderView({
 
       if (listPickerOpen) return;
 
-      // 2. 单手修饰层缩放：Ctrl + W/S 或 Ctrl + ↑/↓ 缩放，Ctrl + R/0 重置
-      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-        const vAxis = resolveVerticalAxisKey(e);
-        if (vAxis) {
-          e.preventDefault();
-          adjustZoomBy(vAxis === "up" ? 0.25 : -0.25);
-          return;
-        }
-        if (
-          e.code === "KeyR" ||
-          e.code === "Digit0" ||
-          e.code === "Numpad0"
-        ) {
-          e.preventDefault();
-          resetZoom();
-          showToast("缩放 100%");
-          return;
-        }
-      }
-
-      // 兼容传统 + / - / 0 与小键盘 Num+ / Num-
-      if (
-        !e.ctrlKey &&
-        !e.altKey &&
-        !e.metaKey &&
-        (e.key === "+" || e.key === "=" || e.code === "NumpadAdd")
-      ) {
-        e.preventDefault();
-        adjustZoomBy(0.25);
-        return;
-      }
-      if (
-        !e.ctrlKey &&
-        !e.altKey &&
-        !e.metaKey &&
-        (e.key === "-" || e.code === "NumpadSubtract")
-      ) {
-        e.preventDefault();
-        adjustZoomBy(-0.25);
-        return;
-      }
-      if (!e.ctrlKey && !e.altKey && !e.metaKey && e.key === "0") {
-        e.preventDefault();
-        resetZoom();
+      // 实时同步 Shift 按下态供条漫巡航加速使用
+      if (e.key === "Shift") {
+        webtoonPhysRef.current.shiftHeld = true;
         return;
       }
 
-      // 3. 全模式稳定肩键：上一集 / 下一集（Q/E、[/]、Num7/Num9）
+      // 2. 全模式稳定肩键：上一集 / 下一集（Q/E、[/]、Num7/Num9）
       if (matchesShortcut(e, shortcuts.prevEpisode)) {
         e.preventDefault();
         handleGoPrevEpisode();
@@ -1469,54 +1943,85 @@ export function ReaderView({
         const el = webtoonContainerRef.current;
         if (!el) return;
         webtoonSuppressObserverRef.current = false;
-        const unit = Math.max(240, Math.round(el.clientHeight * (e.shiftKey ? 1.05 : 0.55)));
-        if (navDir === "down" || navDir === "right") {
-          const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 28;
-          if (atBottom) {
+        const phys = webtoonPhysRef.current;
+        phys.shiftHeld = e.shiftKey;
+
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        const atBottom = el.scrollTop >= maxTop - 16;
+        const atTop = el.scrollTop <= 12;
+
+        // 上/下键：短按微调 25% 屏，按住无缝切入 60/120fps 恒速巡航（防冲破边界）
+        if (navDir === "down" || navDir === "up") {
+          const dir: -1 | 1 = navDir === "down" ? 1 : -1;
+          if (e.repeat) {
+            return;
+          }
+          if (
+            (dir === 1 && atBottom && phys.boundaryBlockedDir !== 1) ||
+            (dir === -1 && atTop && phys.boundaryBlockedDir !== -1)
+          ) {
             const now = performance.now();
             if (now - chapterSwitchLockRef.current >= 420) {
               chapterSwitchLockRef.current = now;
-              handleGoNextEpisode(true);
+              stopWebtoonMotion(true);
+              if (dir === 1) handleGoNextEpisode(true);
+              else handleGoPrevEpisode(true);
             }
             return;
           }
-          el.scrollBy({ top: unit, behavior: "smooth" });
-        } else {
-          const atTop = el.scrollTop <= 12;
-          if (atTop) {
-            const now = performance.now();
-            if (now - chapterSwitchLockRef.current >= 420) {
-              chapterSwitchLockRef.current = now;
-              handleGoPrevEpisode(true);
-            }
-            return;
-          }
-          el.scrollBy({ top: -unit, behavior: "smooth" });
+
+          phys.holdKeys.set(e.code, dir);
+          phys.holdDir = dir;
+          phys.holdStartedAt = performance.now();
+          phys.isCruising = false;
+          phys.boundaryBlockedDir = 0;
+
+          const microStep = Math.max(
+            120,
+            Math.round(el.clientHeight * (e.shiftKey ? 0.45 : 0.25)),
+          );
+          const baseTop = phys.animTargetTop ?? el.scrollTop;
+          phys.animTargetTop = Math.max(
+            0,
+            Math.min(maxTop, baseTop + microStep * dir),
+          );
+          ensureWebtoonRaf();
+          return;
         }
+
+        // 左/右键：平滑整屏翻页（85% 屏高，留 15% 重叠防漏台词；连按叠加目标）
+        const dir: -1 | 1 = navDir === "right" ? 1 : -1;
+        if (
+          !e.repeat &&
+          ((dir === 1 && atBottom) || (dir === -1 && atTop))
+        ) {
+          const now = performance.now();
+          if (now - chapterSwitchLockRef.current >= 420) {
+            chapterSwitchLockRef.current = now;
+            stopWebtoonMotion(true);
+            if (dir === 1) handleGoNextEpisode(true);
+            else handleGoPrevEpisode(true);
+          }
+          return;
+        }
+        if (e.repeat && ((dir === 1 && atBottom) || (dir === -1 && atTop))) {
+          return;
+        }
+
+        const pageStep = Math.max(
+          260,
+          Math.round(el.clientHeight * (e.shiftKey ? 1.45 : 0.85)),
+        );
+        const baseTop = phys.animTargetTop ?? el.scrollTop;
+        phys.animTargetTop = Math.max(
+          0,
+          Math.min(maxTop, baseTop + pageStep * dir),
+        );
+        ensureWebtoonRaf();
         return;
       }
 
-      // 放大态下：方向键平滑平移视角（Shift 加速）
-      if (zoom > 1.01) {
-        const panStep = e.shiftKey ? 280 : 120;
-        setPan((prev) => ({
-          x:
-            navDir === "left"
-              ? prev.x + panStep
-              : navDir === "right"
-                ? prev.x - panStep
-                : prev.x,
-          y:
-            navDir === "up"
-              ? prev.y + panStep
-              : navDir === "down"
-                ? prev.y - panStep
-                : prev.y,
-        }));
-        return;
-      }
-
-      // 单双页未放大：左/右翻页（Shift 一次跳 5 页），上/下快捷切集
+      // 单双页（任意缩放倍率下都不锁翻页）：左/右翻页（Shift 一次跳 5 页），上/下快捷切集
       if (navDir === "left") {
         stepPage(e.shiftKey ? -5 : -1);
       } else if (navDir === "right") {
@@ -1540,11 +2045,10 @@ export function ReaderView({
     listPickerOpen,
     isFullscreen,
     mode,
-    zoom,
     canStepBackRandom,
     stepPage,
-    resetZoom,
-    adjustZoomBy,
+    ensureWebtoonRaf,
+    stopWebtoonMotion,
     showToast,
     handleToggleFullscreen,
     toggleSpreadOffset,
@@ -1567,8 +2071,6 @@ export function ReaderView({
           wheelUsed: false,
           lastTriggerAt: rightHoldRef.current.lastTriggerAt,
         };
-      } else if (e.button === 0) {
-        leftHoldRef.current = { down: true, wheelUsed: false };
       } else if (e.button === 1 && mousePrefs.middleClickEpisodes) {
         // 阻止浏览器默认中键自动滚屏图标
         const target = e.target as HTMLElement | null;
@@ -1588,12 +2090,12 @@ export function ReaderView({
         rightHoldRef.current.down = false;
         rightHoldRef.current.wheelUsed = false;
       } else if (e.button === 0) {
-        if (leftHoldRef.current.wheelUsed) {
-          suppressNextClickUntilRef.current = performance.now() + 320;
+        if (dragRef.current.moved) {
+          suppressNextClickUntilRef.current = performance.now() + 260;
         }
-        leftHoldRef.current.down = false;
-        leftHoldRef.current.wheelUsed = false;
         dragRef.current.active = false;
+        dragRef.current.moved = false;
+        setIsDragging(false);
       } else if (
         e.button === 1 &&
         mousePrefs.middleClickEpisodes &&
@@ -1678,28 +2180,25 @@ export function ReaderView({
 
     if (overviewOpen || episodesOpen) return;
 
-    // 2. 按住左键 + 滚轮 = 纯单手无键盘缩放
-    if (
-      mousePrefs.leftWheelZoom &&
-      mode !== "webtoon" &&
-      (leftHoldRef.current.down || (e.buttons & 1) !== 0)
-    ) {
+    // 2. 唯一快捷缩放入口：Ctrl + 滚轮（单双页光标中心缩放；条漫调整视口宽度占比并锚定分镜）
+    if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      e.stopPropagation();
-      leftHoldRef.current.wheelUsed = true;
-      suppressNextClickUntilRef.current = performance.now() + 450;
-      dragRef.current.active = false;
-      adjustZoomBy(e.deltaY < 0 ? 0.18 : -0.18);
-      return;
-    }
-
-    if (e.ctrlKey) {
-      e.preventDefault();
-      adjustZoomBy(e.deltaY < 0 ? 0.15 : -0.15);
+      if (Math.abs(e.deltaY) < 4) return;
+      if (mode === "webtoon") {
+        stopWebtoonMotion(false);
+        applyWebtoonWidthPct(
+          webtoonWidthPct + (e.deltaY < 0 ? 5 : -5),
+          true,
+        );
+      } else {
+        applyCanvasWheelZoom(e.deltaY, e.clientX, e.clientY);
+      }
       return;
     }
 
     if (mode === "webtoon") {
+      // 用户手动滚轮立即让出键盘惯性控制权
+      stopWebtoonMotion(false);
       const el = webtoonContainerRef.current;
       if (el && Math.abs(e.deltaY) >= 18) {
         const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 24;
@@ -1721,8 +2220,6 @@ export function ReaderView({
       return;
     }
 
-    if (zoom > 1.01) return;
-
     const now = performance.now();
     if (now - wheelLockRef.current < 160) return;
     if (Math.abs(e.deltaY) < 12) return;
@@ -1731,26 +2228,42 @@ export function ReaderView({
   };
 
   const handleMouseDown = (e: React.MouseEvent) => {
-    if (e.button !== 0 || zoom <= 1.01) return;
+    if (e.button !== 0 || zoomRef.current <= 1.01) return;
     dragRef.current = {
       active: true,
+      moved: false,
       startX: e.clientX,
       startY: e.clientY,
-      originX: pan.x,
-      originY: pan.y,
+      originX: panRef.current.x,
+      originY: panRef.current.y,
     };
   };
 
   const handleMouseMove = (e: React.MouseEvent) => {
     if (!dragRef.current.active) return;
-    setPan({
-      x: dragRef.current.originX + (e.clientX - dragRef.current.startX),
-      y: dragRef.current.originY + (e.clientY - dragRef.current.startY),
-    });
+    const dx = e.clientX - dragRef.current.startX;
+    const dy = e.clientY - dragRef.current.startY;
+    if (!dragRef.current.moved) {
+      if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      dragRef.current.moved = true;
+      setIsDragging(true);
+    }
+    const clamped = clampPan(
+      dragRef.current.originX + dx,
+      dragRef.current.originY + dy,
+      zoomRef.current,
+    );
+    panRef.current = clamped;
+    setPan(clamped);
   };
 
   const handleMouseUp = () => {
+    if (dragRef.current.moved) {
+      suppressNextClickUntilRef.current = performance.now() + 260;
+    }
     dragRef.current.active = false;
+    dragRef.current.moved = false;
+    setIsDragging(false);
   };
 
   const handlePageImageLoad = (
@@ -2293,7 +2806,7 @@ export function ReaderView({
                     type="button"
                     onClick={() => {
                       setSingleFit(opt.id);
-                      resetZoom();
+                      restoreToBaseScale();
                     }}
                     className={`cursor-pointer rounded-lg py-1.5 font-medium transition-colors ${
                       singleFit === opt.id
@@ -2313,16 +2826,16 @@ export function ReaderView({
               <div className="mb-1 flex justify-between text-on-surface-variant">
                 <span>条漫宽度</span>
                 <span className="font-mono text-on-surface">
-                  {webtoonMaxWidth}px
+                  {webtoonWidthPct}%
                 </span>
               </div>
               <input
                 type="range"
-                min={640}
-                max={1600}
-                step={80}
-                value={webtoonMaxWidth}
-                onChange={(e) => setWebtoonMaxWidth(Number(e.target.value))}
+                min={MIN_WEBTOON_WIDTH_PCT}
+                max={MAX_WEBTOON_WIDTH_PCT}
+                step={5}
+                value={webtoonWidthPct}
+                onChange={(e) => applyWebtoonWidthPct(Number(e.target.value))}
                 className="w-full accent-primary"
               />
             </div>
@@ -2414,47 +2927,19 @@ export function ReaderView({
             />
           </div>
 
-          <div className="flex items-center justify-between border-t border-outline-variant/40 pt-3">
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={() =>
-                  setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))
-                }
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg bg-surface-container text-on-surface"
-              >
-                <ZoomOut className="h-3.5 w-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={resetZoom}
-                className="cursor-pointer rounded-lg bg-surface-container px-2 py-1 font-mono text-on-surface"
-              >
-                {Math.round(zoom * 100)}%
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  setZoom((z) => Math.min(4, Number((z + 0.25).toFixed(2))))
-                }
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg bg-surface-container text-on-surface"
-              >
-                <ZoomIn className="h-3.5 w-3.5" />
-              </button>
-            </div>
-
+          <div className="border-t border-outline-variant/40 pt-3">
             <button
               type="button"
               onClick={() => void handleToggleFullscreen()}
               title={`全屏 (${formatShortcutLabel(shortcuts.toggleFullscreen)})`}
-              className="flex h-7 cursor-pointer items-center gap-1 rounded-lg bg-surface-container px-2.5 text-on-surface hover:bg-surface-container-highest"
+              className="flex h-8 w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-surface-container px-2.5 text-on-surface hover:bg-surface-container-highest"
             >
               {isFullscreen ? (
                 <Minimize2 className="h-3.5 w-3.5" />
               ) : (
                 <Maximize2 className="h-3.5 w-3.5" />
               )}
-              <span>{isFullscreen ? "退出" : "全屏"}</span>
+              <span>{isFullscreen ? "退出全屏" : "全屏"}</span>
             </button>
           </div>
         </aside>
@@ -2834,6 +3319,7 @@ export function ReaderView({
 
       {!loading && !error && payload && pages.length > 0 && mode !== "webtoon" && (
         <div
+          ref={viewportRef}
           className={`relative flex flex-1 items-center justify-center overflow-hidden ${
             zoom > 1.01 ? "cursor-grab active:cursor-grabbing" : "cursor-default"
           }`}
@@ -2842,7 +3328,6 @@ export function ReaderView({
           onClick={(e) => {
             if (
               performance.now() < suppressNextClickUntilRef.current ||
-              zoom > 1.01 ||
               contextMenu ||
               settingsOpen
             ) {
@@ -2865,9 +3350,9 @@ export function ReaderView({
             style={{
               transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
               transformOrigin: "center center",
-              transition: dragRef.current.active
+              transition: isDragging
                 ? "none"
-                : "transform 120ms ease-out",
+                : "transform 110ms ease-out",
             }}
           >
             {isDualSpreadActive ? (
@@ -2978,7 +3463,7 @@ export function ReaderView({
         >
           <div
             className="mx-auto flex flex-col items-center"
-            style={{ maxWidth: `${webtoonMaxWidth}px` }}
+            style={{ width: `${webtoonWidthPct}%` }}
           >
             {pages.map((p) => {
               const url = chapterPageUrl(
@@ -3201,6 +3686,13 @@ export function ReaderView({
           }}
           onClose={() => setListPickerOpen(false)}
         />
+      )}
+
+      {/* 轻量缩放比例浮标（仅在 Ctrl + 滚轮调节时短暂显示后自动淡出） */}
+      {zoomBadge && (
+        <div className="pointer-events-none fixed top-16 left-1/2 z-40 -translate-x-1/2 rounded-full bg-surface-container-highest/90 px-3 py-1 font-mono text-xs font-medium text-on-surface shadow-lg backdrop-blur-sm">
+          {zoomBadge}
+        </div>
       )}
 
       {/* 极简轻提示 */}

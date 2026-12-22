@@ -679,12 +679,6 @@ export function SettingsView({
                         desc: "上滚普通随机，下滚珍藏随机",
                       },
                       {
-                        key: "leftWheelZoom",
-                        title: "单手缩放",
-                        gesture: "左键 + 滚轮",
-                        desc: "阅读器内直接缩放画布",
-                      },
-                      {
                         key: "sideButtonsNav",
                         title: "侧键导航",
                         gesture: "后退 / 前进侧键",
@@ -782,8 +776,8 @@ export function SettingsView({
                     <span className="font-mono text-on-surface">Shift + 方向</span>
                   </div>
                   <div className="flex items-center justify-between rounded-xl bg-surface-container px-3 py-2 text-[11px]">
-                    <span className="text-on-surface-variant">单手缩放</span>
-                    <span className="font-mono text-on-surface">Ctrl + 上下 / R</span>
+                    <span className="text-on-surface-variant">画面缩放</span>
+                    <span className="font-mono text-on-surface">Ctrl + 滚轮</span>
                   </div>
                 </div>
 
