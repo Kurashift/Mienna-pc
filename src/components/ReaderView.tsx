@@ -330,8 +330,8 @@ export function ReaderView({
     Record<number, PageVisualAnalysis>
   >({});
 
-  // 浮层与独立视图（缩略页是单纯的独立页面，不挤在进度条上方）
-  const [hudVisible, setHudVisible] = useState(true);
+  // 浮层与独立视图（默认隐藏 HUD 对齐手机端 menuVisible=false，缩略页是独立页面不挤在进度条上方）
+  const [hudVisible, setHudVisible] = useState(false);
   const [overviewOpen, setOverviewOpen] = useState(false);
   const [overviewSelectMode, setOverviewSelectMode] = useState(false);
   const [overviewSelectedEntries, setOverviewSelectedEntries] = useState<
