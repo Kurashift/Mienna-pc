@@ -130,8 +130,6 @@ const CROP_STORAGE_KEY = "mienna.reader.autoCrop";
 const GAP_STORAGE_KEY = "mienna.reader.spreadGapPx";
 const SKIP_READ_STORAGE_KEY = "mienna.reader.skipRead";
 const LOOP_LOCAL_CHAPTERS_KEY = "mienna.reader.loopLocalChapters";
-const CORNER_PAGE_NUMBER_KEY = "mienna.reader.showCornerPageNumber";
-const BOTTOM_PROGRESS_LINE_KEY = "mienna.reader.showBottomProgressLine";
 
 // 跨篇预加载 LRU 缓存（提前 4 页预热下一未读篇，切篇零等待零闪烁）
 const CHAPTER_PRELOAD_CACHE = new Map<number, ChapterPagesResponse>();
@@ -216,14 +214,8 @@ export function ReaderView({
     loadBoolPref(SKIP_READ_STORAGE_KEY, true),
   );
   const [episodesUnreadOnly, setEpisodesUnreadOnly] = useState(false);
-  const [loopLocalChapters, setLoopLocalChapters] = useState<boolean>(() =>
+  const [loopLocalChapters] = useState<boolean>(() =>
     loadBoolPref(LOOP_LOCAL_CHAPTERS_KEY, true),
-  );
-  const [showCornerPageNumber, setShowCornerPageNumber] = useState<boolean>(
-    () => loadBoolPref(CORNER_PAGE_NUMBER_KEY, true),
-  );
-  const [showBottomProgressLine, setShowBottomProgressLine] = useState<boolean>(
-    () => loadBoolPref(BOTTOM_PROGRESS_LINE_KEY, true),
   );
 
   const [currentPage, setCurrentPage] = useState<number>(initialPage ?? 0);
@@ -1984,33 +1976,6 @@ export function ReaderView({
     }
   };
 
-  const updateLoopLocalChapters = (next: boolean) => {
-    setLoopLocalChapters(next);
-    try {
-      localStorage.setItem(LOOP_LOCAL_CHAPTERS_KEY, next ? "1" : "0");
-    } catch {
-      // 忽略
-    }
-  };
-
-  const updateShowCornerPageNumber = (next: boolean) => {
-    setShowCornerPageNumber(next);
-    try {
-      localStorage.setItem(CORNER_PAGE_NUMBER_KEY, next ? "1" : "0");
-    } catch {
-      // 忽略
-    }
-  };
-
-  const updateShowBottomProgressLine = (next: boolean) => {
-    setShowBottomProgressLine(next);
-    try {
-      localStorage.setItem(BOTTOM_PROGRESS_LINE_KEY, next ? "1" : "0");
-    } catch {
-      // 忽略
-    }
-  };
-
   const visibleSpreadPages =
     mode === "smart_spread" && activeSpread
       ? visualOrderForSpread(activeSpread, direction)
@@ -2416,55 +2381,6 @@ export function ReaderView({
               }`}
             >
               {skipRead ? "开" : "关"}
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between">
-            <span className="text-on-surface-variant">本地合集内循环</span>
-            <button
-              type="button"
-              onClick={() => updateLoopLocalChapters(!loopLocalChapters)}
-              className={`cursor-pointer rounded-full px-3 py-1 font-medium transition-colors ${
-                loopLocalChapters
-                  ? "bg-primary text-on-primary"
-                  : "bg-surface-container text-on-surface-variant"
-              }`}
-            >
-              {loopLocalChapters ? "开" : "关"}
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between">
-            <span className="text-on-surface-variant">右下角常驻页码</span>
-            <button
-              type="button"
-              onClick={() =>
-                updateShowCornerPageNumber(!showCornerPageNumber)
-              }
-              className={`cursor-pointer rounded-full px-3 py-1 font-medium transition-colors ${
-                showCornerPageNumber
-                  ? "bg-primary text-on-primary"
-                  : "bg-surface-container text-on-surface-variant"
-              }`}
-            >
-              {showCornerPageNumber ? "开" : "关"}
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between">
-            <span className="text-on-surface-variant">底部 2px 进度细线</span>
-            <button
-              type="button"
-              onClick={() =>
-                updateShowBottomProgressLine(!showBottomProgressLine)
-              }
-              className={`cursor-pointer rounded-full px-3 py-1 font-medium transition-colors ${
-                showBottomProgressLine
-                  ? "bg-primary text-on-primary"
-                  : "bg-surface-container text-on-surface-variant"
-              }`}
-            >
-              {showBottomProgressLine ? "开" : "关"}
             </button>
           </div>
 
@@ -3109,41 +3025,37 @@ export function ReaderView({
         !overviewOpen &&
         !episodesOpen && (
           <>
-            {showCornerPageNumber && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setHudVisible(true);
-                }}
-                title="点击唤出阅读控制栏"
-                className="fixed right-4 bottom-3 z-20 cursor-pointer rounded-md px-1.5 py-0.5 font-mono text-xs font-bold tracking-wider text-cover-badge-fg/85 transition-opacity hover:text-cover-badge-fg [text-shadow:0_1px_3px_var(--color-reader-black),0_0_2px_var(--color-reader-black)]"
-              >
-                {mode === "smart_spread" && activeSpread
-                  ? `${formatSpreadLabel(activeSpread)} / ${pages.length}`
-                  : `${currentPage + 1} / ${pages.length}`}
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setHudVisible(true);
+              }}
+              title="点击唤出阅读控制栏"
+              className="fixed right-4 bottom-3 z-20 cursor-pointer rounded-md px-1.5 py-0.5 font-mono text-xs font-bold tracking-wider text-cover-badge-fg/85 transition-opacity hover:text-cover-badge-fg [text-shadow:0_1px_3px_var(--color-reader-black),0_0_2px_var(--color-reader-black)]"
+            >
+              {mode === "smart_spread" && activeSpread
+                ? `${formatSpreadLabel(activeSpread)} / ${pages.length}`
+                : `${currentPage + 1} / ${pages.length}`}
+            </button>
 
-            {showBottomProgressLine && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none fixed inset-x-0 bottom-0 z-20 h-[2px] bg-surface-container-highest/30"
+            >
               <div
-                aria-hidden="true"
-                className="pointer-events-none fixed inset-x-0 bottom-0 z-20 h-[2px] bg-surface-container-highest/30"
-              >
-                <div
-                  className="h-full bg-primary/75 transition-[width] duration-150"
-                  style={{
-                    width: `${Math.min(
-                      100,
-                      Math.max(
-                        0,
-                        ((reportedPage + 1) / Math.max(1, pages.length)) * 100,
-                      ),
-                    ).toFixed(2)}%`,
-                  }}
-                />
-              </div>
-            )}
+                className="h-full bg-primary/75 transition-[width] duration-150"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.max(
+                      0,
+                      ((reportedPage + 1) / Math.max(1, pages.length)) * 100,
+                    ),
+                  ).toFixed(2)}%`,
+                }}
+              />
+            </div>
           </>
         )}
 
