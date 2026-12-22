@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 
 export type ThemeMode = "system" | "light" | "dark";
 
@@ -64,62 +65,6 @@ const APPEARANCE_EVENT = "mienna:appearance-changed";
 
 export const APP_THEMES: readonly AppThemeDefinition[] = [
   {
-    "id": "default",
-    "label": "默认",
-    "dark": {
-      "background": "#1b1b1f",
-      "surface": "#1b1b1f",
-      "surfaceContainerLowest": "#1a181d",
-      "surfaceContainerLow": "#1e1c22",
-      "surfaceContainer": "#211f26",
-      "surfaceContainerHigh": "#292730",
-      "surfaceContainerHighest": "#302e38",
-      "onSurface": "#e3e2e6",
-      "onSurfaceVariant": "#c5c6d0",
-      "primary": "#b0c6ff",
-      "onPrimary": "#002d6e",
-      "primaryContainer": "#00429b",
-      "onPrimaryContainer": "#d9e2ff",
-      "secondary": "#b0c6ff",
-      "onSecondary": "#002d6e",
-      "secondaryContainer": "#00429b",
-      "onSecondaryContainer": "#d9e2ff",
-      "tertiary": "#7adc77",
-      "onTertiary": "#003909",
-      "error": "#ffb4ab",
-      "errorContainer": "#93000a",
-      "onErrorContainer": "#ffdad6",
-      "outline": "#8f9099",
-      "outlineVariant": "#44464f"
-    },
-    "light": {
-      "background": "#fefbff",
-      "surface": "#fefbff",
-      "surfaceContainerLowest": "#f5f1f8",
-      "surfaceContainerLow": "#f7f2fa",
-      "surfaceContainer": "#f3edf7",
-      "surfaceContainerHigh": "#fcf7ff",
-      "surfaceContainerHighest": "#fcf7ff",
-      "onSurface": "#1b1b1f",
-      "onSurfaceVariant": "#44464f",
-      "primary": "#0058ca",
-      "onPrimary": "#ffffff",
-      "primaryContainer": "#d9e2ff",
-      "onPrimaryContainer": "#001945",
-      "secondary": "#0058ca",
-      "onSecondary": "#ffffff",
-      "secondaryContainer": "#d9e2ff",
-      "onSecondaryContainer": "#001945",
-      "tertiary": "#006e1b",
-      "onTertiary": "#ffffff",
-      "error": "#ba1a1a",
-      "errorContainer": "#ffdad6",
-      "onErrorContainer": "#410002",
-      "outline": "#757780",
-      "outlineVariant": "#c5c6d0"
-    }
-  },
-  {
     "id": "vienna",
     "label": "维也纳",
     "dark": {
@@ -173,6 +118,62 @@ export const APP_THEMES: readonly AppThemeDefinition[] = [
       "onErrorContainer": "#410e0b",
       "outline": "#79766d",
       "outlineVariant": "#cbc3b3"
+    }
+  },
+  {
+    "id": "default",
+    "label": "经典蓝",
+    "dark": {
+      "background": "#1b1b1f",
+      "surface": "#1b1b1f",
+      "surfaceContainerLowest": "#1a181d",
+      "surfaceContainerLow": "#1e1c22",
+      "surfaceContainer": "#211f26",
+      "surfaceContainerHigh": "#292730",
+      "surfaceContainerHighest": "#302e38",
+      "onSurface": "#e3e2e6",
+      "onSurfaceVariant": "#c5c6d0",
+      "primary": "#b0c6ff",
+      "onPrimary": "#002d6e",
+      "primaryContainer": "#00429b",
+      "onPrimaryContainer": "#d9e2ff",
+      "secondary": "#b0c6ff",
+      "onSecondary": "#002d6e",
+      "secondaryContainer": "#00429b",
+      "onSecondaryContainer": "#d9e2ff",
+      "tertiary": "#7adc77",
+      "onTertiary": "#003909",
+      "error": "#ffb4ab",
+      "errorContainer": "#93000a",
+      "onErrorContainer": "#ffdad6",
+      "outline": "#8f9099",
+      "outlineVariant": "#44464f"
+    },
+    "light": {
+      "background": "#fefbff",
+      "surface": "#fefbff",
+      "surfaceContainerLowest": "#f5f1f8",
+      "surfaceContainerLow": "#f7f2fa",
+      "surfaceContainer": "#f3edf7",
+      "surfaceContainerHigh": "#fcf7ff",
+      "surfaceContainerHighest": "#fcf7ff",
+      "onSurface": "#1b1b1f",
+      "onSurfaceVariant": "#44464f",
+      "primary": "#0058ca",
+      "onPrimary": "#ffffff",
+      "primaryContainer": "#d9e2ff",
+      "onPrimaryContainer": "#001945",
+      "secondary": "#0058ca",
+      "onSecondary": "#ffffff",
+      "secondaryContainer": "#d9e2ff",
+      "onSecondaryContainer": "#001945",
+      "tertiary": "#006e1b",
+      "onTertiary": "#ffffff",
+      "error": "#ba1a1a",
+      "errorContainer": "#ffdad6",
+      "onErrorContainer": "#410002",
+      "outline": "#757780",
+      "outlineVariant": "#c5c6d0"
     }
   },
   {
@@ -911,7 +912,7 @@ const THEME_MAP = new Map<AppThemeId, AppThemeDefinition>(
 
 const DEFAULT_SETTINGS: AppearanceSettings = {
   mode: "dark",
-  appTheme: "default",
+  appTheme: "vienna",
   amoled: false,
 };
 
@@ -1011,6 +1012,27 @@ const CSS_VAR_MAP: Array<[keyof ThemeColorTokens, string]> = [
   ["outlineVariant", "--md-outline-variant"],
 ];
 
+let lastNativeAppearanceKey = "";
+
+function syncNativeWindowAppearance(
+  isDark: boolean,
+  tokens: ThemeColorTokens,
+): void {
+  if (!isTauri()) return;
+  const key = `${isDark ? "d" : "l"}|${tokens.surfaceContainer}|${tokens.onSurface}|${tokens.background}|${tokens.outlineVariant}`;
+  if (key === lastNativeAppearanceKey) return;
+  lastNativeAppearanceKey = key;
+  void invoke("set_window_appearance", {
+    isDark,
+    captionColor: tokens.surfaceContainer,
+    textColor: tokens.onSurface,
+    backgroundColor: tokens.background,
+    borderColor: tokens.outlineVariant,
+  }).catch(() => {
+    lastNativeAppearanceKey = "";
+  });
+}
+
 export function applyAppearanceToDocument(
   settings: AppearanceSettings,
   systemPrefersDark = getSystemPrefersDark(),
@@ -1024,6 +1046,7 @@ export function applyAppearanceToDocument(
     root.style.setProperty(cssVar, tokens[tokenKey]);
   }
   root.style.setProperty("--reader-bg-gray", tokens.background);
+  syncNativeWindowAppearance(isDark, tokens);
   return isDark;
 }
 

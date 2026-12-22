@@ -57,6 +57,135 @@ fn toggle_fullscreen(window: tauri::Window) -> Result<bool, String> {
     Ok(next)
 }
 
+#[cfg(target_os = "windows")]
+fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let s = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+#[cfg(target_os = "windows")]
+fn to_colorref(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: *mut core::ffi::c_void,
+        dw_attribute: u32,
+        pv_attribute: *const core::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_titlebar_colors(
+    window: &tauri::Window,
+    is_dark: bool,
+    caption_rgb: (u8, u8, u8),
+    text_rgb: (u8, u8, u8),
+    border_rgb: Option<(u8, u8, u8)>,
+) {
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_BORDER_COLOR: u32 = 34;
+    const DWMWA_CAPTION_COLOR: u32 = 35;
+    const DWMWA_TEXT_COLOR: u32 = 36;
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let raw_hwnd = hwnd.0;
+
+    let dark_val: i32 = if is_dark { 1 } else { 0 };
+    let caption_val = to_colorref(caption_rgb.0, caption_rgb.1, caption_rgb.2);
+    let text_val = to_colorref(text_rgb.0, text_rgb.1, text_rgb.2);
+
+    unsafe {
+        let hr = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark_val as *const i32).cast(),
+            core::mem::size_of::<i32>() as u32,
+        );
+        if hr != 0 {
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&dark_val as *const i32).cast(),
+                core::mem::size_of::<i32>() as u32,
+            );
+        }
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_CAPTION_COLOR,
+            (&caption_val as *const u32).cast(),
+            core::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            raw_hwnd,
+            DWMWA_TEXT_COLOR,
+            (&text_val as *const u32).cast(),
+            core::mem::size_of::<u32>() as u32,
+        );
+        if let Some((br, bg, bb)) = border_rgb {
+            let border_val = to_colorref(br, bg, bb);
+            let _ = DwmSetWindowAttribute(
+                raw_hwnd,
+                DWMWA_BORDER_COLOR,
+                (&border_val as *const u32).cast(),
+                core::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
+#[tauri::command]
+fn set_window_appearance(
+    window: tauri::Window,
+    is_dark: bool,
+    caption_color: String,
+    text_color: String,
+    background_color: Option<String>,
+    border_color: Option<String>,
+) -> Result<(), String> {
+    let target_theme = if is_dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    };
+    let _ = window.set_theme(Some(target_theme));
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(bg_rgb) = background_color.as_deref().and_then(parse_hex_rgb) {
+            let _ = window.set_background_color(Some(tauri::window::Color(
+                bg_rgb.0, bg_rgb.1, bg_rgb.2, 255,
+            )));
+        }
+        if let (Some(caption_rgb), Some(text_rgb)) =
+            (parse_hex_rgb(&caption_color), parse_hex_rgb(&text_color))
+        {
+            let border_rgb = border_color.as_deref().and_then(parse_hex_rgb);
+            apply_windows_titlebar_colors(&window, is_dark, caption_rgb, text_rgb, border_rgb);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (caption_color, text_color, background_color, border_color);
+    }
+
+    Ok(())
+}
+
 #[tauri::command]
 fn hide_to_tray(window: tauri::Window) -> Result<(), String> {
     window.hide().map_err(|e| e.to_string())
@@ -322,6 +451,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_api_info,
             toggle_fullscreen,
+            set_window_appearance,
             hide_to_tray,
             exit_app,
             install_downloaded_update,
