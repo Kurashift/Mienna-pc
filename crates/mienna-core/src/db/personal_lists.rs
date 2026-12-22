@@ -108,6 +108,300 @@ pub struct UnifiedHistoryEntry {
     pub read_at: i64,
     pub read_duration_ms: i64,
     pub is_read: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub work_history_count: Option<usize>,
+}
+
+/// PC 端本地阅读/已读变更向 `reading_ledger` 永久账本同步的事件类型。
+#[derive(Debug, Clone, Copy)]
+pub enum LocalLedgerEvent {
+    /// 真实阅读器打开（满足有效阅读/停留门槛后触发）：刷新 read_at 与历史可见性。
+    Opened { at: i64 },
+    /// 真实阅读器翻页/进度推进：刷新 read_at、has_read_activity 与历史可见性。
+    Progress { at: i64, has_read_activity: bool },
+    /// 完结已读：`from_reader = true` 表示阅读器自然看完（刷新历史时间）；
+    /// `from_reader = false` 表示列表/详情页手动标已读（绝不伪造历史时间，只推进 completed 与 state_version）。
+    Completed { at: i64, from_reader: bool },
+    /// 显式标为未读：推进 state_version 且置 completed = 0，确保同步到手机后权威撤回已读。
+    MarkedUnread { at: i64 },
+}
+
+/// 将 PC 端本地篇目的阅读活动与已读/未读状态权威写入 `reading_ledger`（source_id = 0），
+/// 保证与手机端 Mihon Vienna `history` 永久账本在 `state_version` 与 `read_at` 上完全对齐。
+pub fn sync_local_chapter_to_ledger(
+    conn: &Connection,
+    chapter_id: i64,
+    event: LocalLedgerEvent,
+) -> CoreResult<()> {
+    let row: Option<(String, String, String, String, String)> = conn
+        .query_row(
+            "SELECT c.sync_uid, c.rel_path,
+                    COALESCE(NULLIF(TRIM(c.translated_title), ''), c.original_title),
+                    w.rel_path,
+                    COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title)
+             FROM chapters c
+             JOIN works w ON w.id = c.work_id
+             WHERE c.id = ?1 AND c.deleted_at IS NULL AND w.deleted_at IS NULL",
+            [chapter_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((ch_uid, ch_rel, ch_title, work_rel, work_title)) = row else {
+        return Ok(());
+    };
+
+    let norm_ch_rel = normalize_rel_path(&ch_rel);
+    let norm_work_rel = normalize_rel_path(&work_rel);
+    if norm_ch_rel.is_empty() || norm_work_rel.is_empty() {
+        return Ok(());
+    }
+
+    let actor = load_relay_config(conn)
+        .map(|c| c.client_id)
+        .unwrap_or_else(|_| "mienna-pc".to_string());
+
+    let existing: Option<(String, i64, i64, i64, i64, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT record_key, read_at, has_read_activity, completed, state_version, hidden, visibility_updated_at, updated_at
+             FROM reading_ledger
+             WHERE source_id = 0 AND chapter_url = ?1
+             LIMIT 1",
+            [&norm_ch_rel],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    if let Some((record_key, cur_ra, cur_act, cur_comp, cur_sv, cur_hid, cur_vis, cur_upd)) =
+        existing
+    {
+        match event {
+            LocalLedgerEvent::Opened { at } => {
+                let next_ra = cur_ra.max(at);
+                let next_vis = cur_vis.max(at);
+                conn.execute(
+                    "UPDATE reading_ledger
+                     SET manga_url = ?1,
+                         manga_title = ?2,
+                         chapter_name = ?3,
+                         read_at = ?4,
+                         hidden = 0,
+                         visibility_updated_at = ?5,
+                         updated_at = ?6
+                     WHERE record_key = ?7",
+                    params![
+                        norm_work_rel,
+                        work_title,
+                        ch_title,
+                        next_ra,
+                        next_vis,
+                        cur_upd.max(at),
+                        record_key
+                    ],
+                )?;
+            }
+            LocalLedgerEvent::Progress {
+                at,
+                has_read_activity,
+            } => {
+                let next_ra = cur_ra.max(at);
+                let next_act = if cur_act != 0 || has_read_activity { 1i64 } else { 0i64 };
+                let next_vis = cur_vis.max(at);
+                conn.execute(
+                    "UPDATE reading_ledger
+                     SET manga_url = ?1,
+                         manga_title = ?2,
+                         chapter_name = ?3,
+                         read_at = ?4,
+                         has_read_activity = ?5,
+                         hidden = 0,
+                         visibility_updated_at = ?6,
+                         updated_at = ?7
+                     WHERE record_key = ?8",
+                    params![
+                        norm_work_rel,
+                        work_title,
+                        ch_title,
+                        next_ra,
+                        next_act,
+                        next_vis,
+                        cur_upd.max(at),
+                        record_key
+                    ],
+                )?;
+            }
+            LocalLedgerEvent::Completed { at, from_reader } => {
+                let bump_state = cur_comp != 1 || cur_sv == 0;
+                let next_sv = if bump_state { cur_sv + 1 } else { cur_sv };
+                let next_ra = if from_reader { cur_ra.max(at) } else { cur_ra };
+                let next_act = if from_reader || cur_act != 0 { 1i64 } else { 0i64 };
+                let next_hid = if from_reader { 0i64 } else { cur_hid };
+                let next_vis = if from_reader { cur_vis.max(at) } else { cur_vis };
+                conn.execute(
+                    "UPDATE reading_ledger
+                     SET manga_url = ?1,
+                         manga_title = ?2,
+                         chapter_name = ?3,
+                         read_at = ?4,
+                         has_read_activity = ?5,
+                         completed = 1,
+                         state_version = ?6,
+                         state_actor = CASE WHEN ?7 = 1 THEN ?8 ELSE state_actor END,
+                         hidden = ?9,
+                         visibility_updated_at = ?10,
+                         updated_at = ?11
+                     WHERE record_key = ?12",
+                    params![
+                        norm_work_rel,
+                        work_title,
+                        ch_title,
+                        next_ra,
+                        next_act,
+                        next_sv,
+                        i64::from(bump_state),
+                        actor,
+                        next_hid,
+                        next_vis,
+                        cur_upd.max(at),
+                        record_key
+                    ],
+                )?;
+            }
+            LocalLedgerEvent::MarkedUnread { at } => {
+                let bump_state = cur_comp != 0 || cur_sv == 0;
+                let next_sv = if bump_state { cur_sv + 1 } else { cur_sv };
+                conn.execute(
+                    "UPDATE reading_ledger
+                     SET manga_url = ?1,
+                         manga_title = ?2,
+                         chapter_name = ?3,
+                         completed = 0,
+                         state_version = ?4,
+                         state_actor = CASE WHEN ?5 = 1 THEN ?6 ELSE state_actor END,
+                         updated_at = ?7
+                     WHERE record_key = ?8",
+                    params![
+                        norm_work_rel,
+                        work_title,
+                        ch_title,
+                        next_sv,
+                        i64::from(bump_state),
+                        actor,
+                        cur_upd.max(at),
+                        record_key
+                    ],
+                )?;
+            }
+        }
+    } else {
+        let record_key = format!("record:{ch_uid}");
+        let existing_work_key: Option<String> = conn
+            .query_row(
+                "SELECT work_key FROM reading_ledger WHERE source_id = 0 AND manga_url = ?1 LIMIT 1",
+                [&norm_work_rel],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let work_key = existing_work_key
+            .unwrap_or_else(|| format!("work:0:{}:{}", norm_work_rel.len(), norm_work_rel));
+
+        let (read_at, has_act, completed, sv, hidden, vis_ts, upd_at) = match event {
+            LocalLedgerEvent::Opened { at } => (at, 0i64, 0i64, 0i64, 0i64, at, at),
+            LocalLedgerEvent::Progress {
+                at,
+                has_read_activity,
+            } => (at, i64::from(has_read_activity), 0i64, 0i64, 0i64, at, at),
+            LocalLedgerEvent::Completed { at, from_reader } => {
+                if from_reader {
+                    (at, 1i64, 1i64, 1i64, 0i64, at, at)
+                } else {
+                    // 纯手动标已读：绝不伪造阅读历史（read_at = 0, hidden = 1），仅记录权威完成态
+                    (0i64, 0i64, 1i64, 1i64, 1i64, 0i64, at)
+                }
+            }
+            LocalLedgerEvent::MarkedUnread { at } => (0i64, 0i64, 0i64, 1i64, 1i64, 0i64, at),
+        };
+
+        conn.execute(
+            "INSERT INTO reading_ledger (
+                record_key, work_key, source_id, manga_url, manga_title,
+                chapter_url, chapter_name, read_at, read_duration,
+                has_read_activity, completed, state_version, state_actor,
+                hidden, visibility_updated_at, updated_at
+             ) VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(record_key) DO UPDATE SET
+                manga_title = excluded.manga_title,
+                chapter_name = excluded.chapter_name,
+                read_at = MAX(reading_ledger.read_at, excluded.read_at),
+                has_read_activity = MAX(reading_ledger.has_read_activity, excluded.has_read_activity),
+                completed = excluded.completed,
+                state_version = MAX(reading_ledger.state_version, excluded.state_version),
+                state_actor = excluded.state_actor,
+                hidden = CASE WHEN excluded.read_at > 0 AND excluded.hidden = 0 THEN 0 ELSE reading_ledger.hidden END,
+                visibility_updated_at = MAX(reading_ledger.visibility_updated_at, excluded.visibility_updated_at),
+                updated_at = MAX(reading_ledger.updated_at, excluded.updated_at)",
+            params![
+                record_key,
+                work_key,
+                norm_work_rel,
+                work_title,
+                norm_ch_rel,
+                ch_title,
+                read_at,
+                has_act,
+                completed,
+                sv,
+                actor,
+                hidden,
+                vis_ts,
+                upd_at
+            ],
+        )?;
+    }
+
+    Ok(())
+}
+
+/// 批量将某部作品下所有活跃篇目的已读/未读状态同步到 `reading_ledger`。
+pub fn sync_work_chapters_read_to_ledger(
+    conn: &Connection,
+    work_id: i64,
+    is_read: bool,
+    now: i64,
+) -> CoreResult<()> {
+    let chapter_ids: Vec<i64> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM chapters WHERE work_id = ?1 AND deleted_at IS NULL",
+        )?;
+        let rows = stmt
+            .query_map([work_id], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows
+    };
+    let event = if is_read {
+        LocalLedgerEvent::Completed {
+            at: now,
+            from_reader: false,
+        }
+    } else {
+        LocalLedgerEvent::MarkedUnread { at: now }
+    };
+    for cid in chapter_ids {
+        sync_local_chapter_to_ledger(conn, cid, event)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1144,30 +1438,43 @@ pub fn list_unified_history(
     q: Option<&str>,
     limit: usize,
 ) -> CoreResult<UnifiedHistoryResponse> {
+    list_unified_history_grouped(conn, q, limit, Some("work"))
+}
+
+/// 查询统一阅读历史：
+/// - `group_by = Some("work")`（默认，严格对齐手机端 `historyView.sq`）：每部作品/作者只保留最近读过的 1 条，并附带该作品可见历史条数与跨篇总时长；
+/// - `group_by = Some("chapter")`：按篇目逐条展开，方便追溯同一作者看过的每一篇。
+pub fn list_unified_history_grouped(
+    conn: &Connection,
+    q: Option<&str>,
+    limit: usize,
+    group_by: Option<&str>,
+) -> CoreResult<UnifiedHistoryResponse> {
     let keyword = q.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.to_lowercase());
     let limit_clamped = limit.clamp(1, 500);
+    let by_work = !matches!(
+        group_by.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("chapter")
+    );
 
     // 预加载每章跨设备总阅读时长（O(N) 线性扫描 + mihon-* 累计桶 MAX 去重）
     let dur_by_chapter = load_effective_local_durations(conn)?;
 
-    // 1) 查询所有本地活跃且可见的历史记录（使用 MAX(last_opened_at, last_read_at) 彻底修复时间覆盖 Bug）
+    // 1) 查询所有本地活跃且可见的历史记录（线性扫描，不使用相关子查询，确保大库百毫秒内返回）
     let mut local_ids_stmt = conn.prepare(
         "SELECT c.id,
-                MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) AS effective_at,
-                c.rel_path
+                c.work_id,
+                MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) AS effective_at
          FROM chapters c
          JOIN works w ON w.id = c.work_id
          WHERE c.deleted_at IS NULL AND w.deleted_at IS NULL AND w.hidden_at IS NULL
            AND MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) > 0
            AND (c.history_hidden_at IS NULL
                 OR MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) > c.history_hidden_at)
-         ORDER BY effective_at DESC
-         LIMIT ?1",
+         ORDER BY effective_at DESC, c.id DESC",
     )?;
-    let local_rows: Vec<(i64, i64, String)> = local_ids_stmt
-        .query_map([(limit_clamped * 2) as i64], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?
+    let local_all_visible: Vec<(i64, i64, i64)> = local_ids_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut local_all_rels: HashSet<String> = HashSet::new();
@@ -1179,87 +1486,190 @@ pub fn list_unified_history(
     }
 
     let mut entries: Vec<UnifiedHistoryEntry> = Vec::new();
-    for (cid, eff_at, _) in local_rows {
-        let Ok(ch) = get_chapter_item(conn, cid) else {
-            continue;
-        };
-        let display_ch_title = match ch.folder_display_title.as_deref() {
-            Some(ft) if !ft.trim().is_empty() => format!("{} · {}", ft.trim(), ch.display_title),
-            _ => ch.display_title.clone(),
-        };
-        if let Some(ref kw) = keyword {
-            let hit = display_ch_title.to_lowercase().contains(kw)
-                || ch.work_title.to_lowercase().contains(kw)
-                || ch.original_title.to_lowercase().contains(kw);
-            if !hit {
-                continue;
+    if by_work {
+        // 按 work_id 聚合：因查询已按 effective_at DESC 排序，首次遇到的即该作品最新一篇
+        let mut work_order: Vec<i64> = Vec::new();
+        let mut work_best: HashMap<i64, (i64, i64, usize, i64)> = HashMap::new(); // (latest_cid, latest_at, count, total_dur)
+        for (cid, wid, eff_at) in local_all_visible {
+            let dur = dur_by_chapter.get(&cid).copied().unwrap_or(0);
+            match work_best.get_mut(&wid) {
+                Some(agg) => {
+                    agg.2 += 1;
+                    agg.3 += dur;
+                }
+                None => {
+                    work_order.push(wid);
+                    work_best.insert(wid, (cid, eff_at, 1, dur));
+                }
             }
         }
-        let dur = dur_by_chapter.get(&cid).copied().unwrap_or(0);
-        entries.push(UnifiedHistoryEntry {
-            entry_key: format!("local:{cid}"),
-            source_kind: "local".to_string(),
-            work_title: ch.work_title.clone(),
-            chapter_title: display_ch_title,
-            source_id: 0,
-            read_at: eff_at,
-            read_duration_ms: dur,
-            is_read: ch.is_read,
-            chapter: Some(ch),
-            record_key: None,
-        });
+        for wid in work_order {
+            if entries.len() >= limit_clamped * 2 && keyword.is_none() {
+                break;
+            }
+            let Some(&(cid, eff_at, cnt, total_dur)) = work_best.get(&wid) else {
+                continue;
+            };
+            let Ok(ch) = get_chapter_item(conn, cid) else {
+                continue;
+            };
+            let display_ch_title = match ch.folder_display_title.as_deref() {
+                Some(ft) if !ft.trim().is_empty() => format!("{} · {}", ft.trim(), ch.display_title),
+                _ => ch.display_title.clone(),
+            };
+            if let Some(ref kw) = keyword {
+                let hit = display_ch_title.to_lowercase().contains(kw)
+                    || ch.work_title.to_lowercase().contains(kw)
+                    || ch.original_title.to_lowercase().contains(kw);
+                if !hit {
+                    continue;
+                }
+            }
+            entries.push(UnifiedHistoryEntry {
+                entry_key: format!("local-work:{wid}"),
+                source_kind: "local".to_string(),
+                work_title: ch.work_title.clone(),
+                chapter_title: display_ch_title,
+                source_id: 0,
+                read_at: eff_at,
+                read_duration_ms: total_dur,
+                is_read: ch.is_read,
+                work_id: Some(wid),
+                work_history_count: Some(cnt),
+                chapter: Some(ch),
+                record_key: None,
+            });
+        }
+    } else {
+        for (cid, wid, eff_at) in local_all_visible {
+            if entries.len() >= limit_clamped * 2 && keyword.is_none() {
+                break;
+            }
+            let Ok(ch) = get_chapter_item(conn, cid) else {
+                continue;
+            };
+            let display_ch_title = match ch.folder_display_title.as_deref() {
+                Some(ft) if !ft.trim().is_empty() => format!("{} · {}", ft.trim(), ch.display_title),
+                _ => ch.display_title.clone(),
+            };
+            if let Some(ref kw) = keyword {
+                let hit = display_ch_title.to_lowercase().contains(kw)
+                    || ch.work_title.to_lowercase().contains(kw)
+                    || ch.original_title.to_lowercase().contains(kw);
+                if !hit {
+                    continue;
+                }
+            }
+            let dur = dur_by_chapter.get(&cid).copied().unwrap_or(0);
+            entries.push(UnifiedHistoryEntry {
+                entry_key: format!("local:{cid}"),
+                source_kind: "local".to_string(),
+                work_title: ch.work_title.clone(),
+                chapter_title: display_ch_title,
+                source_id: 0,
+                read_at: eff_at,
+                read_duration_ms: dur,
+                is_read: ch.is_read,
+                work_id: Some(wid),
+                work_history_count: None,
+                chapter: Some(ch),
+                record_key: None,
+            });
+        }
     }
 
     // 2) 融合永久账本中「仅在手机/线上源存在」且未隐藏的历史记录
     let mut ledger_stmt = conn.prepare(
-        "SELECT record_key, source_id, manga_title, chapter_url, chapter_name,
+        "SELECT record_key, work_key, source_id, manga_title, chapter_url, chapter_name,
                 read_at, read_duration, completed
          FROM reading_ledger
          WHERE hidden = 0 AND read_at > 0
-         ORDER BY read_at DESC
-         LIMIT ?1",
+         ORDER BY read_at DESC",
     )?;
     let ledger_rows = ledger_stmt
-        .query_map([(limit_clamped * 2) as i64], |r| {
+        .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
+                r.get::<_, String>(5)?,
                 r.get::<_, i64>(6)?,
-                r.get::<_, i64>(7)? != 0,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)? != 0,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    for (rec_key, source_id, manga_title, chapter_url, chapter_name, read_at, dur, completed) in
-        ledger_rows
-    {
-        if source_id == 0 && local_all_rels.contains(&normalize_rel_path(&chapter_url)) {
-            // 本机已经有此本地篇目，走上面的本机卡片（避免同一篇目出现两条）
-            continue;
-        }
-        if let Some(ref kw) = keyword {
-            let hit = manga_title.to_lowercase().contains(kw)
-                || chapter_name.to_lowercase().contains(kw);
-            if !hit {
+    if by_work {
+        let mut seen_work_keys: HashMap<String, usize> = HashMap::new();
+        for (rec_key, work_key, source_id, manga_title, chapter_url, chapter_name, read_at, dur, completed) in
+            ledger_rows
+        {
+            if source_id == 0 && local_all_rels.contains(&normalize_rel_path(&chapter_url)) {
                 continue;
             }
+            if let Some(&idx) = seen_work_keys.get(&work_key) {
+                if let Some(existing) = entries.get_mut(idx) {
+                    existing.read_duration_ms += dur.max(0);
+                    existing.work_history_count = Some(existing.work_history_count.unwrap_or(1) + 1);
+                }
+                continue;
+            }
+            if let Some(ref kw) = keyword {
+                let hit = manga_title.to_lowercase().contains(kw)
+                    || chapter_name.to_lowercase().contains(kw);
+                if !hit {
+                    continue;
+                }
+            }
+            let idx = entries.len();
+            seen_work_keys.insert(work_key, idx);
+            entries.push(UnifiedHistoryEntry {
+                entry_key: format!("ledger:{rec_key}"),
+                source_kind: "remote_ledger".to_string(),
+                chapter: None,
+                record_key: Some(rec_key),
+                work_title: manga_title,
+                chapter_title: chapter_name,
+                source_id,
+                read_at,
+                read_duration_ms: dur.max(0),
+                is_read: completed,
+                work_id: None,
+                work_history_count: Some(1),
+            });
         }
-        entries.push(UnifiedHistoryEntry {
-            entry_key: format!("ledger:{rec_key}"),
-            source_kind: "remote_ledger".to_string(),
-            chapter: None,
-            record_key: Some(rec_key),
-            work_title: manga_title,
-            chapter_title: chapter_name,
-            source_id,
-            read_at,
-            read_duration_ms: dur.max(0),
-            is_read: completed,
-        });
+    } else {
+        for (rec_key, _work_key, source_id, manga_title, chapter_url, chapter_name, read_at, dur, completed) in
+            ledger_rows
+        {
+            if source_id == 0 && local_all_rels.contains(&normalize_rel_path(&chapter_url)) {
+                continue;
+            }
+            if let Some(ref kw) = keyword {
+                let hit = manga_title.to_lowercase().contains(kw)
+                    || chapter_name.to_lowercase().contains(kw);
+                if !hit {
+                    continue;
+                }
+            }
+            entries.push(UnifiedHistoryEntry {
+                entry_key: format!("ledger:{rec_key}"),
+                source_kind: "remote_ledger".to_string(),
+                chapter: None,
+                record_key: Some(rec_key),
+                work_title: manga_title,
+                chapter_title: chapter_name,
+                source_id,
+                read_at,
+                read_duration_ms: dur.max(0),
+                is_read: completed,
+                work_id: None,
+                work_history_count: None,
+            });
+        }
     }
 
     entries.sort_by_key(|a| std::cmp::Reverse(a.read_at));
@@ -1277,24 +1687,59 @@ pub fn hide_history_entries(
     chapter_ids: &[i64],
     ledger_keys: &[String],
 ) -> CoreResult<usize> {
+    let (count, _) = hide_history_entries_extended(conn, chapter_ids, &[], ledger_keys)?;
+    Ok(count)
+}
+
+/// 隐藏指定篇目、作品下全部可见历史或远端账本记录，返回 `(隐藏条数, 实际被隐藏的本地 chapter_ids)` 以支持精确撤销。
+pub fn hide_history_entries_extended(
+    conn: &mut Connection,
+    chapter_ids: &[i64],
+    work_ids: &[i64],
+    ledger_keys: &[String],
+) -> CoreResult<(usize, Vec<i64>)> {
     let now = now_unix_ms();
     let tx = conn.transaction()?;
     let mut count = 0usize;
+    let mut all_cids: Vec<i64> = chapter_ids.to_vec();
 
-    for &cid in chapter_ids {
+    if !work_ids.is_empty() {
+        let mut seen: HashSet<i64> = all_cids.iter().copied().collect();
+        for &wid in work_ids {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM chapters
+                 WHERE work_id = ?1 AND deleted_at IS NULL
+                   AND MAX(COALESCE(last_opened_at, 0), COALESCE(last_read_at, 0)) > 0
+                   AND (history_hidden_at IS NULL
+                        OR MAX(COALESCE(last_opened_at, 0), COALESCE(last_read_at, 0)) > history_hidden_at)",
+            )?;
+            let ids: Vec<i64> = stmt
+                .query_map([wid], |r| r.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for cid in ids {
+                if seen.insert(cid) {
+                    all_cids.push(cid);
+                }
+            }
+        }
+    }
+
+    let mut hidden_cids: Vec<i64> = Vec::new();
+    for cid in all_cids {
         let rel: Option<String> = tx
             .query_row("SELECT rel_path FROM chapters WHERE id = ?1", [cid], |r| r.get(0))
             .optional()?;
         let affected = tx.execute(
             "UPDATE chapters
-             SET history_hidden_at = ?1,
-                 history_visibility_updated_at = ?1,
+             SET history_hidden_at = MAX(?1, COALESCE(last_opened_at, 0), COALESCE(last_read_at, 0)),
+                 history_visibility_updated_at = MAX(?1, COALESCE(last_opened_at, 0), COALESCE(last_read_at, 0), history_visibility_updated_at),
                  updated_at = MAX(updated_at, ?1)
              WHERE id = ?2",
             params![now, cid],
         )?;
         if affected > 0 {
             count += 1;
+            hidden_cids.push(cid);
             if let Some(r) = rel {
                 let norm = normalize_rel_path(&r);
                 tx.execute(
@@ -1318,7 +1763,7 @@ pub fn hide_history_entries(
     }
 
     tx.commit()?;
-    Ok(count)
+    Ok((count, hidden_cids))
 }
 
 /// 撤销历史移除：将指定篇目与账本记录恢复为历史可见状态。

@@ -23,6 +23,7 @@ import {
   setChapterGoodDoujin,
   unhideHistoryEntries,
   updateChapterProgress,
+  type HistoryGroupMode,
   type ReadingOverview,
   type UnifiedHistoryEntry,
 } from "../api/client";
@@ -82,6 +83,18 @@ function dateGroupLabel(ms: number): string {
   return `${target.getFullYear()} 年 ${target.getMonth() + 1} 月 ${target.getDate()} 日`;
 }
 
+const HISTORY_GROUP_STORAGE_KEY = "mienna.history.groupBy";
+
+function loadHistoryGroupMode(): HistoryGroupMode {
+  try {
+    return localStorage.getItem(HISTORY_GROUP_STORAGE_KEY) === "chapter"
+      ? "chapter"
+      : "work";
+  } catch {
+    return "work";
+  }
+}
+
 export function HistoryView({
   onOpenReader,
   onOpenWork,
@@ -91,6 +104,9 @@ export function HistoryView({
 }: HistoryViewProps) {
   const [items, setItems] = useState<UnifiedHistoryEntry[]>([]);
   const [overview, setOverview] = useState<ReadingOverview | null>(null);
+  const [groupMode, setGroupMode] = useState<HistoryGroupMode>(
+    loadHistoryGroupMode,
+  );
   const [queryText, setQueryText] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [loading, setLoading] = useState(true);
@@ -113,19 +129,29 @@ export function HistoryView({
     return () => window.clearTimeout(timer);
   }, [queryText]);
 
+  const updateGroupMode = useCallback((next: HistoryGroupMode) => {
+    setGroupMode(next);
+    try {
+      localStorage.setItem(HISTORY_GROUP_STORAGE_KEY, next);
+    } catch {
+      // 忽略
+    }
+  }, []);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const res = await fetchUnifiedHistory({
         q: debouncedQuery || undefined,
         limit: 200,
+        groupBy: groupMode,
       });
       setItems(res.items);
       setOverview(res.overview);
     } finally {
       setLoading(false);
     }
-  }, [debouncedQuery]);
+  }, [debouncedQuery, groupMode]);
 
   useEffect(() => {
     void load();
@@ -146,15 +172,33 @@ export function HistoryView({
   }, [items]);
 
   const handleHideEntry = async (entry: UnifiedHistoryEntry) => {
-    const payload = {
-      chapter_ids: entry.chapter ? [entry.chapter.id] : [],
-      ledger_keys: entry.record_key ? [entry.record_key] : [],
-    };
+    const hideWorkAll =
+      groupMode === "work" && entry.chapter && entry.work_id !== undefined;
+    const payload = hideWorkAll
+      ? {
+          work_ids: [entry.work_id!],
+          ledger_keys: entry.record_key ? [entry.record_key] : [],
+        }
+      : {
+          chapter_ids: entry.chapter ? [entry.chapter.id] : [],
+          ledger_keys: entry.record_key ? [entry.record_key] : [],
+        };
     try {
-      await hideHistoryEntries(payload);
+      const res = await hideHistoryEntries(payload);
       void load();
-      onShowUndo("已移除 1 条阅读历史", async () => {
-        await unhideHistoryEntries(payload);
+      const hiddenCount = res.hidden || 1;
+      const undoChapterIds =
+        res.chapter_ids && res.chapter_ids.length > 0
+          ? res.chapter_ids
+          : entry.chapter
+            ? [entry.chapter.id]
+            : [];
+      const undoLedgerKeys = entry.record_key ? [entry.record_key] : [];
+      onShowUndo(`已移除 ${hiddenCount} 条阅读历史`, async () => {
+        await unhideHistoryEntries({
+          chapter_ids: undoChapterIds,
+          ledger_keys: undoLedgerKeys,
+        });
       });
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "移除历史失败");
@@ -296,6 +340,34 @@ export function HistoryView({
         </div>
 
         <div className="flex items-center gap-2">
+          <div
+            className="flex h-8 items-center rounded-full bg-surface-container-high p-0.5 text-[11px]"
+            title="切换历史聚合方式（默认按作品对齐手机端）"
+          >
+            <button
+              type="button"
+              onClick={() => updateGroupMode("work")}
+              className={`h-7 cursor-pointer rounded-full px-2.5 font-medium transition-colors ${
+                groupMode === "work"
+                  ? "bg-secondary-container text-on-secondary-container"
+                  : "text-on-surface-variant hover:text-on-surface"
+              }`}
+            >
+              按作品
+            </button>
+            <button
+              type="button"
+              onClick={() => updateGroupMode("chapter")}
+              className={`h-7 cursor-pointer rounded-full px-2.5 font-medium transition-colors ${
+                groupMode === "chapter"
+                  ? "bg-secondary-container text-on-secondary-container"
+                  : "text-on-surface-variant hover:text-on-surface"
+              }`}
+            >
+              按篇目
+            </button>
+          </div>
+
           <div className="relative w-56 max-w-full">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
             <input
@@ -443,6 +515,13 @@ export function HistoryView({
                                 {formatDuration(entry.read_duration_ms)}
                               </span>
                             )}
+                            {groupMode === "work" &&
+                              entry.work_history_count !== undefined &&
+                              entry.work_history_count > 1 && (
+                                <span className="rounded bg-surface-container-highest px-1.5 py-0.5 text-[10px] text-on-surface-variant">
+                                  共读 {entry.work_history_count} 篇
+                                </span>
+                              )}
                           </div>
 
                           {prog && prog.percent > 0 && (

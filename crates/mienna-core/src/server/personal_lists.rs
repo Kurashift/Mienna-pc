@@ -69,12 +69,15 @@ pub struct MoveItemsRequest {
 pub struct SearchLimitQuery {
     pub q: Option<String>,
     pub limit: Option<usize>,
+    pub group_by: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 pub struct HideHistoryRequest {
     #[serde(default)]
     pub chapter_ids: Vec<i64>,
+    #[serde(default)]
+    pub work_ids: Vec<i64>,
     #[serde(default)]
     pub ledger_keys: Vec<String>,
 }
@@ -341,7 +344,12 @@ pub async fn list_unified_history_handler(
     let limit = query.limit.unwrap_or(200);
     let resp = tokio::task::spawn_blocking(move || {
         let conn = db.get_conn()?;
-        personal_lists::list_unified_history(&conn, query.q.as_deref(), limit)
+        personal_lists::list_unified_history_grouped(
+            &conn,
+            query.q.as_deref(),
+            limit,
+            query.group_by.as_deref(),
+        )
     })
     .await??;
     Ok(Json(resp))
@@ -364,12 +372,20 @@ pub async fn hide_history_handler(
     Json(req): Json<HideHistoryRequest>,
 ) -> CoreResult<Json<serde_json::Value>> {
     let db = state.db.clone();
-    let hidden = tokio::task::spawn_blocking(move || {
+    let (hidden, hidden_chapter_ids) = tokio::task::spawn_blocking(move || {
         let mut conn = db.get_conn()?;
-        personal_lists::hide_history_entries(&mut conn, &req.chapter_ids, &req.ledger_keys)
+        personal_lists::hide_history_entries_extended(
+            &mut conn,
+            &req.chapter_ids,
+            &req.work_ids,
+            &req.ledger_keys,
+        )
     })
     .await??;
-    Ok(Json(serde_json::json!({ "hidden": hidden })))
+    Ok(Json(serde_json::json!({
+        "hidden": hidden,
+        "chapter_ids": hidden_chapter_ids
+    })))
 }
 
 pub async fn unhide_history_handler(

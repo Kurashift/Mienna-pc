@@ -365,6 +365,7 @@ pub fn build_local_envelope(
                 content_hash: c.content_hash,
                 rel_path: Some(c.rel_path),
                 translated_title: c.translated_title,
+                page_count: Some(c.page_count),
                 read_page: Some(c.read_page),
                 is_read: Some(c.is_read),
                 bookmark: Some(c.bookmark),

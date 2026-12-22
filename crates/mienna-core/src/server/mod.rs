@@ -926,7 +926,9 @@ mod tests {
         assert_eq!(prog_json["is_read"], true);
         assert!(prog_json["marked_read_at"].is_i64());
 
+        // 全部已读后，默认 All 筛选随机绝不再把已读本混入，返回 404 提示已读完
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -937,10 +939,25 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+
+        // 显式切至 Finished 筛选随机，才可抽中已读本回顾
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/random/pick")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"status":"finished"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let rand_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(rand_json["chapter_id"], chapter_id);
+        assert_eq!(rand_json["is_read"], true);
     }
 
     #[tokio::test]

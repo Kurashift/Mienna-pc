@@ -55,6 +55,7 @@ import {
   ReaderView,
   type RandomHistoryEntry,
 } from "./components/ReaderView";
+import type { ChapterEntryDirection } from "./reader/readingSession";
 import {
   SettingsView,
   type SettingsNavigationTarget,
@@ -69,6 +70,7 @@ interface ReaderSession {
   chapterId: number;
   workId?: number;
   initialPage?: number;
+  entryDirection?: ChapterEntryDirection;
   randomScope: RandomPickRequest;
   /** 退出阅读器时是否落回当前作品详情页（从详情页进入、点随机进入、或阅读中触发过随机跳转均为 true） */
   returnToWorkDetail: boolean;
@@ -791,6 +793,7 @@ export function App() {
         chapterId,
         workId: randomScope?.anchor_work_id,
         initialPage,
+        entryDirection: "direct",
         randomScope: mergedScope,
         returnToWorkDetail: selectedWork !== null,
       });
@@ -799,11 +802,16 @@ export function App() {
   );
 
   const handleSelectChapterInReader = useCallback(
-    (chapterId: number, initialPage?: number) => {
+    (
+      chapterId: number,
+      initialPage?: number,
+      entryDirection: ChapterEntryDirection = "direct",
+    ) => {
       setReaderSession((prev) => ({
         chapterId,
         workId: prev?.workId,
         initialPage,
+        entryDirection,
         randomScope: prev?.randomScope ?? buildActiveShelfRandomScope(),
         returnToWorkDetail: prev?.returnToWorkDetail ?? false,
       }));
@@ -817,7 +825,7 @@ export function App() {
         const picked = await pickRandomChapter(scope);
         setRandomStack([]);
         rememberVisitedWork(picked.work_id);
-        // 即便单次抽取来自详情页「本合集随机」（pool: in_work），进入阅读器后的后续普通随机仍跨作者遵循当前书架筛选 + 锚点分类
+        // 锁定进入阅读器时的藏库筛选上下文作为阅读器内随机对象池（对齐手机端 LocalReadingFilter）
         const readerScope: RandomPickRequest =
           scope.pool === "good_doujin"
             ? {
@@ -834,7 +842,9 @@ export function App() {
         setReaderSession({
           chapterId: picked.chapter_id,
           workId: picked.work_id,
-          initialPage: picked.read_page,
+          // 不强塞 picked.read_page，交由 ReaderView 统一通过 resolveResumePageIndex 决定（未读直达中途页，已读从第 1 页重看）
+          initialPage: undefined,
+          entryDirection: "direct",
           randomScope: readerScope,
           returnToWorkDetail: true,
         });
@@ -855,7 +865,9 @@ export function App() {
       currentChapterId: number,
       currentPage: number,
     ) => {
-      const baseScope = buildActiveShelfRandomScope(currentWorkId);
+      // 保留进入阅读器时锁定的随机对象池（对齐手机端逻辑），仅动态刷新锚点作品与排除项
+      const lockedScope =
+        readerSession?.randomScope ?? buildActiveShelfRandomScope(currentWorkId);
       const requestScope: RandomPickRequest =
         pool === "in_work"
           ? {
@@ -866,12 +878,12 @@ export function App() {
           : pool === "good_doujin"
             ? {
                 pool: "good_doujin",
-                root_id: shelfFilter.selectedRootId,
+                root_id: lockedScope.root_id ?? shelfFilter.selectedRootId,
                 exclude_work_id: currentWorkId,
                 exclude_chapter_id: currentChapterId,
               }
             : {
-                ...baseScope,
+                ...lockedScope,
                 pool: "filtered",
                 work_id: undefined,
                 anchor_work_id: currentWorkId,
@@ -893,8 +905,12 @@ export function App() {
         setReaderSession({
           chapterId: picked.chapter_id,
           workId: picked.work_id,
-          initialPage: picked.read_page,
-          randomScope: buildActiveShelfRandomScope(picked.work_id),
+          initialPage: undefined,
+          entryDirection: "direct",
+          randomScope: {
+            ...lockedScope,
+            anchor_work_id: picked.work_id,
+          },
           returnToWorkDetail: true,
         });
         if (picked.cooldown_reset) {
@@ -917,6 +933,7 @@ export function App() {
       }
     },
     [
+      readerSession,
       buildActiveShelfRandomScope,
       rememberVisitedWork,
       shelfFilter.selectedRootId,
@@ -933,6 +950,7 @@ export function App() {
         chapterId: last.chapterId,
         workId: last.workId,
         initialPage: last.pageIndex,
+        entryDirection: "direct",
         randomScope: curr?.randomScope ?? buildActiveShelfRandomScope(),
         returnToWorkDetail: curr?.returnToWorkDetail ?? true,
       }));
@@ -1170,6 +1188,7 @@ export function App() {
         <ReaderView
           chapterId={readerSession.chapterId}
           initialPage={readerSession.initialPage}
+          entryDirection={readerSession.entryDirection ?? "direct"}
           canStepBackRandom={randomStack.length > 0}
           pendingDeletedEntryNames={
             pageDeletion.batch &&

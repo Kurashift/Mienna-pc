@@ -476,6 +476,7 @@ pub struct RandomPickResponse {
     pub chapter_title: String,
     pub read_page: i64,
     pub page_count: i64,
+    pub is_read: bool,
     pub cooldown_reset: bool,
     pub candidate_works: usize,
 }
@@ -2589,12 +2590,12 @@ pub fn batch_update_works(
             let is_read = req.is_read.unwrap_or(true);
             for wid in unique_ids {
                 let n = if is_read {
+                    // 手动标已读绝不伪造 last_read_at / last_opened_at，防止未读本冲入双端历史顶部
                     tx.execute(
                         "UPDATE chapters
                          SET is_read = 1,
                              read_page = CASE WHEN page_count > 0 THEN page_count - 1 ELSE read_page END,
                              marked_read_at = COALESCE(marked_read_at, ?1),
-                             last_read_at = COALESCE(last_read_at, ?1),
                              updated_at = ?1
                          WHERE work_id = ?2 AND deleted_at IS NULL",
                         params![now, wid],
@@ -2612,6 +2613,9 @@ pub fn batch_update_works(
                     )?
                 };
                 if n > 0 {
+                    crate::db::personal_lists::sync_work_chapters_read_to_ledger(
+                        &tx, wid, is_read, now,
+                    )?;
                     affected += 1;
                 }
             }
@@ -2744,12 +2748,12 @@ pub fn batch_update_chapters(
             let is_read = req.is_read.unwrap_or(true);
             for cid in unique_ids {
                 let n = if is_read {
+                    // 手动批量标已读绝不伪造阅读历史时间
                     tx.execute(
                         "UPDATE chapters
                          SET is_read = 1,
                              read_page = CASE WHEN page_count > 0 THEN page_count - 1 ELSE read_page END,
                              marked_read_at = COALESCE(marked_read_at, ?1),
-                             last_read_at = COALESCE(last_read_at, ?1),
                              updated_at = ?1
                          WHERE id = ?2 AND deleted_at IS NULL",
                         params![now, cid],
@@ -2766,6 +2770,17 @@ pub fn batch_update_chapters(
                         params![now, cid],
                     )?
                 };
+                if n > 0 {
+                    let event = if is_read {
+                        crate::db::personal_lists::LocalLedgerEvent::Completed {
+                            at: now,
+                            from_reader: false,
+                        }
+                    } else {
+                        crate::db::personal_lists::LocalLedgerEvent::MarkedUnread { at: now }
+                    };
+                    crate::db::personal_lists::sync_local_chapter_to_ledger(&tx, cid, event)?;
+                }
                 affected += n;
             }
         }
@@ -2888,6 +2903,15 @@ pub fn restore_chapters_snapshot(
                     item.chapter_id
                 ],
             )?;
+            let ledger_ev = if is_read_int != 0 {
+                crate::db::personal_lists::LocalLedgerEvent::Completed {
+                    at: now,
+                    from_reader: false,
+                }
+            } else {
+                crate::db::personal_lists::LocalLedgerEvent::MarkedUnread { at: now }
+            };
+            crate::db::personal_lists::sync_local_chapter_to_ledger(&tx, item.chapter_id, ledger_ev)?;
             touched = true;
         }
 
@@ -3411,7 +3435,7 @@ pub fn save_page_meta_cache(
     Ok(())
 }
 
-/// 记录篇目被阅读器打开（刷新 `last_opened_at` 并解除历史隐藏，推进 `updated_at` 供双端同步，绝不误改 `is_read` / `read_page` / `在看`）。
+/// 记录篇目被阅读器真实打开（刷新 `last_opened_at` 并解除历史隐藏，同步推进 `reading_ledger`，绝不误改 `is_read` / `read_page` / `在看`）。
 pub fn touch_chapter_opened(conn: &Connection, chapter_id: i64) -> CoreResult<ChapterItem> {
     let now = now_unix_ms();
     let affected = conn.execute(
@@ -3426,14 +3450,21 @@ pub fn touch_chapter_opened(conn: &Connection, chapter_id: i64) -> CoreResult<Ch
     if affected == 0 {
         return Err(CoreError::NotFound(format!("未找到篇目 id={chapter_id}")));
     }
+    let _ = crate::db::personal_lists::sync_local_chapter_to_ledger(
+        conn,
+        chapter_id,
+        crate::db::personal_lists::LocalLedgerEvent::Opened { at: now },
+    );
     get_chapter_item(conn, chapter_id)
 }
 
-/// 严格对齐 Mihon Vienna 的阅读进度与完结口径：
+/// 严格对齐 Mihon Vienna 的阅读进度、完结与历史口径：
 /// - 后端绝不擅自因为 `read_page + 1 >= page_count` 就自动置 `is_read = 1`；
-/// - 仅当调用方显式声明 `completed == Some(true)` 或手动 `is_read == Some(true)` 时才完结并锁定 `marked_read_at`；
-/// - 已读篇目复读时保留原 `marked_read_at`，同时刷新 `last_read_at` 与 `last_opened_at` 以便历史置顶并同步至手机；
-/// - 未读篇目仅在 `is_read == 1 || read_page >= 2` 时刷新 `last_read_at`（刚打开第 1~2 页不误进「在看」）；
+/// - 区分「阅读器自然看完 (`completed == Some(true)`)」与「手动标已读 (`is_read == Some(true)` 且 `completed != Some(true)`)」：
+///   - 自然看完：置已读、锁 `marked_read_at`，同时刷新 `last_read_at` / `last_opened_at` 进历史；
+///   - 手动标已读：置已读、锁 `marked_read_at`，**绝不伪造 `last_read_at` / `last_opened_at`**，不污染双端阅读历史；
+/// - 已读篇目复读时保持 `read_page = page_count - 1` 与原 `marked_read_at` 不退步，仅刷新 `last_read_at` / `last_opened_at`；
+/// - 每次状态变更同步写入 `reading_ledger`（含权威 `state_version`），确保 PC 标已读/撤回未读上传给手机后正确生效；
 /// - 若携带 `session_duration_ms`，自动累加至本机 `reading_duration_buckets`。
 pub fn update_chapter_progress(
     conn: &Connection,
@@ -3480,9 +3511,15 @@ pub fn update_chapter_progress(
                 params![clamped_page, now, chapter_id],
             )?;
         }
+        let _ = crate::db::personal_lists::sync_local_chapter_to_ledger(
+            conn,
+            chapter_id,
+            crate::db::personal_lists::LocalLedgerEvent::MarkedUnread { at: now },
+        );
     } else {
-        let should_complete = is_read == Some(true) || completed == Some(true);
-        if should_complete {
+        let from_reader_complete = completed == Some(true);
+        let manual_mark_read = is_read == Some(true) && !from_reader_complete;
+        if from_reader_complete {
             let final_page = if page_count > 0 { page_count - 1 } else { clamped_page };
             conn.execute(
                 "UPDATE chapters
@@ -3497,8 +3534,36 @@ pub fn update_chapter_progress(
                  WHERE id = ?3",
                 params![final_page, now, chapter_id],
             )?;
+            let _ = crate::db::personal_lists::sync_local_chapter_to_ledger(
+                conn,
+                chapter_id,
+                crate::db::personal_lists::LocalLedgerEvent::Completed {
+                    at: now,
+                    from_reader: true,
+                },
+            );
+        } else if manual_mark_read {
+            let final_page = if page_count > 0 { page_count - 1 } else { clamped_page };
+            conn.execute(
+                "UPDATE chapters
+                 SET read_page = ?1,
+                     is_read = 1,
+                     marked_read_at = COALESCE(marked_read_at, ?2),
+                     updated_at = ?2
+                 WHERE id = ?3",
+                params![final_page, now, chapter_id],
+            )?;
+            let _ = crate::db::personal_lists::sync_local_chapter_to_ledger(
+                conn,
+                chapter_id,
+                crate::db::personal_lists::LocalLedgerEvent::Completed {
+                    at: now,
+                    from_reader: false,
+                },
+            );
         } else if current_is_read {
-            // 已读篇目复读：保留原 marked_read_at 与 is_read = 1，同时刷新 last_read_at 与 last_opened_at 同步重看历史
+            // 已读篇目复读：保持 read_page 处于末页且保留原 marked_read_at，不把已读进度倒退，同时刷新历史时间
+            let keep_final_page = if page_count > 0 { page_count - 1 } else { clamped_page };
             conn.execute(
                 "UPDATE chapters
                  SET read_page = ?1,
@@ -3508,8 +3573,16 @@ pub fn update_chapter_progress(
                      history_visibility_updated_at = MAX(history_visibility_updated_at, ?2),
                      updated_at = ?2
                  WHERE id = ?3",
-                params![clamped_page, now, chapter_id],
+                params![keep_final_page, now, chapter_id],
             )?;
+            let _ = crate::db::personal_lists::sync_local_chapter_to_ledger(
+                conn,
+                chapter_id,
+                crate::db::personal_lists::LocalLedgerEvent::Progress {
+                    at: now,
+                    has_read_activity: true,
+                },
+            );
         } else {
             // 未读篇目正常翻页：始终刷新 last_opened_at，仅读过第 2 页（read_page >= 2）才写 last_read_at
             let update_last_read = clamped_page >= 2;
@@ -3537,6 +3610,14 @@ pub fn update_chapter_progress(
                     params![clamped_page, now, chapter_id],
                 )?;
             }
+            let _ = crate::db::personal_lists::sync_local_chapter_to_ledger(
+                conn,
+                chapter_id,
+                crate::db::personal_lists::LocalLedgerEvent::Progress {
+                    at: now,
+                    has_read_activity: update_last_read,
+                },
+            );
         }
     }
 
@@ -3549,7 +3630,7 @@ pub fn update_chapter_progress(
     get_chapter_item(conn, chapter_id)
 }
 
-/// 一键将整部作品的所有活跃篇目标为已读或未读。
+/// 一键将整部作品的所有活跃篇目标为已读或未读（绝不伪造阅读历史时间，并同步维护 reading_ledger）。
 pub fn set_work_chapters_read(
     conn: &Connection,
     work_id: i64,
@@ -3573,7 +3654,6 @@ pub fn set_work_chapters_read(
              SET is_read = 1,
                  read_page = CASE WHEN page_count > 0 THEN page_count - 1 ELSE read_page END,
                  marked_read_at = COALESCE(marked_read_at, ?1),
-                 last_read_at = COALESCE(last_read_at, ?1),
                  updated_at = ?1
              WHERE work_id = ?2 AND deleted_at IS NULL",
             params![now, work_id],
@@ -3590,6 +3670,7 @@ pub fn set_work_chapters_read(
             params![now, work_id],
         )?;
     }
+    let _ = crate::db::personal_lists::sync_work_chapters_read_to_ledger(conn, work_id, is_read, now);
     get_work_detail(conn, work_id)
 }
 
@@ -4120,6 +4201,7 @@ struct RandomCandidate {
     read_page: i64,
     page_count: i64,
     is_read: bool,
+    #[allow(dead_code)]
     is_good_doujin: bool,
 }
 
@@ -4474,14 +4556,27 @@ pub fn pick_random_chapter(
             chapter_title: picked.chapter_title,
             read_page: picked.read_page,
             page_count: picked.page_count,
+            is_read: picked.is_read,
             cooldown_reset: false,
             candidate_works: 1,
         });
     }
 
-    // 3) 按作品分组：
-    // - 普通随机已在 query_filtered_candidates 严格按 Mihon readingRandomPoolCandidates 过滤；
-    // - 好本子随机：按作品优先抽未读篇目，若该作者全部读完则兜底抽该作者红心篇目。
+    // 3) 过滤与按作品分组：
+    // - 珍藏随机：严格对齐手机端 `goodDoujinRandomPoolCandidates`，仅抽红心作者名下的未读篇目（绝不兜底塞已读）；
+    // - 普通随机（status = All）：优先只从未读篇目抽取，避免藏库默认「全部」下频频随到已读本（如需回顾可切至「看完」筛选）；
+    // - 普通随机（Remaining / InProgress / Finished）：已在 SQL 严格按状态过滤。
+    if effective_pool == RandomPoolKind::Filtered && req.status == ReadStatusFilter::All {
+        let unread_candidates: Vec<RandomCandidate> =
+            candidates.iter().filter(|c| !c.is_read).cloned().collect();
+        if unread_candidates.is_empty() {
+            return Err(CoreError::NotFound(
+                "当前筛选池内的作品已全部读完（可切至「看完」筛选回顾）".to_string(),
+            ));
+        }
+        candidates = unread_candidates;
+    }
+
     let mut by_work: HashMap<i64, Vec<RandomCandidate>> = HashMap::new();
     for item in candidates {
         by_work.entry(item.work_id).or_default().push(item);
@@ -4493,19 +4588,12 @@ pub fn pick_random_chapter(
                 *chs = unread;
                 true
             } else {
-                let hearted: Vec<RandomCandidate> =
-                    chs.iter().filter(|c| c.is_good_doujin).cloned().collect();
-                if !hearted.is_empty() {
-                    *chs = hearted;
-                    true
-                } else {
-                    false
-                }
+                false
             }
         });
         if by_work.is_empty() {
             return Err(CoreError::NotFound(
-                "珍藏池内没有可抽取的其他篇目".to_string(),
+                "珍藏作者的篇目已全部读完".to_string(),
             ));
         }
     }
@@ -4617,7 +4705,18 @@ pub fn pick_random_chapter(
         .and_then(|chs| pick_fair_candidate_in_work(chs, &mut rng))
         .ok_or_else(|| CoreError::NotFound("没有可抽取的候选篇目".to_string()))?;
 
-    // 7) 作品级 UPSERT 写入冷却池并维持最新 50 部上限
+    // 7) 对齐手机端 `rememberSkippedManga`：先冷却刚跳出的当前作品，再冷却新抽中的作品并维持最新 50 部上限
+    if let Some(departed_wid) = req.exclude_work_id {
+        if departed_wid > 0 && departed_wid != picked.work_id {
+            let departed_cid = req.exclude_chapter_id.unwrap_or(picked.chapter_id);
+            let _ = conn.execute(
+                "INSERT INTO random_cooldown (work_id, chapter_id, picked_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(work_id) DO UPDATE SET chapter_id = excluded.chapter_id, picked_at = MAX(picked_at, excluded.picked_at)",
+                params![departed_wid, departed_cid, now.saturating_sub(1)],
+            );
+        }
+    }
     conn.execute(
         "INSERT INTO random_cooldown (work_id, chapter_id, picked_at)
          VALUES (?1, ?2, ?3)
@@ -4640,6 +4739,7 @@ pub fn pick_random_chapter(
         chapter_title: picked.chapter_title,
         read_page: picked.read_page,
         page_count: picked.page_count,
+        is_read: picked.is_read,
         cooldown_reset,
         candidate_works,
     })
@@ -4795,9 +4895,9 @@ mod tests {
         set_chapter_good_doujin(&conn, chapter_ids[0], true).unwrap();
         set_chapter_good_doujin(&conn, chapter_ids[1], true).unwrap();
 
-        // 先在普通池抽中 Book3 / Book4（塞入冷却）
+        // 普通池在默认 all 下优先只抽未读（Book1 / Book2 / Book3，排除已读 Book4），前 2 次不触发冷却重置
         let mut filtered_seen = HashSet::new();
-        for _ in 0..3 {
+        for _ in 0..2 {
             let pick = pick_random_chapter(
                 &mut conn,
                 &RandomPickRequest {
@@ -4807,6 +4907,7 @@ mod tests {
             )
             .unwrap();
             assert!(!pick.cooldown_reset);
+            assert!(!pick.is_read);
             assert!(filtered_seen.insert(pick.work_id));
         }
 
@@ -4919,7 +5020,8 @@ mod tests {
         .unwrap();
         assert!(pick_fin.chapter_id == a1_read_gd || pick_fin.chapter_id == a2_read_gd);
 
-        // 3) 好本子随机：Author1 还有未读时优先抽未读 a1_unread；排除 Author1 后 Author2 全已读兜底抽红心 a2_read_gd
+        // 3) 好本子随机严格对齐手机端 `goodDoujinRandomPoolCandidates`：
+        // Author1 还有未读时抽未读 a1_unread；排除 Author1 后 Author2 全已读绝不兜底抽已读红心，直接报错提示已全部读完
         set_chapter_good_doujin(&conn, a1_read_gd, true).unwrap();
         set_chapter_good_doujin(&conn, a2_read_gd, true).unwrap();
 
@@ -4934,18 +5036,185 @@ mod tests {
         .unwrap();
         assert_eq!(gd_a1.work_id, wids[0]);
         assert_eq!(gd_a1.chapter_id, a1_unread);
+        assert!(!gd_a1.is_read);
 
-        let gd_a2 = pick_random_chapter(
+        // 将 a1_unread 也标为已读后，珍藏池全部读完，绝不再抽已读旧本
+        update_chapter_progress(&conn, a1_unread, 19, Some(true), None, None).unwrap();
+        let gd_exhausted = pick_random_chapter(
             &mut conn,
             &RandomPickRequest {
                 pool: RandomPoolKind::GoodDoujin,
-                exclude_work_id: Some(wids[0]),
                 ..Default::default()
             },
+        );
+        assert!(matches!(gd_exhausted, Err(CoreError::NotFound(_))));
+    }
+
+    #[test]
+    fn manual_mark_read_does_not_forge_history_and_updates_ledger() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let (_, work_ids, chapter_ids) = seed_sample_library(&db);
+        let conn = db.get_conn().unwrap();
+
+        // 1) 单篇手动标已读（is_read=Some(true), completed=None）：
+        // 必须置 is_read=1 与 marked_read_at，但绝不伪造 last_read_at / last_opened_at，也不进历史列表
+        let ch = update_chapter_progress(&conn, chapter_ids[0], 9, Some(true), None, None).unwrap();
+        assert!(ch.is_read);
+        assert!(ch.marked_read_at.is_some());
+        assert!(ch.last_read_at.is_none());
+
+        let (lra, loa): (Option<i64>, Option<i64>) = conn
+            .query_row(
+                "SELECT last_read_at, last_opened_at FROM chapters WHERE id = ?1",
+                [chapter_ids[0]],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(lra.is_none());
+        assert!(loa.is_none());
+
+        // 同步写入了 reading_ledger：completed=1, state_version=1, read_at=0, hidden=1（不伪造历史）
+        let (comp, sv, ra, hid): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT completed, state_version, read_at, hidden FROM reading_ledger WHERE source_id = 0 AND chapter_url = 'Book1.cbz'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((comp, sv, ra, hid), (1, 1, 0, 1));
+
+        let hist = crate::db::personal_lists::list_unified_history(&conn, None, 20).unwrap();
+        assert!(hist.items.is_empty());
+
+        // 2) 显式撤回未读：reading_ledger 推进 state_version=2, completed=0，便于同步到手机权威生效
+        let unread_ch = update_chapter_progress(&conn, chapter_ids[0], 0, Some(false), None, None).unwrap();
+        assert!(!unread_ch.is_read);
+        let (comp2, sv2): (i64, i64) = conn
+            .query_row(
+                "SELECT completed, state_version FROM reading_ledger WHERE source_id = 0 AND chapter_url = 'Book1.cbz'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((comp2, sv2), (0, 2));
+
+        // 3) 整部作品手动标已读也不伪造历史
+        set_work_chapters_read(&conn, work_ids[1], true).unwrap();
+        let hist_after_work = crate::db::personal_lists::list_unified_history(&conn, None, 20).unwrap();
+        assert!(hist_after_work.items.is_empty());
+    }
+
+    #[test]
+    fn random_pick_skips_read_and_cools_departed_work() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let (_, work_ids, chapter_ids) = seed_sample_library(&db);
+        let mut conn = db.get_conn().unwrap();
+
+        // Book4（index 3）已是已读，其余 3 本未读；在 All 筛选下连抽 10 次绝不抽到已读 Book4
+        for _ in 0..10 {
+            let pick = pick_random_chapter(
+                &mut conn,
+                &RandomPickRequest {
+                    pool: RandomPoolKind::Filtered,
+                    status: ReadStatusFilter::All,
+                    exclude_work_id: Some(work_ids[0]),
+                    exclude_chapter_id: Some(chapter_ids[0]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(!pick.is_read);
+            assert_ne!(pick.work_id, work_ids[3]);
+        }
+
+        // 验证跳出的 exclude_work_id (work_ids[0]) 已被写入冷却池
+        let cooled: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM random_cooldown WHERE work_id = ?1",
+                [work_ids[0]],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cooled, 1);
+    }
+
+    #[test]
+    fn unified_history_groups_by_work_and_expands_by_chapter() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/TestLib', 'TestLib', 1, ?1, ?1)",
+            [now],
         )
         .unwrap();
-        assert_eq!(gd_a2.work_id, wids[1]);
-        assert_eq!(gd_a2.chapter_id, a2_read_gd);
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistA', 0, 'ArtistA', ?3, ?3)",
+            params![new_sync_uid(), rid, now],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+
+        let mut cids = Vec::new();
+        for i in 1..=3i64 {
+            conn.execute(
+                "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, last_opened_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 'zip', ?4, 20, 5, 0, ?5, ?6, ?6)",
+                params![
+                    new_sync_uid(),
+                    wid,
+                    format!("ArtistA/ep{i}.cbz"),
+                    format!("ep{i}"),
+                    now - (4 - i) * 1000,
+                    now
+                ],
+            )
+            .unwrap();
+            cids.push(conn.last_insert_rowid());
+        }
+
+        // 默认按作品聚合：同一作者 3 篇只展示最新 1 篇（ep3），并附带 work_history_count = 3
+        let by_work =
+            crate::db::personal_lists::list_unified_history_grouped(&conn, None, 20, Some("work"))
+                .unwrap();
+        assert_eq!(by_work.items.len(), 1);
+        assert_eq!(by_work.items[0].chapter.as_ref().map(|c| c.id), Some(cids[2]));
+        assert_eq!(by_work.items[0].work_history_count, Some(3));
+
+        // 切换按篇目展开：展示全部 3 篇，按时间倒序
+        let by_chapter =
+            crate::db::personal_lists::list_unified_history_grouped(&conn, None, 20, Some("chapter"))
+                .unwrap();
+        assert_eq!(by_chapter.items.len(), 3);
+        assert_eq!(by_chapter.items[0].chapter.as_ref().map(|c| c.id), Some(cids[2]));
+        assert_eq!(by_chapter.items[2].chapter.as_ref().map(|c| c.id), Some(cids[0]));
+
+        // 按作品整组隐藏并撤销
+        let (hidden, hidden_cids) =
+            crate::db::personal_lists::hide_history_entries_extended(&mut conn, &[], &[wid], &[])
+                .unwrap();
+        assert_eq!(hidden, 3);
+        assert_eq!(hidden_cids.len(), 3);
+        let after_hide =
+            crate::db::personal_lists::list_unified_history_grouped(&conn, None, 20, Some("work"))
+                .unwrap();
+        assert!(after_hide.items.is_empty());
+
+        let restored =
+            crate::db::personal_lists::unhide_history_entries(&mut conn, &hidden_cids, &[])
+                .unwrap();
+        assert_eq!(restored, 3);
+        let after_undo =
+            crate::db::personal_lists::list_unified_history_grouped(&conn, None, 20, Some("work"))
+                .unwrap();
+        assert_eq!(after_undo.items.len(), 1);
     }
 
     #[test]

@@ -470,6 +470,8 @@ pub struct IncomingChapterSync {
     pub content_hash: Option<String>,
     pub rel_path: Option<String>,
     pub translated_title: Option<String>,
+    #[serde(default)]
+    pub page_count: Option<i64>,
     pub read_page: Option<i64>,
     pub is_read: Option<bool>,
     #[serde(default)]
@@ -1789,7 +1791,9 @@ pub fn merge_sync_changes(
         };
 
         let local_lra = local_last_read.unwrap_or(0);
+        let local_act = local_lra.max(local_last_opened.unwrap_or(0));
         let remote_lra = inc.last_read_at.unwrap_or(0);
+        let remote_act = remote_lra.max(inc.last_opened_at.unwrap_or(0));
         let merged_last_read = match (local_last_read, inc.last_read_at) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -1823,7 +1827,7 @@ pub fn merge_sync_changes(
 
         let mut merged_read_page = local_read_page;
         if let Some(rp) = inc.read_page.map(|p| p.max(0)) {
-            if (remote_lra > local_lra || (remote_lra == local_lra && rp > local_read_page))
+            if (remote_act > local_act || (remote_act == local_act && rp > local_read_page))
                 && rp != local_read_page
             {
                 merged_read_page = rp;

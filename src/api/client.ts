@@ -335,6 +335,7 @@ export interface RandomPickResponse {
   chapter_title: string;
   read_page: number;
   page_count: number;
+  is_read?: boolean;
   cooldown_reset: boolean;
   candidate_works: number;
 }
@@ -2159,7 +2160,11 @@ export interface UnifiedHistoryEntry {
   read_at: number;
   read_duration_ms: number;
   is_read: boolean;
+  work_id?: number;
+  work_history_count?: number;
 }
+
+export type HistoryGroupMode = "work" | "chapter";
 
 export interface UnifiedHistoryResponse {
   items: UnifiedHistoryEntry[];
@@ -2336,10 +2341,12 @@ export function fetchReadReview(
 export function fetchUnifiedHistory(params?: {
   q?: string;
   limit?: number;
+  groupBy?: HistoryGroupMode;
 }): Promise<UnifiedHistoryResponse> {
   const qs = new URLSearchParams();
   if (params?.q && params.q.trim()) qs.set("q", params.q.trim());
   if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+  if (params?.groupBy) qs.set("group_by", params.groupBy);
   const str = qs.toString();
   return apiRequest(`/api/v1/history/unified${str ? `?${str}` : ""}`);
 }
@@ -2350,12 +2357,14 @@ export function fetchReadingOverview(): Promise<ReadingOverview> {
 
 export function hideHistoryEntries(payload: {
   chapter_ids?: number[];
+  work_ids?: number[];
   ledger_keys?: string[];
-}): Promise<{ hidden: number }> {
+}): Promise<{ hidden: number; chapter_ids?: number[] }> {
   return apiRequest("/api/v1/history/hide", {
     method: "POST",
     body: JSON.stringify({
       chapter_ids: payload.chapter_ids ?? [],
+      work_ids: payload.work_ids ?? [],
       ledger_keys: payload.ledger_keys ?? [],
     }),
   });
