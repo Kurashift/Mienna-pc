@@ -1302,11 +1302,6 @@ export function ReaderView({
           "backward",
         );
         const resumePage = resolveResumePageIndex(prevEpisode);
-        // 边界回翻到上一篇：若有中途进度则直达中途页，否则落到末页（配合 backward 防误标保护）
-        const targetPage =
-          fromBoundary && resumePage === 0
-            ? Math.max(0, prevEpisode.page_count - 1)
-            : resumePage;
         const parts: string[] = [];
         if (skipped > 0) parts.push(`已跳过 ${skipped} 篇已读`);
         if (resumePage > 0) {
@@ -1315,19 +1310,22 @@ export function ReaderView({
           parts.push(`上一篇：${prevEpisode.display_title}`);
         }
         if (parts.length > 0) showToast(parts.join(" · "));
-        handleSwitchEpisode(prevEpisode, fromBoundary ? "backward" : "direct", targetPage);
+        // 统一衔尾蛇跨篇手感：向前跨篇一律落到第 1 页（有中途进度则续读），不落末页避免剧透
+        handleSwitchEpisode(prevEpisode, "direct", resumePage);
         return;
       }
       if (loopLocalChapters && navigableChapters.length > 1) {
         const last = navigableChapters[navigableChapters.length - 1];
         if (last && last.id !== chapterId) {
           const resumePage = resolveResumePageIndex(last);
-          const targetPage =
-            fromBoundary && resumePage === 0
-              ? Math.max(0, last.page_count - 1)
-              : resumePage;
-          showToast(skipRead ? "已循环至末篇未读" : "已循环至末篇");
-          handleSwitchEpisode(last, fromBoundary ? "backward" : "direct", targetPage);
+          showToast(
+            resumePage > 0
+              ? `已循环至末篇未读 · 续读第 ${resumePage + 1} 页`
+              : skipRead
+                ? "已循环至末篇未读"
+                : "已循环至末篇",
+          );
+          handleSwitchEpisode(last, "direct", resumePage);
           return;
         }
       }
