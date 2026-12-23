@@ -580,7 +580,7 @@ export function ReaderView({
     ) {
       return;
     }
-    // 若对端推进的页码与当前已翻到的页码一致且均未读，静默对齐基线不打扰用户
+    // 若对端页码与当前已翻到的页码一致且均未读，静默对齐基线不打扰用户
     if (
       !remote.is_read &&
       remote.read_page === latestReportedPageRef.current
@@ -593,6 +593,12 @@ export function ReaderView({
       setRemoteProgressPrompt(null);
       return;
     }
+    // 对齐基线（画面与本地内存页码保持不动）：关闭提示后用户继续翻页不会被 CAS 误拦
+    serverBaselineRef.current = {
+      chapterId: remote.id,
+      readPage: remote.read_page,
+      isRead: remote.is_read,
+    };
     setRemoteProgressPrompt(remote);
   }, []);
 
@@ -1036,9 +1042,17 @@ export function ReaderView({
       setRemoteProgressPrompt(null);
       return;
     }
-    const targetPage = remote.is_read
-      ? Math.max(0, pages.length - 1)
-      : Math.max(0, Math.min(remote.read_page, pages.length - 1));
+    if (remote.is_read) {
+      // 已读态确认：不跳页、不改当前画面，仅收起胶囊
+      serverBaselineRef.current = {
+        chapterId: remote.id,
+        readPage: remote.read_page,
+        isRead: remote.is_read,
+      };
+      setRemoteProgressPrompt(null);
+      return;
+    }
+    const targetPage = Math.max(0, Math.min(remote.read_page, pages.length - 1));
     serverBaselineRef.current = {
       chapterId: remote.id,
       readPage: remote.read_page,
@@ -1046,15 +1060,12 @@ export function ReaderView({
     };
     readingSessionRef.current = new ChapterReadingSession(
       pages.length,
-      remote.is_read,
+      false,
       "direct",
       remote.read_page,
     );
     setPayload((prev) =>
       prev && prev.chapter.id === remote.id ? { ...prev, chapter: remote } : prev,
-    );
-    setWorkChapters((prev) =>
-      prev.map((c) => (c.id === remote.id ? remote : c)),
     );
     webtoonSuppressObserverRef.current = false;
     stopWebtoonMotion(true);
@@ -1068,18 +1079,12 @@ export function ReaderView({
       target?.scrollIntoView({ behavior: "smooth" });
     }
     setRemoteProgressPrompt(null);
-    showToast(
-      remote.is_read
-        ? "已同步至已读末页"
-        : `已跳至第 ${targetPage + 1} / ${pages.length} 页`,
-    );
   }, [
     remoteProgressPrompt,
     pages.length,
     mode,
     stopWebtoonMotion,
     restoreToBaseScale,
-    showToast,
   ]);
 
   const handleKeepCurrentPage = useCallback(() => {
@@ -2235,6 +2240,10 @@ export function ReaderView({
           setListPickerOpen(false);
           return;
         }
+        if (isEscape && remoteProgressPrompt) {
+          handleKeepCurrentPage();
+          return;
+        }
         if (isEscape && isFullscreen) {
           void handleToggleFullscreen();
           return;
@@ -2450,6 +2459,8 @@ export function ReaderView({
     episodesOpen,
     settingsOpen,
     listPickerOpen,
+    remoteProgressPrompt,
+    handleKeepCurrentPage,
     isFullscreen,
     mode,
     canStepBackRandom,
@@ -4129,30 +4140,32 @@ export function ReaderView({
         </div>
       )}
 
-      {/* 跨端新进度轻提示胶囊（Kindle Whispersync 风格：不打断视线、一键跳转或留在当前页） */}
+      {/* 跨端新进度轻提示胶囊：一键前往或点 × / Esc 关闭，不打断当前画面 */}
       {remoteProgressPrompt && pages.length > 0 && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="fixed bottom-16 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-outline-variant/60 bg-surface-container-high/95 py-1.5 pr-2 pl-4 text-xs text-on-surface shadow-2xl backdrop-blur-md"
+          className="fixed bottom-16 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-outline-variant/60 bg-surface-container-high/95 py-1 pr-1 pl-3.5 text-xs text-on-surface shadow-xl backdrop-blur-md"
         >
           <span className="whitespace-nowrap">
             {remoteProgressPrompt.is_read
-              ? "另一端已读完本篇"
-              : `另一端已读到第 ${Math.min(remoteProgressPrompt.read_page + 1, pages.length)} / ${pages.length} 页`}
+              ? "另一端已读完"
+              : `另一端读到 ${Math.min(remoteProgressPrompt.read_page + 1, pages.length)}/${pages.length}`}
           </span>
           <button
             type="button"
             onClick={handleAcceptRemoteProgress}
-            className="cursor-pointer rounded-full bg-primary px-3 py-1 text-xs font-medium text-on-primary transition-opacity hover:opacity-90"
+            className="cursor-pointer rounded-full bg-primary px-2.5 py-0.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90"
           >
-            {remoteProgressPrompt.is_read ? "跳至末页" : "跳转"}
+            {remoteProgressPrompt.is_read ? "已读" : "前往"}
           </button>
           <button
             type="button"
+            aria-label="关闭"
+            title="关闭 (Esc)"
             onClick={handleKeepCurrentPage}
-            className="cursor-pointer rounded-full px-2.5 py-1 text-xs text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
+            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
           >
-            留在当前页
+            <X className="h-3.5 w-3.5" />
           </button>
         </div>
       )}
