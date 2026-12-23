@@ -32,7 +32,9 @@ Mienna —— 基于 Tauri v2（Rust + Axum + SQLite）+ React/TypeScript 的 Wi
 
 ## 多端同步与大库性能铁律
 
-- **跨端协议对齐**：改动同步协议、字段语义、局域网接口、译名导入导出格式或自定义封面同步时，先对照 `docs/lan-sync-protocol.md` 及手机端姊妹项目（`D:\DATA\mihon` / `Kurashift/mihon-vienna`）的 `app/src/main/java/eu/kanade/tachiyomi/data/mienna/` 与 `source/mienna/MiennaLanSource.kt`，避免单边改协议造成不兼容。
+- **姊妹项目双端对称演进（强制提醒）**：本项目与安卓手机端姊妹项目 [Mihon Vienna](https://github.com/Kurashift/mihon-vienna)（本机位于 `D:\DATA\mihon`）共用同一套书库与多端同步体验。凡涉及**多端同步合并规则、阅读进度防误覆盖/跨端跳转提示、书库筛选/计数口径、三层目录、译名/封面/个人清单/历史时长口径**等跨端共有能力，**绝不能只顾一边**：
+  - 规划与动手前必须先对照手机端对应实现（`D:\DATA\mihon` 的 `data/mienna/`、`source/mienna/`、`ui/reader/` 等）及 `docs/lan-sync-protocol.md`；
+  - 默认两端同步对称落地，避免长期单边演进导致体验割裂或隐藏冲突；若因发版/安装节奏需要暂缓另一端，必须在方案与总结中明确提醒用户，并确保协议与行为 100% 向后兼容。
 - **绝不伪造未读时间戳**：导入 `.tachibk` 或同步远端状态时，严禁把 `last_modified_at` 等文件元数据时间混入 `last_read_at` / `last_opened_at`，避免未读篇目被误判为「已读到第 1 页」。
 - **跨设备累计时长去重**：所有 `mihon-*` 桶都是全量累计快照，统计、历史页与导出时同一篇目的 `mihon-*` 桶一律取 `MAX`（非 `mihon-*` 的 PC 独立会话桶求和，再与 `reading_ledger(source_id=0)` 取 `MAX`），严禁把多端导出/导入的 `mihon-*` 桶直接相加导致 2×/6× 膨胀。
 - **显式未读权威投影**：`reading_ledger` 中 `state_version > 0 && completed = 0` 代表显式撤回已读，导入与同步合流时必须按 `state_version` 决胜并反向投影到 `chapters`（清空 `is_read` / `read_page` / `marked_read_at`），禁止旧的 `is_read = 1` 将其复活。
