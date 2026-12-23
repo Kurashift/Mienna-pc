@@ -107,8 +107,9 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   },
   {
     action: "randomBack",
-    label: "上一随机",
-    scope: "reader",
+    label: "上一本 / 续读",
+    hint: "阅读器内退回本轮上一本；阅读器外一键续读最近阅读",
+    scope: "global",
     group: "random",
     defaultKeys: ["C", "/", "NumpadDecimal"],
   },
@@ -373,6 +374,25 @@ export function matchesShortcut(
     return bindings.some((b) => matchesSingleBinding(e, b));
   }
   return matchesSingleBinding(e, bindings);
+}
+
+/** 判断当前按键事件是否命中 `Shift + 指定无修饰绑定`（例如 `Shift+Space` / `Shift+Enter`）。 */
+export function matchesShortcutWithShift(
+  e: KeyboardEvent,
+  bindings: string | string[],
+): boolean {
+  if (!e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return false;
+  const list = Array.isArray(bindings) ? bindings : [bindings];
+  return list.some((binding) => {
+    if (!binding || binding.includes("+")) return false;
+    const normalizedExpected = normalizeKeyToken(binding);
+    const physicalToken = resolvePhysicalKeyToken(e);
+    if (physicalToken === normalizedExpected) return true;
+    if (normalizedExpected === "Enter" && physicalToken === "NumpadEnter") {
+      return true;
+    }
+    return normalizeKeyToken(e.key) === normalizedExpected;
+  });
 }
 
 function formatSingleBinding(binding: string): string {

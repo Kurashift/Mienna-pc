@@ -25,6 +25,8 @@ interface NavigationRailProps {
   onSelectTab: (tab: NavTab) => void;
   onGoHome: () => void;
   libraryActionMode?: LibraryRailActionMode;
+  railFocused?: boolean;
+  railFocusIndex?: number;
   isDark: boolean;
   onToggleTheme: () => void;
   syncIndicator: SyncIndicatorState;
@@ -48,6 +50,8 @@ export function NavigationRail({
   onSelectTab,
   onGoHome,
   libraryActionMode = "default",
+  railFocused = false,
+  railFocusIndex = 0,
   isDark,
   onToggleTheme,
   syncIndicator,
@@ -71,16 +75,17 @@ export function NavigationRail({
           className="flex w-full flex-col items-center gap-2"
           aria-label="主导航"
         >
-          {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          {NAV_ITEMS.map(({ id, label, icon: Icon }, idx) => {
             const isLibrary = id === "library";
             const isResume = isLibrary && libraryActionMode === "resume";
             const isLocate = isLibrary && libraryActionMode === "locate";
             const active = activeTab === id || isResume;
+            const isKbFocused = railFocused && railFocusIndex === idx;
             const itemTitle = isResume
               ? "快速回到该作者上次读到的篇目与页码（返回藏库：点左上角 ← / 鼠标侧键 / Esc）"
               : isLocate
                 ? "点击定位并高亮上次访问的作品；再点一次直接进入"
-                : label;
+                : `${label} (${idx + 1})`;
 
             return (
               <button
@@ -93,6 +98,10 @@ export function NavigationRail({
               >
                 <span
                   className={`relative flex h-8 w-14 items-center justify-center rounded-full transition-all duration-200 ${
+                    isKbFocused
+                      ? "ring-2 ring-primary ring-offset-2 ring-offset-surface-container"
+                      : ""
+                  } ${
                     isResume
                       ? "animate-rail-breathe bg-primary text-on-primary shadow-md group-hover:brightness-105"
                       : isLocate

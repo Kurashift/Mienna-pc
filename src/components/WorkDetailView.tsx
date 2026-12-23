@@ -149,6 +149,9 @@ interface WorkDetailViewProps {
   refreshSignal: number;
   resumeSignal?: number;
   suspended?: boolean;
+  onFocusRail?: () => void;
+  enterFocusSignal?: number;
+  clearFocusSignal?: number;
 }
 
 const CHAPTER_VIEW_KEY = "mienna.detail.chapterView";
@@ -207,6 +210,9 @@ export function WorkDetailView({
   refreshSignal,
   resumeSignal = 0,
   suspended = false,
+  onFocusRail,
+  enterFocusSignal = 0,
+  clearFocusSignal = 0,
 }: WorkDetailViewProps) {
   const { shortcuts } = useShortcuts();
   const [detail, setDetail] = useState<WorkDetailResponse | null>(null);
@@ -990,9 +996,12 @@ export function WorkDetailView({
     containerRef: chapterScrollRef,
     itemCount: detailNavCount,
     shortcuts,
-    disabled: hasDetailModalOpen || marquee.selectionMode,
+    disabled: suspended || hasDetailModalOpen || marquee.selectionMode,
     layout: chapterView === "list" ? "list" : "grid",
     resetKey: `${workId}-${activeFolderRelPath ?? "top"}-${chapterView}-${readFilter}-${scopeFilter.kind}`,
+    onBoundaryLeft: onFocusRail,
+    enterFocusSignal,
+    clearFocusSignal,
     onConfirm: (idx) => {
       if (!detail) return;
       if (activeFolder) {

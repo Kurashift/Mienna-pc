@@ -11,6 +11,7 @@ import {
   fetchLanStatus,
   fetchRelayStatus,
   fetchRoots,
+  fetchUnifiedHistory,
   getLastKnownPhoneOnline,
   getLibrarySourceMode,
   hideAppToTray,
@@ -39,6 +40,7 @@ import {
   isEditableElement,
   loadCloseBehavior,
   matchesShortcut,
+  resolveNavDirection,
   saveCloseBehavior,
   useShortcuts,
 } from "./shortcuts";
@@ -219,6 +221,13 @@ export function App() {
     null,
   );
   const [randomStack, setRandomStack] = useState<RandomHistoryEntry[]>([]);
+  const lastReadingPosRef = useRef<RandomHistoryEntry | null>(null);
+  const lastReadingScopeRef = useRef<RandomPickRequest | undefined>(undefined);
+  const [railFocused, setRailFocused] = useState(false);
+  const [railFocusIndex, setRailFocusIndex] = useState(0);
+  const [contentEnterFocusSignal, setContentEnterFocusSignal] = useState(0);
+  const [contentClearFocusSignal, setContentClearFocusSignal] = useState(0);
+  const railMouseRef = useRef<{ x: number; y: number } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [committedPageDeletion, setCommittedPageDeletion] = useState<{
     chapterId: number;
@@ -836,7 +845,14 @@ export function App() {
       if (randomScope?.anchor_work_id) {
         rememberVisitedWork(randomScope.anchor_work_id);
       }
+      setRailFocused(false);
       setRandomStack([]);
+      lastReadingScopeRef.current = mergedScope;
+      lastReadingPosRef.current = {
+        workId: randomScope?.anchor_work_id ?? 0,
+        chapterId,
+        pageIndex: initialPage ?? 0,
+      };
       setReaderSession({
         chapterId,
         workId: randomScope?.anchor_work_id,
@@ -854,15 +870,34 @@ export function App() {
       chapterId: number,
       initialPage?: number,
       entryDirection: ChapterEntryDirection = "direct",
+      departingPos?: RandomHistoryEntry,
     ) => {
-      setReaderSession((prev) => ({
-        chapterId,
-        workId: prev?.workId,
-        initialPage,
-        entryDirection,
-        randomScope: prev?.randomScope ?? buildActiveShelfRandomScope(),
-        returnToWorkDetail: prev?.returnToWorkDetail ?? false,
-      }));
+      if (departingPos && departingPos.chapterId !== chapterId) {
+        setRandomStack((prev) => {
+          const tail = prev[prev.length - 1];
+          if (tail && tail.chapterId === departingPos.chapterId) {
+            return [...prev.slice(0, -1), departingPos];
+          }
+          return [...prev.slice(-29), departingPos];
+        });
+      }
+      setReaderSession((prev) => {
+        const nextScope = prev?.randomScope ?? buildActiveShelfRandomScope();
+        lastReadingScopeRef.current = nextScope;
+        lastReadingPosRef.current = {
+          workId: prev?.workId ?? departingPos?.workId ?? 0,
+          chapterId,
+          pageIndex: initialPage ?? 0,
+        };
+        return {
+          chapterId,
+          workId: prev?.workId,
+          initialPage,
+          entryDirection,
+          randomScope: nextScope,
+          returnToWorkDetail: prev?.returnToWorkDetail ?? false,
+        };
+      });
     },
     [buildActiveShelfRandomScope],
   );
@@ -871,6 +906,7 @@ export function App() {
     async (scope: RandomPickRequest) => {
       try {
         const picked = await pickRandomChapter(scope);
+        setRailFocused(false);
         setRandomStack([]);
         rememberVisitedWork(picked.work_id);
         // 锁定进入阅读器时的藏库筛选上下文作为阅读器内随机对象池（对齐手机端 LocalReadingFilter）
@@ -887,6 +923,12 @@ export function App() {
                 work_id: undefined,
                 anchor_work_id: picked.work_id,
               };
+        lastReadingScopeRef.current = readerScope;
+        lastReadingPosRef.current = {
+          workId: picked.work_id,
+          chapterId: picked.chapter_id,
+          pageIndex: picked.is_read ? 0 : picked.read_page,
+        };
         setReaderSession({
           chapterId: picked.chapter_id,
           workId: picked.work_id,
@@ -943,22 +985,29 @@ export function App() {
         const picked = await pickRandomChapter(requestScope);
         rememberVisitedWork(picked.work_id);
         setRandomStack((prev) => [
-          ...prev,
+          ...prev.slice(-29),
           {
             workId: currentWorkId,
             chapterId: currentChapterId,
             pageIndex: currentPage,
           },
         ]);
+        const nextScope: RandomPickRequest = {
+          ...lockedScope,
+          anchor_work_id: picked.work_id,
+        };
+        lastReadingScopeRef.current = nextScope;
+        lastReadingPosRef.current = {
+          workId: picked.work_id,
+          chapterId: picked.chapter_id,
+          pageIndex: picked.is_read ? 0 : picked.read_page,
+        };
         setReaderSession({
           chapterId: picked.chapter_id,
           workId: picked.work_id,
           initialPage: undefined,
           entryDirection: "direct",
-          randomScope: {
-            ...lockedScope,
-            anchor_work_id: picked.work_id,
-          },
+          randomScope: nextScope,
           returnToWorkDetail: true,
         });
         if (picked.cooldown_reset) {
@@ -993,30 +1042,104 @@ export function App() {
     setRandomStack((prev) => {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
-      rememberVisitedWork(last.workId);
+      if (last.workId > 0) {
+        rememberVisitedWork(last.workId);
+      }
+      lastReadingPosRef.current = last;
       setReaderSession((curr) => ({
         chapterId: last.chapterId,
-        workId: last.workId,
+        workId: last.workId > 0 ? last.workId : undefined,
         initialPage: last.pageIndex,
         entryDirection: "direct",
-        randomScope: curr?.randomScope ?? buildActiveShelfRandomScope(),
+        randomScope:
+          curr?.randomScope ??
+          lastReadingScopeRef.current ??
+          buildActiveShelfRandomScope(),
         returnToWorkDetail: curr?.returnToWorkDetail ?? true,
       }));
       return prev.slice(0, -1);
     });
   }, [buildActiveShelfRandomScope, rememberVisitedWork]);
 
+  /** 阅读器外全局按 C / / / Num.：一键续读最近阅读（误退出不丢本轮回退栈；冷启动兜底读历史最新篇目）。 */
+  const handleResumeLastReading = useCallback(async () => {
+    const cached = lastReadingPosRef.current;
+    if (cached && cached.chapterId > 0) {
+      setRailFocused(false);
+      if (cached.workId > 0) {
+        rememberVisitedWork(cached.workId);
+      }
+      setReaderSession({
+        chapterId: cached.chapterId,
+        workId: cached.workId > 0 ? cached.workId : undefined,
+        initialPage: cached.pageIndex,
+        entryDirection: "direct",
+        randomScope:
+          lastReadingScopeRef.current ??
+          buildActiveShelfRandomScope(
+            cached.workId > 0 ? cached.workId : undefined,
+          ),
+        returnToWorkDetail: selectedWork !== null,
+      });
+      return;
+    }
+
+    try {
+      const res = await fetchUnifiedHistory({ limit: 8, groupBy: "chapter" });
+      const latestLocal = res.items.find((entry) => entry.chapter !== null);
+      if (!latestLocal?.chapter) {
+        showNotice("暂无最近阅读记录");
+        return;
+      }
+      const ch = latestLocal.chapter;
+      const resumePage = ch.is_read ? 0 : ch.read_page;
+      const scope = buildActiveShelfRandomScope(ch.work_id);
+      setRailFocused(false);
+      rememberVisitedWork(ch.work_id);
+      lastReadingScopeRef.current = scope;
+      lastReadingPosRef.current = {
+        workId: ch.work_id,
+        chapterId: ch.id,
+        pageIndex: resumePage,
+      };
+      setReaderSession({
+        chapterId: ch.id,
+        workId: ch.work_id,
+        initialPage: resumePage,
+        entryDirection: "direct",
+        randomScope: scope,
+        returnToWorkDetail: selectedWork !== null,
+      });
+    } catch {
+      showNotice("无法读取最近阅读记录");
+    }
+  }, [
+    buildActiveShelfRandomScope,
+    rememberVisitedWork,
+    selectedWork,
+    showNotice,
+  ]);
+
   const handleCloseReader = useCallback(
-    (closedWorkId?: number) => {
-      const targetWorkId = closedWorkId ?? readerSession?.workId;
+    (closedWorkId?: number, lastPos?: RandomHistoryEntry) => {
+      const targetWorkId = closedWorkId ?? lastPos?.workId ?? readerSession?.workId;
       const shouldReturnToWork = Boolean(
         readerSession?.returnToWorkDetail && targetWorkId,
       );
+      if (lastPos && lastPos.chapterId > 0) {
+        lastReadingPosRef.current = lastPos;
+      } else if (readerSession) {
+        lastReadingPosRef.current = {
+          workId: targetWorkId ?? 0,
+          chapterId: readerSession.chapterId,
+          pageIndex: readerSession.initialPage ?? 0,
+        };
+      }
       if (targetWorkId) {
         rememberVisitedWork(targetWorkId);
       }
       setReaderSession(null);
-      setRandomStack([]);
+      // 保留 randomStack：误退回主页后再按 C 秒回时，仍可继续回退本轮上一本
       if (shouldReturnToWork && targetWorkId) {
         setActiveTab("library");
         setSelectedWork((prev) =>
@@ -1033,9 +1156,11 @@ export function App() {
   );
 
   const handleOpenWorkDetailFromReader = useCallback(
-    (workId: number) => {
+    (workId: number, lastPos?: RandomHistoryEntry) => {
+      if (lastPos && lastPos.chapterId > 0) {
+        lastReadingPosRef.current = lastPos;
+      }
       setReaderSession(null);
-      setRandomStack([]);
       setActiveTab("library");
       openWorkDetail(workId);
       bumpRefresh();
@@ -1055,6 +1180,7 @@ export function App() {
   }, []);
 
   const handleSelectTab = (tab: NavTab) => {
+    setRailFocused(false);
     if (tab === "library") {
       if (selectedWork !== null) {
         // 详情页中点击已变形的「续读」胶囊：直接回到该作者上次读到的篇目与页码
@@ -1072,6 +1198,112 @@ export function App() {
     setSelectedWork(null);
     setActiveTab(tab);
   };
+
+  const RAIL_TABS: NavTab[] = ["library", "lists", "history", "settings"];
+
+  const handleFocusRail = useCallback(() => {
+    const idx = RAIL_TABS.indexOf(activeTab);
+    setRailFocusIndex(idx >= 0 ? idx : 0);
+    setRailFocused(true);
+    setContentClearFocusSignal((n) => n + 1);
+  }, [activeTab]);
+
+  // 左侧导航栏焦点态下，移动鼠标 > 10px 自动退出键盘焦点
+  useEffect(() => {
+    if (!railFocused) return;
+    const onMouseMove = (e: MouseEvent) => {
+      const prev = railMouseRef.current;
+      if (!prev) {
+        railMouseRef.current = { x: e.clientX, y: e.clientY };
+        return;
+      }
+      if (Math.hypot(e.clientX - prev.x, e.clientY - prev.y) > 10) {
+        railMouseRef.current = null;
+        setRailFocused(false);
+      }
+    };
+    window.addEventListener("mousemove", onMouseMove, { passive: true });
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      railMouseRef.current = null;
+    };
+  }, [railFocused]);
+
+  // 全局非阅读态键盘导航：
+  // 1) C / / / Num. 一键续读最近阅读；
+  // 2) 1 / 2 / 3 / 4 直达 藏库 / 清单 / 历史 / 设置；
+  // 3) 左侧导航栏焦点态 W/S 切页、D/Space 交还焦点给右侧内容区、Esc/Tab 退出。
+  useEffect(() => {
+    if (readerSession !== null || closeModalOpen || importModalPaths !== null) {
+      return;
+    }
+    const onGlobalNavKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || isEditableElement(e.target)) return;
+
+      // 1) 全局一键续读最近阅读（C / / / Num.）
+      if (matchesShortcut(e, shortcuts.randomBack)) {
+        e.preventDefault();
+        void handleResumeLastReading();
+        return;
+      }
+
+      // 2) 裸数字键 1 / 2 / 3 / 4 直达顶级页面
+      if (!e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) {
+        let targetTab: NavTab | null = null;
+        if (e.code === "Digit1") targetTab = "library";
+        else if (e.code === "Digit2") targetTab = "lists";
+        else if (e.code === "Digit3") targetTab = "history";
+        else if (e.code === "Digit4") targetTab = "settings";
+        if (targetTab) {
+          e.preventDefault();
+          setRailFocused(false);
+          setSelectedWork(null);
+          setActiveTab(targetTab);
+          return;
+        }
+      }
+
+      // 3) 左侧导航栏焦点接管
+      if (!railFocused) return;
+
+      const dir = resolveNavDirection(e);
+      if (dir === "up" || dir === "down") {
+        e.preventDefault();
+        const delta = dir === "up" ? -1 : 1;
+        const nextIdx = (railFocusIndex + delta + RAIL_TABS.length) % RAIL_TABS.length;
+        const nextTab = RAIL_TABS[nextIdx];
+        setRailFocusIndex(nextIdx);
+        setSelectedWork(null);
+        setActiveTab(nextTab);
+        return;
+      }
+      if (dir === "right" || matchesShortcut(e, shortcuts.confirm)) {
+        e.preventDefault();
+        setRailFocused(false);
+        if (activeTab !== "settings") {
+          setContentEnterFocusSignal((n) => n + 1);
+        }
+        return;
+      }
+      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
+        e.preventDefault();
+        setRailFocused(false);
+      }
+    };
+    window.addEventListener("keydown", onGlobalNavKeyDown);
+    return () => window.removeEventListener("keydown", onGlobalNavKeyDown);
+  }, [
+    readerSession,
+    closeModalOpen,
+    importModalPaths,
+    shortcuts.randomBack,
+    shortcuts.confirm,
+    shortcuts.goBack,
+    railFocused,
+    railFocusIndex,
+    activeTab,
+    handleResumeLastReading,
+  ]);
 
   const handleOpenSyncSettings = useCallback(() => {
     setSelectedWork(null);
@@ -1096,6 +1328,8 @@ export function App() {
               ? "locate"
               : "default"
         }
+        railFocused={railFocused}
+        railFocusIndex={railFocusIndex}
         isDark={appearance.isDark}
         onToggleTheme={appearance.toggleQuickDarkLight}
         syncIndicator={syncIndicator}
@@ -1109,8 +1343,14 @@ export function App() {
             workId={selectedWork.workId}
             initialMarkFilter={selectedWork.markFilter}
             suspended={
-              Boolean(readerSession) || importModalPaths !== null || closeModalOpen
+              railFocused ||
+              Boolean(readerSession) ||
+              importModalPaths !== null ||
+              closeModalOpen
             }
+            onFocusRail={handleFocusRail}
+            enterFocusSignal={contentEnterFocusSignal}
+            clearFocusSignal={contentClearFocusSignal}
             onBack={() => {
               setSelectedWork(null);
               void loadRoots();
@@ -1150,8 +1390,14 @@ export function App() {
             refreshSignal={refreshSignal}
             locateWorkSignal={locateWorkSignal}
             suspended={
-              Boolean(readerSession) || importModalPaths !== null || closeModalOpen
+              railFocused ||
+              Boolean(readerSession) ||
+              importModalPaths !== null ||
+              closeModalOpen
             }
+            onFocusRail={handleFocusRail}
+            enterFocusSignal={contentEnterFocusSignal}
+            clearFocusSignal={contentClearFocusSignal}
             sourceMode={sourceMode}
             phoneOnline={phoneOnline}
             phoneDeviceName={phoneDeviceName}
@@ -1174,6 +1420,16 @@ export function App() {
             onNotify={showNotice}
             onShowUndo={undoPill.show}
             refreshSignal={refreshSignal}
+            suspended={
+              railFocused ||
+              Boolean(readerSession) ||
+              importModalPaths !== null ||
+              closeModalOpen
+            }
+            onFocusRail={handleFocusRail}
+            enterFocusSignal={contentEnterFocusSignal}
+            clearFocusSignal={contentClearFocusSignal}
+            onBackToLibrary={() => setActiveTab("library")}
           />
         ) : activeTab === "history" ? (
           <HistoryView
@@ -1184,6 +1440,16 @@ export function App() {
             onNotify={showNotice}
             onShowUndo={undoPill.show}
             refreshSignal={refreshSignal}
+            suspended={
+              railFocused ||
+              Boolean(readerSession) ||
+              importModalPaths !== null ||
+              closeModalOpen
+            }
+            onFocusRail={handleFocusRail}
+            enterFocusSignal={contentEnterFocusSignal}
+            clearFocusSignal={contentClearFocusSignal}
+            onBackToLibrary={() => setActiveTab("library")}
           />
         ) : (
           <SettingsView

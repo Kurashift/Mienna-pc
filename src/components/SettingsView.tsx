@@ -606,15 +606,19 @@ export function SettingsView({
                   </button>
                 </div>
 
-                {/* 固定方向与修饰层速查（三栏等宽对齐） */}
-                <div className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
+                {/* 固定方向与修饰层速查 */}
+                <div className="mb-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <div className="flex items-center justify-between rounded-xl bg-surface-container px-3 py-2 text-[11px]">
                     <span className="text-on-surface-variant">翻页与导航</span>
                     <span className="font-mono text-on-surface">WASD / 方向 / Num</span>
                   </div>
                   <div className="flex items-center justify-between rounded-xl bg-surface-container px-3 py-2 text-[11px]">
-                    <span className="text-on-surface-variant">加速快翻</span>
-                    <span className="font-mono text-on-surface">Shift + 方向</span>
+                    <span className="text-on-surface-variant">切换顶级页</span>
+                    <span className="font-mono text-on-surface">1-4 / 最左列 A</span>
+                  </div>
+                  <div className="flex items-center justify-between rounded-xl bg-surface-container px-3 py-2 text-[11px]">
+                    <span className="text-on-surface-variant">加速 / 进详情</span>
+                    <span className="font-mono text-on-surface">Shift + 方向 / 确认</span>
                   </div>
                   <div className="flex items-center justify-between rounded-xl bg-surface-container px-3 py-2 text-[11px]">
                     <span className="text-on-surface-variant">画面缩放</span>

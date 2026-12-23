@@ -57,8 +57,15 @@ import {
   type RandomPickRequest,
 } from "../api/client";
 import { useGridDensity } from "../hooks/useGridDensity";
+import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
 import type { ShowUndoFn } from "../hooks/useUndoPill";
 import { computeChapterProgressUi } from "../reader/readingSession";
+import {
+  formatShortcutLabel,
+  isEditableElement,
+  matchesShortcut,
+  useShortcuts,
+} from "../shortcuts";
 import {
   ConfirmDialog,
   ContextMenu,
@@ -100,6 +107,11 @@ interface PersonalListsViewProps {
   onNotify: (msg: string) => void;
   onShowUndo: ShowUndoFn;
   refreshSignal: number;
+  suspended?: boolean;
+  onFocusRail?: () => void;
+  enterFocusSignal?: number;
+  clearFocusSignal?: number;
+  onBackToLibrary?: () => void;
 }
 
 interface ListEditorState {
@@ -291,7 +303,14 @@ export function PersonalListsView({
   onNotify,
   onShowUndo,
   refreshSignal,
+  suspended = false,
+  onFocusRail,
+  enterFocusSignal = 0,
+  clearFocusSignal = 0,
+  onBackToLibrary,
 }: PersonalListsViewProps) {
+  const { shortcuts } = useShortcuts();
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const cache = ensurePersonalListsCacheMode();
   const initialActiveTab: ActiveTabMode = (() => {
     const cachedTab = cache.activeTab;
@@ -717,6 +736,12 @@ export function PersonalListsView({
     return visibleChapterNodesFlat.map(chapterNodeSelectKey);
   }, [activeTab.kind, visibleListNodesFlat, visibleChapterNodesFlat]);
 
+  const navIndexByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    orderedSelectableIds.forEach((key, i) => map.set(key, i));
+    return map;
+  }, [orderedSelectableIds]);
+
   const parseStringKey = useCallback((raw: string) => raw || null, []);
 
   const { gridStyle, densityToast } = useGridDensity({
@@ -731,6 +756,227 @@ export function PersonalListsView({
     orderedIds: orderedSelectableIds,
     parseId: parseStringKey,
   });
+
+  const hasListOverlayOpen =
+    editor !== null ||
+    deletingList !== null ||
+    editingNoteItem !== null ||
+    movingItemIds !== null ||
+    pickerTarget !== null ||
+    entryMenu !== null ||
+    listTabMenu !== null ||
+    chapterMenu !== null ||
+    folderNodeMenu !== null ||
+    openedFolderModal !== null ||
+    openToolbarMenu !== null;
+
+  const kbNav = useKeyboardGridNav({
+    containerRef: scrollRef,
+    itemCount: orderedSelectableIds.length,
+    shortcuts,
+    disabled: suspended || hasListOverlayOpen || marquee.selectionMode,
+    layout: viewMode === "list" ? "list" : "grid",
+    resetKey: `${activeTab.kind}-${activeTab.kind === "list" ? activeTab.listId : ""}-${viewMode}-${sortMode}-${granularity}-${debouncedQuery}`,
+    onBoundaryLeft: onFocusRail,
+    enterFocusSignal,
+    clearFocusSignal,
+    onConfirm: (idx) => {
+      if (activeTab.kind === "list") {
+        const node = visibleListNodesFlat[idx];
+        if (!node) return;
+        if (node.kind === "entry") {
+          const entry = node.entry;
+          if (entry.chapter_id !== null) {
+            onOpenReader(
+              entry.chapter_id,
+              entry.chapter_is_read ? 0 : (entry.chapter_read_page ?? 0),
+            );
+          } else {
+            onOpenWork(entry.work_id);
+          }
+        } else {
+          setOpenedFolderModal({
+            kind: "list",
+            folderTitle: node.folderTitle,
+            workId: node.workId,
+            workTitle: node.workTitle,
+            episodeTotal: node.episodeTotal,
+            entries: node.entries,
+          });
+        }
+      } else {
+        const node = visibleChapterNodesFlat[idx];
+        if (!node) return;
+        if (node.kind === "chapter") {
+          const ch = node.chapter;
+          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
+        } else {
+          setOpenedFolderModal({
+            kind: "chapters",
+            folderTitle: node.folderTitle,
+            workId: node.workId,
+            workTitle: node.workTitle,
+            chapters: node.chapters,
+          });
+        }
+      }
+    },
+    onShiftConfirm: (idx) => {
+      if (activeTab.kind === "list") {
+        const node = visibleListNodesFlat[idx];
+        if (!node) return;
+        onOpenWork(node.kind === "entry" ? node.entry.work_id : node.workId);
+      } else {
+        const node = visibleChapterNodesFlat[idx];
+        if (!node) return;
+        onOpenWork(node.kind === "chapter" ? node.chapter.work_id : node.workId);
+      }
+    },
+  });
+
+  // 清单页快捷键：Ctrl+F 搜索、Q/E 循环切换顶部子清单标签、Z/X 随手随机、Tab/Esc 逐层关闭或退回藏库
+  useEffect(() => {
+    if (suspended) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditableElement(e.target)) {
+        if (
+          e.key === "Escape" &&
+          document.activeElement === searchInputRef.current
+        ) {
+          e.preventDefault();
+          searchInputRef.current?.blur();
+        }
+        return;
+      }
+
+      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
+        if (marquee.selectionMode) {
+          e.preventDefault();
+          marquee.clearSelection();
+          return;
+        }
+        if (entryMenu || listTabMenu || chapterMenu || folderNodeMenu) {
+          e.preventDefault();
+          setEntryMenu(null);
+          setListTabMenu(null);
+          setChapterMenu(null);
+          setFolderNodeMenu(null);
+          return;
+        }
+        if (openToolbarMenu) {
+          e.preventDefault();
+          setOpenToolbarMenu(null);
+          return;
+        }
+        if (openedFolderModal) {
+          e.preventDefault();
+          setOpenedFolderModal(null);
+          return;
+        }
+        if (pickerTarget) {
+          e.preventDefault();
+          setPickerTarget(null);
+          return;
+        }
+        if (movingItemIds) {
+          e.preventDefault();
+          setMovingItemIds(null);
+          return;
+        }
+        if (editingNoteItem) {
+          e.preventDefault();
+          setEditingNoteItem(null);
+          return;
+        }
+        if (deletingList) {
+          e.preventDefault();
+          setDeletingList(null);
+          return;
+        }
+        if (editor) {
+          e.preventDefault();
+          setEditor(null);
+          return;
+        }
+        if (onBackToLibrary) {
+          e.preventDefault();
+          onBackToLibrary();
+          return;
+        }
+      }
+
+      if (hasListOverlayOpen || marquee.selectionMode) return;
+
+      if (matchesShortcut(e, shortcuts.focusSearch)) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      const isPrevTab = matchesShortcut(e, shortcuts.prevEpisode);
+      const isNextTab = matchesShortcut(e, shortcuts.nextEpisode);
+      if (isPrevTab || isNextTab) {
+        e.preventDefault();
+        const allTabs: ActiveTabMode[] = [
+          ...lists.map((pl): ActiveTabMode => ({ kind: "list", listId: pl.id })),
+          { kind: "good_doujin" },
+          { kind: "read_review" },
+        ];
+        if (allTabs.length <= 1) return;
+        const curIdx = allTabs.findIndex((t) =>
+          t.kind === "list" && activeTab.kind === "list"
+            ? t.listId === activeTab.listId
+            : t.kind === activeTab.kind,
+        );
+        const base = curIdx >= 0 ? curIdx : 0;
+        const nextIdx =
+          (base + (isNextTab ? 1 : -1) + allTabs.length) % allTabs.length;
+        setActiveTab(allTabs[nextIdx]);
+        return;
+      }
+
+      if (onRandomPick && matchesShortcut(e, shortcuts.randomGoodDoujin)) {
+        e.preventDefault();
+        onRandomPick({ pool: "good_doujin" });
+      } else if (onRandomPick && matchesShortcut(e, shortcuts.randomFiltered)) {
+        e.preventDefault();
+        if (activeTab.kind === "list") {
+          onRandomPick({ pool: "filtered", personal_list_id: activeTab.listId });
+        } else if (activeTab.kind === "good_doujin") {
+          onRandomPick({ pool: "good_doujin" });
+        } else {
+          onRandomPick({ pool: "filtered" });
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    suspended,
+    hasListOverlayOpen,
+    marquee,
+    entryMenu,
+    listTabMenu,
+    chapterMenu,
+    folderNodeMenu,
+    openToolbarMenu,
+    openedFolderModal,
+    pickerTarget,
+    movingItemIds,
+    editingNoteItem,
+    deletingList,
+    editor,
+    lists,
+    activeTab,
+    shortcuts.goBack,
+    shortcuts.focusSearch,
+    shortcuts.prevEpisode,
+    shortcuts.nextEpisode,
+    shortcuts.randomFiltered,
+    shortcuts.randomGoodDoujin,
+    onRandomPick,
+    onBackToLibrary,
+  ]);
 
   // 展开选中的折叠合集节点为全部命中条目/篇目 ID（保证批量操作对整组原子生效）
   const selectedExpandedIds = useMemo(() => {
@@ -1207,6 +1453,8 @@ export function PersonalListsView({
         : (entry.chapter_title ?? entry.work_title)
       : entry.work_title;
     const selKey = `e:${entry.id}`;
+    const navIdx = navIndexByKey.get(selKey) ?? -1;
+    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(selKey);
     const prog =
       isChapter && entry.chapter_page_count
@@ -1223,6 +1471,7 @@ export function PersonalListsView({
         key={entry.id}
         data-selectable-card="true"
         data-selectable-id={selKey}
+        data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
         onClick={(e) => {
           if (marquee.handleItemClick(e, selKey)) return;
           if (entry.chapter_id !== null) {
@@ -1239,7 +1488,11 @@ export function PersonalListsView({
           setEntryMenu({ x: e.clientX, y: e.clientY, entry });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected ? SELECTED_GRID_CARD_CLASS : ""
+          isSelected
+            ? SELECTED_GRID_CARD_CLASS
+            : isKbFocused
+              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+              : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -1339,6 +1592,8 @@ export function PersonalListsView({
         : (entry.chapter_title ?? entry.work_title)
       : entry.work_title;
     const selKey = `e:${entry.id}`;
+    const navIdx = navIndexByKey.get(selKey) ?? -1;
+    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(selKey);
 
     return (
@@ -1346,6 +1601,7 @@ export function PersonalListsView({
         key={entry.id}
         data-selectable-card="true"
         data-selectable-id={selKey}
+        data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
         onClick={(e) => {
           if (marquee.handleItemClick(e, selKey)) return;
           if (entry.chapter_id !== null) {
@@ -1364,7 +1620,9 @@ export function PersonalListsView({
         className={`group flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
-            : "hover:bg-surface-container-high"
+            : isKbFocused
+              ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
+              : "hover:bg-surface-container-high"
         }`}
       >
         {marquee.selectionMode && (
@@ -1422,6 +1680,8 @@ export function PersonalListsView({
         ? ch.good_doujin_at
         : (ch.marked_read_at ?? ch.last_read_at);
     const selKey = `c:${ch.id}`;
+    const navIdx = navIndexByKey.get(selKey) ?? -1;
+    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(selKey);
 
     return (
@@ -1429,6 +1689,7 @@ export function PersonalListsView({
         key={ch.id}
         data-selectable-card="true"
         data-selectable-id={selKey}
+        data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
         onClick={(e) => {
           if (marquee.handleItemClick(e, selKey)) return;
           onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
@@ -1438,7 +1699,11 @@ export function PersonalListsView({
           setChapterMenu({ x: e.clientX, y: e.clientY, chapter: ch });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected ? SELECTED_GRID_CARD_CLASS : ""
+          isSelected
+            ? SELECTED_GRID_CARD_CLASS
+            : isKbFocused
+              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+              : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -1538,6 +1803,8 @@ export function PersonalListsView({
         ? ch.good_doujin_at
         : (ch.marked_read_at ?? ch.last_read_at);
     const selKey = `c:${ch.id}`;
+    const navIdx = navIndexByKey.get(selKey) ?? -1;
+    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(selKey);
 
     return (
@@ -1545,6 +1812,7 @@ export function PersonalListsView({
         key={ch.id}
         data-selectable-card="true"
         data-selectable-id={selKey}
+        data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
         onClick={(e) => {
           if (marquee.handleItemClick(e, selKey)) return;
           onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
@@ -1556,7 +1824,9 @@ export function PersonalListsView({
         className={`flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
-            : "hover:bg-surface-container-high"
+            : isKbFocused
+              ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
+              : "hover:bg-surface-container-high"
         }`}
       >
         {marquee.selectionMode && (
@@ -1620,12 +1890,15 @@ export function PersonalListsView({
       node.episodeTotal && node.episodeTotal > 0
         ? `命中 ${node.entries.length}/${node.episodeTotal} 话`
         : `命中 ${node.entries.length} 话`;
+    const navIdx = navIndexByKey.get(node.key) ?? -1;
+    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(node.key);
     return (
       <article
         key={node.key}
         data-selectable-card="true"
         data-selectable-id={node.key}
+        data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
         onClick={(e) => {
           if (marquee.handleItemClick(e, node.key)) return;
           setOpenedFolderModal({
@@ -1647,7 +1920,11 @@ export function PersonalListsView({
           });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected ? SELECTED_GRID_CARD_CLASS : ""
+          isSelected
+            ? SELECTED_GRID_CARD_CLASS
+            : isKbFocused
+              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+              : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -1708,12 +1985,15 @@ export function PersonalListsView({
       node.episodeTotal && node.episodeTotal > 0
         ? `命中 ${node.entries.length}/${node.episodeTotal} 话`
         : `命中 ${node.entries.length} 话`;
+    const navIdx = navIndexByKey.get(node.key) ?? -1;
+    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(node.key);
     return (
       <div
         key={node.key}
         data-selectable-card="true"
         data-selectable-id={node.key}
+        data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
         onClick={(e) => {
           if (marquee.handleItemClick(e, node.key)) return;
           setOpenedFolderModal({
@@ -1737,7 +2017,9 @@ export function PersonalListsView({
         className={`group flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
-            : "hover:bg-surface-container-high"
+            : isKbFocused
+              ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
+              : "hover:bg-surface-container-high"
         }`}
       >
         {marquee.selectionMode && (
@@ -1781,12 +2063,15 @@ export function PersonalListsView({
     const coverSrc = node.folderId
       ? folderCoverUrl(node.folderId)
       : chapterCoverUrl(first.id, first.cover_version);
+    const navIdx = navIndexByKey.get(node.key) ?? -1;
+    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(node.key);
     return (
       <article
         key={node.key}
         data-selectable-card="true"
         data-selectable-id={node.key}
+        data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
         onClick={(e) => {
           if (marquee.handleItemClick(e, node.key)) return;
           setOpenedFolderModal({
@@ -1807,7 +2092,11 @@ export function PersonalListsView({
           });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected ? SELECTED_GRID_CARD_CLASS : ""
+          isSelected
+            ? SELECTED_GRID_CARD_CLASS
+            : isKbFocused
+              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+              : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -1867,12 +2156,15 @@ export function PersonalListsView({
     const coverSrc = node.folderId
       ? folderCoverUrl(node.folderId)
       : chapterCoverUrl(first.id, first.cover_version);
+    const navIdx = navIndexByKey.get(node.key) ?? -1;
+    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(node.key);
     return (
       <div
         key={node.key}
         data-selectable-card="true"
         data-selectable-id={node.key}
+        data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
         onClick={(e) => {
           if (marquee.handleItemClick(e, node.key)) return;
           setOpenedFolderModal({
@@ -1895,7 +2187,9 @@ export function PersonalListsView({
         className={`flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
-            : "hover:bg-surface-container-high"
+            : isKbFocused
+              ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
+              : "hover:bg-surface-container-high"
         }`}
       >
         {marquee.selectionMode && (
@@ -2107,10 +2401,11 @@ export function PersonalListsView({
             <div className="relative w-56 max-w-full xl:w-64">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
               <input
+                ref={searchInputRef}
                 type="text"
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
-                placeholder="筛选名称或备注"
+                placeholder={`筛选名称或备注 (${formatShortcutLabel(shortcuts.focusSearch)})`}
                 className="h-8 w-full rounded-full bg-surface-container-high pr-7 pl-8 text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:outline-none"
               />
               {queryText && (

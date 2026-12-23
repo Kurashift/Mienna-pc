@@ -103,12 +103,13 @@ interface ReaderViewProps {
     token: number;
   } | null;
   onQueueDeletePages: (chapterId: number, entryNames: string[]) => void;
-  onClose: (currentWorkId?: number) => void;
-  onOpenWorkDetail: (workId: number) => void;
+  onClose: (currentWorkId?: number, lastPos?: RandomHistoryEntry) => void;
+  onOpenWorkDetail: (workId: number, lastPos?: RandomHistoryEntry) => void;
   onSelectChapter: (
     chapterId: number,
     initialPage?: number,
     entryDirection?: ChapterEntryDirection,
+    departingPos?: RandomHistoryEntry,
   ) => void;
   onRandomNext: (
     pool: RandomPoolKind,
@@ -1332,18 +1333,32 @@ export function ReaderView({
   );
 
   const handleCloseSafely = useCallback(() => {
+    const wid = payload?.chapter.work_id;
+    const lastPos: RandomHistoryEntry | undefined =
+      wid !== undefined
+        ? {
+            workId: wid,
+            chapterId,
+            pageIndex: latestReportedPageRef.current,
+          }
+        : undefined;
     void flushExitProgress().finally(() => {
-      onClose(payload?.chapter.work_id);
+      onClose(wid, lastPos);
     });
-  }, [flushExitProgress, onClose, payload]);
+  }, [chapterId, flushExitProgress, onClose, payload]);
 
   const handleOpenWorkDetailSafely = useCallback(() => {
     if (!payload) return;
     const wid = payload.chapter.work_id;
+    const lastPos: RandomHistoryEntry = {
+      workId: wid,
+      chapterId,
+      pageIndex: latestReportedPageRef.current,
+    };
     void flushExitProgress().finally(() => {
-      onOpenWorkDetail(wid);
+      onOpenWorkDetail(wid, lastPos);
     });
-  }, [payload, flushExitProgress, onOpenWorkDetail]);
+  }, [chapterId, payload, flushExitProgress, onOpenWorkDetail]);
 
   const handleSwitchEpisode = useCallback(
     (
@@ -1359,12 +1374,19 @@ export function ReaderView({
         overrideInitialPage !== undefined
           ? overrideInitialPage
           : resolveResumePageIndex(target);
+      const departingPos: RandomHistoryEntry | undefined = payload
+        ? {
+            workId: payload.chapter.work_id,
+            chapterId,
+            pageIndex: latestReportedPageRef.current,
+          }
+        : undefined;
       setEpisodesOpen(false);
       void flushExitProgress().finally(() => {
-        onSelectChapter(target.id, nextInitialPage, entryDir);
+        onSelectChapter(target.id, nextInitialPage, entryDir, departingPos);
       });
     },
-    [chapterId, flushExitProgress, onSelectChapter],
+    [chapterId, flushExitProgress, onSelectChapter, payload],
   );
 
   const handleGoNextEpisode = useCallback(
@@ -2079,7 +2101,7 @@ export function ReaderView({
         if (canStepBackRandom) {
           handleTriggerRandomBack();
         } else {
-          showToast("暂无上一随机记录");
+          showToast("已是本轮最早阅读记录");
         }
         return;
       }
@@ -2818,8 +2840,8 @@ export function ReaderView({
             onClick={handleTriggerRandomBack}
             title={
               canStepBackRandom
-                ? `上一随机 (${formatShortcutLabel(shortcuts.randomBack)})`
-                : "暂无上一随机记录"
+                ? `上一本 (${formatShortcutLabel(shortcuts.randomBack)})`
+                : "已是本轮最早阅读记录"
             }
             className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
               canStepBackRandom

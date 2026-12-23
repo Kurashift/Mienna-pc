@@ -143,6 +143,9 @@ interface LibraryViewProps {
   refreshSignal: number;
   locateWorkSignal?: { workId: number | null; token: number } | null;
   suspended?: boolean;
+  onFocusRail?: () => void;
+  enterFocusSignal?: number;
+  clearFocusSignal?: number;
   sourceMode?: LibrarySourceMode;
   phoneOnline?: boolean;
   phoneDeviceName?: string;
@@ -291,6 +294,9 @@ export function LibraryView({
   refreshSignal,
   locateWorkSignal = null,
   suspended = false,
+  onFocusRail,
+  enterFocusSignal = 0,
+  clearFocusSignal = 0,
   sourceMode = "local",
   phoneOnline = false,
   phoneDeviceName = "",
@@ -819,9 +825,12 @@ export function LibraryView({
     containerRef: galleryScrollRef,
     itemCount: navOrderedWorks.length,
     shortcuts,
-    disabled: hasModalOpen || marquee.selectionMode,
+    disabled: suspended || hasModalOpen || marquee.selectionMode,
     layout: displayMode === "list" ? "list" : "grid",
     resetKey: `${selectedRootId ?? "all"}-${selectedCategoryId ?? "all"}-${selectedPersonalListId ?? "all"}-${statusFilter}-${markMode}-${debouncedQuery}-${displayMode}`,
+    onBoundaryLeft: onFocusRail,
+    enterFocusSignal,
+    clearFocusSignal,
     onConfirm: (idx) => {
       const work = navOrderedWorks[idx];
       if (work) {

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 import {
   isEditableElement,
   matchesShortcut,
+  matchesShortcutWithShift,
   resolveNavDirection,
   type NavDirection,
   type ShortcutMap,
@@ -24,6 +25,14 @@ interface UseKeyboardGridNavOptions {
   initiallyActive?: boolean;
   /** 按确认键（Space / Enter / Num5）时回调 */
   onConfirm: (index: number) => void;
+  /** 按 Shift + 确认键时的次动作回调（如在历史/清单页直达作品详情） */
+  onShiftConfirm?: (index: number) => void;
+  /** 焦点处于最左边界并继续按左方向键时回调（用于滑入左侧导航栏） */
+  onBoundaryLeft?: () => void;
+  /** 外部主动交还焦点给内容区时递增，立即点亮焦点框 */
+  enterFocusSignal?: number;
+  /** 外部收回焦点时递增，隐藏焦点框但保留上次下标 */
+  clearFocusSignal?: number;
   /** 任意条目重置信号（例如切换筛选或目录时重置焦点） */
   resetKey?: string | number;
 }
@@ -103,6 +112,18 @@ function findVerticalNeighbor(
   return cur;
 }
 
+function isAtGridLeftEdge(cards: CardRect[], currentIdx: number): boolean {
+  const curCard = cards.find((c) => c.index === currentIdx);
+  if (!curCard) return currentIdx === 0;
+  const band = Math.max(24, (curCard.bottom - curCard.top) * 0.55);
+  return !cards.some(
+    (c) =>
+      c.index !== curCard.index &&
+      Math.abs(c.cy - curCard.cy) <= band &&
+      c.cx < curCard.cx - 8,
+  );
+}
+
 /**
  * 静默式网格/列表单手键盘导航 Hook：
  * - 鼠标浏览时完全静默不显示焦点框；
@@ -119,6 +140,10 @@ export function useKeyboardGridNav({
   initialIndex = 0,
   initiallyActive = false,
   onConfirm,
+  onShiftConfirm,
+  onBoundaryLeft,
+  enterFocusSignal = 0,
+  clearFocusSignal = 0,
   resetKey,
 }: UseKeyboardGridNavOptions) {
   const [focusedIndex, setFocusedIndex] = useState<number | null>(
@@ -136,7 +161,13 @@ export function useKeyboardGridNav({
   activeRef.current = keyboardActive;
   const onConfirmRef = useRef(onConfirm);
   onConfirmRef.current = onConfirm;
+  const onShiftConfirmRef = useRef(onShiftConfirm);
+  onShiftConfirmRef.current = onShiftConfirm;
+  const onBoundaryLeftRef = useRef(onBoundaryLeft);
+  onBoundaryLeftRef.current = onBoundaryLeft;
   const lastMousePosRef = useRef<{ x: number; y: number } | null>(null);
+  const lastEnterSignalRef = useRef<number>(enterFocusSignal);
+  const lastClearSignalRef = useRef<number>(clearFocusSignal);
 
   // 筛选/目录切换时重置焦点
   useEffect(() => {
@@ -176,6 +207,29 @@ export function useKeyboardGridNav({
     [containerRef],
   );
 
+  // 外部交还焦点（如从左侧导航栏按 D/Space 进入内容区）
+  useEffect(() => {
+    if (enterFocusSignal === lastEnterSignalRef.current) return;
+    lastEnterSignalRef.current = enterFocusSignal;
+    if (enterFocusSignal <= 0 || itemCount <= 0) return;
+    const prev = focusedRef.current;
+    const targetIdx =
+      prev !== null
+        ? Math.min(Math.max(0, prev), itemCount - 1)
+        : Math.min(Math.max(0, initialIndex), itemCount - 1);
+    setFocusedIndex(targetIdx);
+    setKeyboardActive(true);
+    requestAnimationFrame(() => scrollIndexIntoView(targetIdx));
+  }, [enterFocusSignal, itemCount, initialIndex, scrollIndexIntoView]);
+
+  // 外部收回焦点（如切入左侧导航栏焦点时）
+  useEffect(() => {
+    if (clearFocusSignal === lastClearSignalRef.current) return;
+    lastClearSignalRef.current = clearFocusSignal;
+    if (clearFocusSignal <= 0) return;
+    setKeyboardActive(false);
+  }, [clearFocusSignal]);
+
   // 仅当真正移动鼠标（> 10px）时退出键盘焦点态，避免滚动导致光标相对移动误取消
   useEffect(() => {
     if (disabled || !keyboardActive) return;
@@ -214,12 +268,30 @@ export function useKeyboardGridNav({
       let next = current;
 
       if (layout === "list") {
+        if (dir === "left" && onBoundaryLeftRef.current) {
+          setKeyboardActive(false);
+          onBoundaryLeftRef.current();
+          return;
+        }
         if (dir === "up" || dir === "left") {
           next = Math.max(0, current - step);
         } else {
           next = Math.min(itemCount - 1, current + step);
         }
       } else if (dir === "left") {
+        if (onBoundaryLeftRef.current) {
+          const container = containerRef.current;
+          const cards = container ? collectNavCards(container) : [];
+          if (
+            cards.length > 0
+              ? isAtGridLeftEdge(cards, current)
+              : current === 0
+          ) {
+            setKeyboardActive(false);
+            onBoundaryLeftRef.current();
+            return;
+          }
+        }
         next = Math.max(0, current - (fast ? 5 : 1));
       } else if (dir === "right") {
         next = Math.min(itemCount - 1, current + (fast ? 5 : 1));
@@ -251,13 +323,19 @@ export function useKeyboardGridNav({
         return;
       }
 
-      if (
-        activeRef.current &&
-        focusedRef.current !== null &&
-        matchesShortcut(e, shortcuts.confirm)
-      ) {
-        e.preventDefault();
-        onConfirmRef.current(focusedRef.current);
+      if (activeRef.current && focusedRef.current !== null) {
+        if (
+          onShiftConfirmRef.current &&
+          matchesShortcutWithShift(e, shortcuts.confirm)
+        ) {
+          e.preventDefault();
+          onShiftConfirmRef.current(focusedRef.current);
+          return;
+        }
+        if (matchesShortcut(e, shortcuts.confirm)) {
+          e.preventDefault();
+          onConfirmRef.current(focusedRef.current);
+        }
       }
     };
 

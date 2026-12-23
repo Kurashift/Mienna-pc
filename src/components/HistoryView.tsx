@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   CheckCircle2,
@@ -29,8 +29,15 @@ import {
   type ReadingOverview,
   type UnifiedHistoryEntry,
 } from "../api/client";
+import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
 import type { ShowUndoFn } from "../hooks/useUndoPill";
 import { computeChapterProgressUi } from "../reader/readingSession";
+import {
+  formatShortcutLabel,
+  isEditableElement,
+  matchesShortcut,
+  useShortcuts,
+} from "../shortcuts";
 import {
   ConfirmDialog,
   ContextMenu,
@@ -45,6 +52,11 @@ interface HistoryViewProps {
   onNotify: (msg: string) => void;
   onShowUndo: ShowUndoFn;
   refreshSignal: number;
+  suspended?: boolean;
+  onFocusRail?: () => void;
+  enterFocusSignal?: number;
+  clearFocusSignal?: number;
+  onBackToLibrary?: () => void;
 }
 
 function formatTimeOfDay(ms: number): string {
@@ -138,7 +150,15 @@ export function HistoryView({
   onNotify,
   onShowUndo,
   refreshSignal,
+  suspended = false,
+  onFocusRail,
+  enterFocusSignal = 0,
+  clearFocusSignal = 0,
+  onBackToLibrary,
 }: HistoryViewProps) {
+  const { shortcuts } = useShortcuts();
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const [groupMode, setGroupMode] = useState<HistoryGroupMode>(
     loadHistoryGroupMode,
   );
@@ -225,6 +245,119 @@ export function HistoryView({
     }
     return result;
   }, [items]);
+
+  const flatEntries = useMemo(
+    () => grouped.flatMap((g) => g.entries),
+    [grouped],
+  );
+  const entryIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    flatEntries.forEach((e, i) => map.set(e.entry_key, i));
+    return map;
+  }, [flatEntries]);
+
+  const hasOverlayOpen =
+    confirmClearOpen || listPickerChapter !== null || menuState !== null;
+
+  const kbNav = useKeyboardGridNav({
+    containerRef: scrollRef,
+    itemCount: flatEntries.length,
+    shortcuts,
+    disabled: suspended || hasOverlayOpen,
+    layout: "list",
+    resetKey: `${groupMode}-${debouncedQuery}`,
+    onBoundaryLeft: onFocusRail,
+    enterFocusSignal,
+    clearFocusSignal,
+    onConfirm: (idx) => {
+      const entry = flatEntries[idx];
+      if (!entry) return;
+      if (entry.chapter) {
+        onOpenReader(
+          entry.chapter.id,
+          entry.chapter.is_read ? 0 : entry.chapter.read_page,
+        );
+      } else {
+        onNotify("该记录来自手机，本机暂无对应文件");
+      }
+    },
+    onShiftConfirm: (idx) => {
+      const entry = flatEntries[idx];
+      if (!entry) return;
+      const wid = entry.chapter?.work_id ?? entry.work_id;
+      if (wid) {
+        onOpenWork(wid);
+      } else {
+        onNotify("该记录来自手机，本机暂无对应作品");
+      }
+    },
+  });
+
+  // 历史页快捷键：Ctrl+F 搜索、Q/E 切换「按作品/按篇目」、Tab/Esc 逐层关闭或退回藏库
+  useEffect(() => {
+    if (suspended) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditableElement(e.target)) {
+        if (
+          e.key === "Escape" &&
+          document.activeElement === searchInputRef.current
+        ) {
+          e.preventDefault();
+          searchInputRef.current?.blur();
+        }
+        return;
+      }
+      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
+        if (menuState) {
+          e.preventDefault();
+          setMenuState(null);
+          return;
+        }
+        if (listPickerChapter) {
+          e.preventDefault();
+          setListPickerChapter(null);
+          return;
+        }
+        if (confirmClearOpen) {
+          e.preventDefault();
+          setConfirmClearOpen(false);
+          return;
+        }
+        if (onBackToLibrary) {
+          e.preventDefault();
+          onBackToLibrary();
+          return;
+        }
+      }
+      if (hasOverlayOpen) return;
+
+      if (matchesShortcut(e, shortcuts.focusSearch)) {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if (
+        matchesShortcut(e, shortcuts.prevEpisode) ||
+        matchesShortcut(e, shortcuts.nextEpisode)
+      ) {
+        e.preventDefault();
+        updateGroupMode(groupMode === "work" ? "chapter" : "work");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    suspended,
+    hasOverlayOpen,
+    menuState,
+    listPickerChapter,
+    confirmClearOpen,
+    groupMode,
+    shortcuts.goBack,
+    shortcuts.focusSearch,
+    shortcuts.prevEpisode,
+    shortcuts.nextEpisode,
+    updateGroupMode,
+    onBackToLibrary,
+  ]);
 
   const handleHideEntry = async (entry: UnifiedHistoryEntry) => {
     const hideWorkAll =
@@ -426,10 +559,11 @@ export function HistoryView({
           <div className="relative w-56 max-w-full">
             <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />
             <input
+              ref={searchInputRef}
               type="text"
               value={queryText}
               onChange={(e) => setQueryText(e.target.value)}
-              placeholder="搜索历史"
+              placeholder={`搜索历史 (${formatShortcutLabel(shortcuts.focusSearch)})`}
               className="h-8 w-full rounded-full bg-surface-container-high pr-7 pl-8 text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:outline-none"
             />
             {queryText && (
@@ -456,7 +590,7 @@ export function HistoryView({
         </div>
       </header>
 
-      <div className="min-h-0 flex-1 overflow-y-auto p-6">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto p-6">
         {!loading && items.length === 0 ? (
           <div className="flex h-64 flex-col items-center justify-center gap-2 text-on-surface-variant">
             <Clock className="h-7 w-7 opacity-40" />
@@ -472,6 +606,9 @@ export function HistoryView({
                 <div className="flex shrink-0 flex-col divide-y divide-outline-variant/40 overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-low">
                   {group.entries.map((entry) => {
                     const ch = entry.chapter;
+                    const navIdx = entryIndexMap.get(entry.entry_key) ?? -1;
+                    const isKbFocused =
+                      navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
                     const prog = ch
                       ? computeChapterProgressUi(
                           ch.read_page,
@@ -484,6 +621,7 @@ export function HistoryView({
                     return (
                       <div
                         key={entry.entry_key}
+                        data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
                         onClick={() => {
                           if (ch) {
                             onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
@@ -498,6 +636,10 @@ export function HistoryView({
                           });
                         }}
                         className={`group flex shrink-0 items-center gap-4 px-4 py-3 transition-colors ${
+                          isKbFocused
+                            ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
+                            : ""
+                        } ${
                           ch
                             ? "cursor-pointer hover:bg-surface-container-high"
                             : "cursor-default hover:bg-surface-container/70"
