@@ -776,36 +776,12 @@ fn work_scope_cte_and_params(
                 AND (pli_ts.chapter_id IS NULL OR (c_ts.id IS NOT NULL AND c_ts.deleted_at IS NULL)))"
         )
     } else {
-        "MAX(cea.entry_flagged_at)".to_string()
+        "MAX(cf.marked_at)".to_string()
     };
 
     let where_sql = clauses.join(" AND ");
     let cte = format!(
-        "WITH chapter_entry_agg AS (
-            SELECT
-                c.work_id,
-                COALESCE(c.folder_rel_path, 'ch:' || c.id) AS entry_key,
-                CASE
-                    WHEN COUNT(c.id) > 0 AND SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) = COUNT(c.id)
-                    THEN 1 ELSE 0
-                END AS is_entry_read,
-                MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS is_entry_started,
-                MAX(CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS is_entry_gd,
-                MAX(CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS is_entry_flagged,
-                MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN c.last_read_at ELSE NULL END) AS entry_last_read_at,
-                MAX(CASE WHEN c.last_opened_at IS NULL AND c.last_read_at IS NULL THEN NULL ELSE MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) END) AS entry_last_opened_at,
-                MAX(COALESCE(c.marked_read_at, c.last_read_at, c.updated_at)) AS entry_finished_at,
-                MAX(gd.marked_at) AS entry_good_doujin_at,
-                MAX(cf.marked_at) AS entry_flagged_at,
-                MAX(c.translated_title) AS entry_translated_title
-            FROM chapters c
-            JOIN works w ON w.id = c.work_id
-            LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
-            LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
-            WHERE {where_sql} AND c.deleted_at IS NULL
-            GROUP BY c.work_id, COALESCE(c.folder_rel_path, 'ch:' || c.id)
-        ),
-        scoped_works AS (
+        "WITH scoped_works AS (
             SELECT
                 w.id,
                 w.sync_uid,
@@ -815,7 +791,7 @@ fn work_scope_cte_and_params(
                 w.original_title,
                 w.translated_title,
                 CASE
-                    WHEN w.is_single_chapter = 1 THEN COALESCE(NULLIF(TRIM(MAX(cea.entry_translated_title)), ''), NULLIF(TRIM(w.translated_title), ''), w.original_title)
+                    WHEN w.is_single_chapter = 1 THEN COALESCE(NULLIF(TRIM(MAX(c.translated_title)), ''), NULLIF(TRIM(w.translated_title), ''), w.original_title)
                     ELSE COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title)
                 END AS display_title,
                 w.artist,
@@ -831,24 +807,27 @@ fn work_scope_cte_and_params(
                 COALESCE(NULLIF(w.date_added, 0), w.created_at) AS date_added,
                 MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0)) AS cover_version,
                 w.updated_at,
-                COUNT(cea.entry_key) AS chapter_count,
-                SUM(cea.is_entry_read) AS read_chapter_count,
-                SUM(cea.is_entry_started) AS started_chapter_count,
-                SUM(cea.is_entry_gd) AS good_doujin_count,
-                SUM(cea.is_entry_flagged) AS flagged_count,
-                MAX(cea.entry_last_read_at) AS last_read_at,
-                MAX(cea.entry_last_opened_at) AS last_opened_at,
+                COUNT(c.id) AS chapter_count,
+                SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) AS read_chapter_count,
+                SUM(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS started_chapter_count,
+                SUM(CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS good_doujin_count,
+                SUM(CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS flagged_count,
+                MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN c.last_read_at ELSE NULL END) AS last_read_at,
+                MAX(CASE WHEN c.last_opened_at IS NULL AND c.last_read_at IS NULL THEN NULL ELSE MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) END) AS last_opened_at,
                 CASE
-                    WHEN COUNT(cea.entry_key) > 0 AND SUM(cea.is_entry_read) = COUNT(cea.entry_key)
-                    THEN MAX(cea.entry_finished_at)
+                    WHEN COUNT(c.id) > 0 AND SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) = COUNT(c.id)
+                    THEN MAX(COALESCE(c.marked_read_at, c.last_read_at, c.updated_at))
                     ELSE NULL
                 END AS finished_at,
-                MAX(cea.entry_good_doujin_at) AS good_doujin_at,
+                MAX(gd.marked_at) AS good_doujin_at,
                 {flagged_at_expr} AS flagged_at,
                 0 AS first_chapter_id,
                 0 AS resume_chapter_id
-            FROM works w
-            JOIN chapter_entry_agg cea ON cea.work_id = w.id
+            FROM chapters c
+            JOIN works w ON w.id = c.work_id
+            LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+            LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
+            WHERE {where_sql} AND c.deleted_at IS NULL
             GROUP BY w.id
         ),
         classified AS (
@@ -1226,30 +1205,7 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
 }
 
 pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetailResponse> {
-    let sql = "WITH chapter_entry_agg AS (
-        SELECT
-            c.work_id,
-            COALESCE(c.folder_rel_path, 'ch:' || c.id) AS entry_key,
-            CASE
-                WHEN COUNT(c.id) > 0 AND SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) = COUNT(c.id)
-                THEN 1 ELSE 0
-            END AS is_entry_read,
-            MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS is_entry_started,
-            MAX(CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS is_entry_gd,
-            MAX(CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS is_entry_flagged,
-            MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN c.last_read_at ELSE NULL END) AS entry_last_read_at,
-            MAX(CASE WHEN c.last_opened_at IS NULL AND c.last_read_at IS NULL THEN NULL ELSE MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) END) AS entry_last_opened_at,
-            MAX(COALESCE(c.marked_read_at, c.last_read_at, c.updated_at)) AS entry_finished_at,
-            MAX(gd.marked_at) AS entry_good_doujin_at,
-            MAX(cf.marked_at) AS entry_flagged_at,
-            MAX(c.translated_title) AS entry_translated_title
-        FROM chapters c
-        LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
-        LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
-        WHERE c.work_id = ?1 AND c.deleted_at IS NULL
-        GROUP BY c.work_id, COALESCE(c.folder_rel_path, 'ch:' || c.id)
-    ),
-    scoped_works AS (
+    let sql = "WITH scoped_works AS (
         SELECT
             w.id,
             w.sync_uid,
@@ -1259,7 +1215,7 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
             w.original_title,
             w.translated_title,
             CASE
-                WHEN w.is_single_chapter = 1 THEN COALESCE(NULLIF(TRIM(MAX(cea.entry_translated_title)), ''), NULLIF(TRIM(w.translated_title), ''), w.original_title)
+                WHEN w.is_single_chapter = 1 THEN COALESCE(NULLIF(TRIM(MAX(c.translated_title)), ''), NULLIF(TRIM(w.translated_title), ''), w.original_title)
                 ELSE COALESCE(NULLIF(TRIM(w.translated_title), ''), w.original_title)
             END AS display_title,
             w.artist,
@@ -1275,20 +1231,20 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
             COALESCE(NULLIF(w.date_added, 0), w.created_at) AS date_added,
             MAX(w.updated_at, COALESCE(w.custom_cover_updated_at, 0)) AS cover_version,
             w.updated_at,
-            COUNT(cea.entry_key) AS chapter_count,
-            SUM(cea.is_entry_read) AS read_chapter_count,
-            SUM(cea.is_entry_started) AS started_chapter_count,
-            SUM(cea.is_entry_gd) AS good_doujin_count,
-            SUM(cea.is_entry_flagged) AS flagged_count,
-            MAX(cea.entry_last_read_at) AS last_read_at,
-            MAX(cea.entry_last_opened_at) AS last_opened_at,
+            COUNT(c.id) AS chapter_count,
+            SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) AS read_chapter_count,
+            SUM(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS started_chapter_count,
+            SUM(CASE WHEN gd.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS good_doujin_count,
+            SUM(CASE WHEN cf.chapter_id IS NOT NULL THEN 1 ELSE 0 END) AS flagged_count,
+            MAX(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN c.last_read_at ELSE NULL END) AS last_read_at,
+            MAX(CASE WHEN c.last_opened_at IS NULL AND c.last_read_at IS NULL THEN NULL ELSE MAX(COALESCE(c.last_opened_at, 0), COALESCE(c.last_read_at, 0)) END) AS last_opened_at,
             CASE
-                WHEN COUNT(cea.entry_key) > 0 AND SUM(cea.is_entry_read) = COUNT(cea.entry_key)
-                THEN MAX(cea.entry_finished_at)
+                WHEN COUNT(c.id) > 0 AND SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) = COUNT(c.id)
+                THEN MAX(COALESCE(c.marked_read_at, c.last_read_at, c.updated_at))
                 ELSE NULL
             END AS finished_at,
-            MAX(cea.entry_good_doujin_at) AS good_doujin_at,
-            MAX(cea.entry_flagged_at) AS flagged_at,
+            MAX(gd.marked_at) AS good_doujin_at,
+            MAX(cf.marked_at) AS flagged_at,
             (SELECT c1.id FROM chapters c1
              WHERE c1.work_id = w.id AND c1.deleted_at IS NULL
              ORDER BY c1.rel_path ASC LIMIT 1) AS first_chapter_id,
@@ -1309,7 +1265,9 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
                  ORDER BY c5.rel_path ASC LIMIT 1)
             ) AS resume_chapter_id
         FROM works w
-        JOIN chapter_entry_agg cea ON cea.work_id = w.id
+        JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
+        LEFT JOIN good_doujins gd ON gd.chapter_id = c.id AND gd.deleted_at IS NULL
+        LEFT JOIN chapter_flags cf ON cf.chapter_id = c.id AND cf.deleted_at IS NULL
         WHERE w.id = ?1 AND w.deleted_at IS NULL
         GROUP BY w.id
     )
@@ -5528,10 +5486,10 @@ mod tests {
             ep_ids.push(conn.last_insert_rowid());
         }
 
-        // 1) 顶层计数：直属单篇 + 文件夹 = 2 本，未读 = 2 本（因文件夹仍有未读话）
+        // 1) 按实际篇目汇总计数（与 Mihon Vienna 本地藏库一致）：直属 1 篇 + 子文件夹 10 话 = 11 篇，已读 1 篇
         let detail = get_work_detail(&conn, wid).unwrap();
-        assert_eq!(detail.work.chapter_count, 2);
-        assert_eq!(detail.work.read_chapter_count, 0);
+        assert_eq!(detail.work.chapter_count, 11);
+        assert_eq!(detail.work.read_chapter_count, 1);
         assert_eq!(detail.folders.len(), 1);
         assert_eq!(detail.folders[0].id, fid);
         assert_eq!(detail.folders[0].episode_count, 10);
@@ -5549,14 +5507,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(listed.items.len(), 1);
-        assert_eq!(listed.items[0].chapter_count, 2);
-        assert_eq!(listed.items[0].read_chapter_count, 0);
+        assert_eq!(listed.items[0].chapter_count, 11);
+        assert_eq!(listed.items[0].read_chapter_count, 1);
         assert_eq!(
             listed.items[0].matched_chapter_title.as_deref(),
             Some("超长连载中文名")
         );
 
-        // 3) 整组标已读 -> 顶层已读数升至 1；再标回未读恢复
+        // 3) 整组标已读 -> 实际已读篇数升至 10；再标回未读恢复
         let after_read = batch_folder_action(
             &mut conn,
             fid,
@@ -5569,7 +5527,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(after_read.work.read_chapter_count, 1);
+        assert_eq!(after_read.work.read_chapter_count, 10);
         assert_eq!(after_read.folders[0].read_episode_count, 10);
 
         // 重置为第 1 话已读、第 2~10 话未读

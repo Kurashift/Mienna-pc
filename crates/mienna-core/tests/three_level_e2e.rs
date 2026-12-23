@@ -113,8 +113,8 @@ fn three_level_sample_e2e_scan_random_sync_and_tachibk_roundtrip() {
         let works = list_works(&conn, &WorksQuery::default()).unwrap();
         assert_eq!(works.items.len(), 1);
         let w = &works.items[0];
-        // 顶层计数：OneShot + LooseDir + MultiEpSeries = 3（文件夹算 1 本）
-        assert_eq!(w.chapter_count, 3);
+        // 按实际篇目数汇总（与 Mihon Vienna 本地藏库一致）：1 OneShot + 1 LooseDir + 3 MultiEpSeries = 5
+        assert_eq!(w.chapter_count, 5);
         let detail = get_work_detail(&conn, w.id).unwrap();
         assert_eq!(detail.folders.len(), 1);
         assert_eq!(detail.chapters.len(), 5);
