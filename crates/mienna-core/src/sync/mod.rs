@@ -1685,6 +1685,65 @@ pub fn merge_sync_changes(
         }
     }
 
+    // 预构建「合并后账本显式未读」集合（state_version > 0 && completed = 0）：
+    // 用于在合并 chapters 时阻止对端旧的 is_read = true 复活已读或冲掉未读态的新翻页进度，
+    // 同时保持与手机端 MiennaSyncMapper.kt 一致的语义。
+    let mut merged_ledger_states: HashMap<String, (i64, i64)> = HashMap::new();
+    {
+        let mut st = tx.prepare(
+            "SELECT chapter_url, completed, state_version
+             FROM reading_ledger
+             WHERE source_id = 0 AND state_version > 0",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (url, comp, sv) = row?;
+            let key = normalize_rel_path(&url);
+            merged_ledger_states
+                .entry(key)
+                .and_modify(|(c, v)| {
+                    if sv > *v {
+                        *c = comp;
+                        *v = sv;
+                    } else if sv == *v && comp != 0 {
+                        *c = 1;
+                    }
+                })
+                .or_insert((comp, sv));
+        }
+    }
+    for rec in &req.ledger_records {
+        if rec.source_id != 0 || rec.record_key.trim().is_empty() {
+            continue;
+        }
+        let key = normalize_rel_path(&rec.chapter_url);
+        let inc_comp = i64::from(rec.completed);
+        let inc_sv = rec.state_version;
+        merged_ledger_states
+            .entry(key)
+            .and_modify(|(c, v)| {
+                if inc_sv > *v {
+                    *c = inc_comp;
+                    *v = inc_sv;
+                } else if inc_sv == *v && inc_comp != 0 {
+                    *c = 1;
+                }
+            })
+            .or_insert((inc_comp, inc_sv));
+    }
+    let explicit_unread_urls: std::collections::HashSet<String> = merged_ledger_states
+        .into_iter()
+        .filter_map(|(url, (comp, sv))| (sv > 0 && comp == 0).then_some(url))
+        .collect();
+    let mut chapters_with_unread_progress: std::collections::HashSet<i64> =
+        std::collections::HashSet::new();
+
     // 2) 合并篇目级进度、译名、书签、时间戳与自定义封面哈希
     for inc in &req.chapters {
         let Some((chapter_id, _work_id)) = find_local_chapter_id(
@@ -1705,6 +1764,7 @@ pub fn merge_sync_changes(
         };
 
         let (
+            local_rel_path,
             local_trans,
             local_read_page,
             local_is_read,
@@ -1722,6 +1782,7 @@ pub fn merge_sync_changes(
             local_custom_order_updated,
             local_updated,
         ): (
+            String,
             Option<String>,
             i64,
             bool,
@@ -1739,7 +1800,7 @@ pub fn merge_sync_changes(
             i64,
             i64,
         ) = tx.query_row(
-            "SELECT translated_title, read_page, is_read, bookmark, bookmark_updated_at,
+            "SELECT rel_path, translated_title, read_page, is_read, bookmark, bookmark_updated_at,
                     last_read_at, marked_read_at, last_opened_at,
                     history_hidden_at, history_visibility_updated_at,
                     custom_cover_hash, cover_source_page_index, custom_cover_updated_at,
@@ -1750,9 +1811,9 @@ pub fn merge_sync_changes(
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
-                    r.get::<_, i64>(2)? != 0,
+                    r.get(2)?,
                     r.get::<_, i64>(3)? != 0,
-                    r.get(4)?,
+                    r.get::<_, i64>(4)? != 0,
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
@@ -1764,9 +1825,12 @@ pub fn merge_sync_changes(
                     r.get(13)?,
                     r.get(14)?,
                     r.get(15)?,
+                    r.get(16)?,
                 ))
             },
         )?;
+
+        let is_explicit_unread = explicit_unread_urls.contains(&normalize_rel_path(&local_rel_path));
 
         let remote_updated = clamp_remote_ts(inc.updated_at, now);
         let remote_newer = remote_updated > local_updated;
@@ -1798,7 +1862,7 @@ pub fn merge_sync_changes(
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
-        let merged_marked_read = match (local_marked_read, inc.marked_read_at) {
+        let mut merged_marked_read = match (local_marked_read, inc.marked_read_at) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
@@ -1826,23 +1890,58 @@ pub fn merge_sync_changes(
         }
 
         let mut merged_read_page = local_read_page;
-        if let Some(rp) = inc.read_page.map(|p| p.max(0)) {
-            if (remote_act > local_act || (remote_act == local_act && rp > local_read_page))
-                && rp != local_read_page
-            {
-                merged_read_page = rp;
+        let mut merged_is_read = local_is_read;
+        if is_explicit_unread {
+            // 显式未读权威指令（state_version > 0 && completed = 0）：
+            // 1) 若本机仍为已读，立即压回未读并清零；
+            // 2) 绝不采纳对端旧的 is_read = true（及其旧末页/marked_read_at）；
+            // 3) 若对端也是未读（!is_read），允许正常合并未读态下新推进的页码，避免清零重读进度。
+            if local_is_read {
+                merged_is_read = false;
+                merged_read_page = 0;
+                merged_marked_read = None;
+                changed = true;
+            } else if merged_marked_read.is_some() {
+                merged_marked_read = None;
                 changed = true;
             }
-        }
+            if inc.is_read != Some(true) {
+                if let Some(rp) = inc.read_page.map(|p| p.max(0)) {
+                    if rp > 0 {
+                        chapters_with_unread_progress.insert(chapter_id);
+                    }
+                    let base_page = merged_read_page;
+                    let take_remote = if local_is_read {
+                        rp > 0
+                    } else if remote_act > local_act {
+                        rp > 0 || remote_newer
+                    } else {
+                        remote_act == local_act && rp > base_page
+                    };
+                    if take_remote && rp != base_page {
+                        merged_read_page = rp;
+                        changed = true;
+                    }
+                }
+            }
+        } else {
+            if let Some(rp) = inc.read_page.map(|p| p.max(0)) {
+                if (remote_act > local_act || (remote_act == local_act && rp > local_read_page))
+                    && rp != local_read_page
+                {
+                    merged_read_page = rp;
+                    changed = true;
+                }
+            }
 
-        let mut merged_is_read = local_is_read;
-        if let Some(rir) = inc.is_read {
-            if rir && !local_is_read {
-                merged_is_read = true;
-                changed = true;
-            } else if !rir && local_is_read && remote_newer && remote_lra > local_lra {
-                merged_is_read = false;
-                changed = true;
+            if let Some(rir) = inc.is_read {
+                if rir && !local_is_read {
+                    merged_is_read = true;
+                    changed = true;
+                } else if !rir && local_is_read && remote_newer && remote_lra > local_lra {
+                    merged_is_read = false;
+                    changed = true;
+                }
             }
         }
 
@@ -2434,6 +2533,10 @@ pub fn merge_sync_changes(
             )
             .optional()?;
 
+        let prev_local_sv = existing.as_ref().map(|e| e.4).unwrap_or(-1);
+        let explicit_unread_bumped =
+            !rec.completed && rec.state_version > 0 && rec.state_version > prev_local_sv;
+
         let (m_read_at, m_dur, m_act, m_comp, m_sv, m_actor, m_hidden, m_vis_ts) =
             if let Some((l_ra, l_dur, l_act, l_comp, l_sv, l_actor, l_hid, l_vis)) = existing {
                 let ra = l_ra.max(rec.read_at);
@@ -2512,16 +2615,31 @@ pub fn merge_sync_changes(
             let norm_rel = normalize_rel_path(&rec.chapter_url);
             if let Some((cid, _)) = find_local_chapter_id(&tx, None, None, Some(&norm_rel))? {
                 if m_sv > 0 && m_comp == 0 {
-                    // 显式未读指令（state_version > 0 && completed = 0）：同步清零 chapters.is_read
-                    tx.execute(
-                        "UPDATE chapters
-                         SET is_read = 0,
-                             read_page = 0,
-                             marked_read_at = NULL,
-                             updated_at = MAX(updated_at, ?1)
-                         WHERE id = ?2",
-                        params![now, cid],
-                    )?;
+                    // 显式未读指令（state_version > 0 && completed = 0）：
+                    // - 若本机章节仍为已读（is_read = 1），必须压回未读并清零；
+                    // - 若本次刚收到更高版本的显式未读（且同批章节未携带未读在读进度），执行一次清零；
+                    // - 若只是重复同步相同版本的显式未读且本机已为未读，绝不抹掉未读态下新翻的 read_page！
+                    if explicit_unread_bumped && !chapters_with_unread_progress.contains(&cid) {
+                        tx.execute(
+                            "UPDATE chapters
+                             SET is_read = 0,
+                                 read_page = 0,
+                                 marked_read_at = NULL,
+                                 updated_at = MAX(updated_at, ?1)
+                             WHERE id = ?2",
+                            params![now, cid],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE chapters
+                             SET is_read = 0,
+                                 read_page = 0,
+                                 marked_read_at = NULL,
+                                 updated_at = MAX(updated_at, ?1)
+                             WHERE id = ?2 AND is_read = 1",
+                            params![now, cid],
+                        )?;
+                    }
                 } else if m_comp == 1 {
                     tx.execute(
                         "UPDATE chapters
@@ -3567,5 +3685,201 @@ mod tests {
             )
             .unwrap();
         assert!(cov_after.is_none());
+    }
+
+    #[test]
+    fn sync_explicit_unread_preserves_unread_progress_and_blocks_stale_read() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("explicit_unread_progress.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let t0 = now_unix_ms() - 60_000;
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/Lib', 'Lib', 1, ?1, ?1)",
+            [t0],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, created_at, updated_at)
+             VALUES ('w-eu-1', ?1, 'ArtistEU', 0, 'ArtistEU', ?2, ?2)",
+            params![root_id, t0],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+
+        // 篇目 A：已撤回未读（state_version=20, completed=0），并在未读态重读到第 52 页
+        conn.execute(
+            "INSERT INTO chapters (
+                sync_uid, work_id, rel_path, source_type, original_title,
+                page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at
+             ) VALUES ('c-eu-a', ?1, 'ArtistEU/EpA.cbz', 'zip', 'EpA', 73, 52, 0, ?2, ?2, ?2, ?2)",
+            params![wid, t0 + 10_000],
+        )
+        .unwrap();
+        let cid_a = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO reading_ledger (
+                record_key, work_key, source_id, manga_url, manga_title,
+                chapter_url, chapter_name, read_at, read_duration,
+                has_read_activity, completed, state_version, state_actor, hidden, updated_at
+             ) VALUES (
+                'record:eu_a', 'work:0:eu', 0, 'ArtistEU', 'ArtistEU',
+                'ArtistEU/EpA.cbz', 'EpA', ?1, 10000, 1, 0, 20, 'migration-fix-20261221', 0, ?1
+             )",
+            [t0],
+        )
+        .unwrap();
+
+        // 篇目 B：本机仍是旧已读（is_read=1, read_page=39），收到 state_version=20, completed=0 应被压回未读 0 页
+        conn.execute(
+            "INSERT INTO chapters (
+                sync_uid, work_id, rel_path, source_type, original_title,
+                page_count, read_page, is_read, last_read_at, marked_read_at, created_at, updated_at
+             ) VALUES ('c-eu-b', ?1, 'ArtistEU/EpB.cbz', 'zip', 'EpB', 40, 39, 1, ?2, ?2, ?2, ?2)",
+            params![wid, t0],
+        )
+        .unwrap();
+        let cid_b = conn.last_insert_rowid();
+
+        // 1) 重复同步同版本显式未读 + 对端混入旧的 is_read=true（不能清零 EpA 的 52 页，也不能复活已读；但必须压回 EpB）
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                chapters: vec![
+                    IncomingChapterSync {
+                        rel_path: Some("ArtistEU/EpA.cbz".to_string()),
+                        read_page: Some(72),
+                        is_read: Some(true),
+                        last_read_at: Some(t0 + 20_000),
+                        marked_read_at: Some(t0 + 20_000),
+                        updated_at: t0 + 20_000,
+                        ..Default::default()
+                    },
+                    IncomingChapterSync {
+                        rel_path: Some("ArtistEU/EpB.cbz".to_string()),
+                        read_page: Some(39),
+                        is_read: Some(true),
+                        last_read_at: Some(t0),
+                        updated_at: t0,
+                        ..Default::default()
+                    },
+                ],
+                ledger_records: vec![
+                    ReadingLedgerSyncRecord {
+                        record_key: "record:eu_a".to_string(),
+                        work_key: "work:0:eu".to_string(),
+                        source_id: 0,
+                        manga_url: "ArtistEU".to_string(),
+                        manga_title: "ArtistEU".to_string(),
+                        chapter_url: "ArtistEU/EpA.cbz".to_string(),
+                        chapter_name: "EpA".to_string(),
+                        read_at: t0 + 10_000,
+                        read_duration: 10_000,
+                        has_read_activity: true,
+                        completed: false,
+                        state_version: 20,
+                        state_actor: "migration-fix-20261221".to_string(),
+                        hidden: false,
+                        visibility_updated_at: t0,
+                        updated_at: t0 + 10_000,
+                    },
+                    ReadingLedgerSyncRecord {
+                        record_key: "record:eu_b".to_string(),
+                        work_key: "work:0:eu".to_string(),
+                        source_id: 0,
+                        manga_url: "ArtistEU".to_string(),
+                        manga_title: "ArtistEU".to_string(),
+                        chapter_url: "ArtistEU/EpB.cbz".to_string(),
+                        chapter_name: "EpB".to_string(),
+                        read_at: t0,
+                        read_duration: 10_000,
+                        has_read_activity: true,
+                        completed: false,
+                        state_version: 20,
+                        state_actor: "migration-fix-20261221".to_string(),
+                        hidden: false,
+                        visibility_updated_at: t0,
+                        updated_at: t0 + 10_000,
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (a_read, a_page, a_mra): (i64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT is_read, read_page, marked_read_at FROM chapters WHERE id = ?1",
+                [cid_a],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(a_read, 0, "显式未读必须拦截对端旧的 is_read=true");
+        assert_eq!(a_page, 52, "同版本显式未读重复同步绝不能清零未读态已翻到的页码");
+        assert_eq!(a_mra, None);
+
+        let (b_read, b_page, b_mra): (i64, i64, Option<i64>) = conn
+            .query_row(
+                "SELECT is_read, read_page, marked_read_at FROM chapters WHERE id = ?1",
+                [cid_b],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(b_read, 0, "旧已读必须被显式未读压回未读");
+        assert_eq!(b_page, 0);
+        assert_eq!(b_mra, None);
+
+        // 2) 对端发来同版本显式未读 + 新的未读翻页（is_read=false, read_page=60），应正常推进到 60
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                chapters: vec![IncomingChapterSync {
+                    rel_path: Some("ArtistEU/EpA.cbz".to_string()),
+                    read_page: Some(60),
+                    is_read: Some(false),
+                    last_read_at: Some(t0 + 30_000),
+                    updated_at: t0 + 30_000,
+                    ..Default::default()
+                }],
+                ledger_records: vec![ReadingLedgerSyncRecord {
+                    record_key: "record:eu_a".to_string(),
+                    work_key: "work:0:eu".to_string(),
+                    source_id: 0,
+                    manga_url: "ArtistEU".to_string(),
+                    manga_title: "ArtistEU".to_string(),
+                    chapter_url: "ArtistEU/EpA.cbz".to_string(),
+                    chapter_name: "EpA".to_string(),
+                    read_at: t0 + 30_000,
+                    read_duration: 12_000,
+                    has_read_activity: true,
+                    completed: false,
+                    state_version: 20,
+                    state_actor: "migration-fix-20261221".to_string(),
+                    hidden: false,
+                    visibility_updated_at: t0,
+                    updated_at: t0 + 30_000,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (a_read2, a_page2): (i64, i64) = conn
+            .query_row(
+                "SELECT is_read, read_page FROM chapters WHERE id = ?1",
+                [cid_a],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(a_read2, 0);
+        assert_eq!(a_page2, 60, "显式未读状态下应允许同步推进新的未读页码");
     }
 }

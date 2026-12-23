@@ -947,13 +947,14 @@ pub fn import_tachibk_bytes(
                         )
                         .unwrap_or((i64::from(rec.completed), rec.state_version));
                     if eff_sv > 0 && eff_comp == 0 {
+                        // 仅把仍处于已读态的旧记录压回未读，绝不误清未读态下已翻到的在读页码
                         tx.execute(
                             "UPDATE chapters
                              SET is_read = 0,
                                  read_page = 0,
                                  marked_read_at = NULL,
                                  updated_at = MAX(updated_at, ?1)
-                             WHERE id = ?2",
+                             WHERE id = ?2 AND is_read = 1",
                             params![now, chapter_id],
                         )?;
                     }
@@ -1887,6 +1888,102 @@ mod tests {
             let after = crate::db::personal_lists::list_unified_history(&conn, None, 20)
                 .unwrap();
             assert_eq!(after.items.len(), 1, "还原后统一历史应重新显示该篇目");
+        }
+    }
+
+    #[test]
+    fn tachibk_import_explicit_unread_preserves_in_progress_page() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("eu_tachibk.db")).unwrap();
+        let cache = ThumbnailCache::new(tmp.path().join("cache")).unwrap();
+        let t0 = now_unix_ms() - 60_000;
+
+        let (cid_prog, cid_old_read): (i64, i64) = {
+            let conn = db.get_conn().unwrap();
+            conn.execute(
+                "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+                 VALUES ('/lib', 'Lib', 0, ?1, ?1)",
+                [t0],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, created_at, updated_at)
+                 VALUES ('w-eut-1', ?1, 'ArtistT', 0, 'ArtistT', ?2, ?2)",
+                params![rid, t0],
+            )
+            .unwrap();
+            let wid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chapters (
+                    sync_uid, work_id, rel_path, source_type, original_title,
+                    page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at
+                 ) VALUES ('c-eut-1', ?1, 'ArtistT/InProg.cbz', 'zip', 'InProg', 40, 19, 0, ?2, ?2, ?2, ?2)",
+                params![wid, t0],
+            )
+            .unwrap();
+            let c1 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chapters (
+                    sync_uid, work_id, rel_path, source_type, original_title,
+                    page_count, read_page, is_read, last_read_at, marked_read_at, created_at, updated_at
+                 ) VALUES ('c-eut-2', ?1, 'ArtistT/OldRead.cbz', 'zip', 'OldRead', 40, 39, 1, ?2, ?2, ?2, ?2)",
+                params![wid, t0],
+            )
+            .unwrap();
+            let c2 = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO reading_ledger (
+                    record_key, work_key, source_id, manga_url, manga_title,
+                    chapter_url, chapter_name, read_at, read_duration,
+                    has_read_activity, completed, state_version, state_actor, hidden, updated_at
+                 ) VALUES (
+                    'record:eut1', 'work:0:t', 0, 'ArtistT', 'ArtistT',
+                    'ArtistT/InProg.cbz', 'InProg', ?1, 30000, 1, 0, 20, 'migration-fix-20261221', 0, ?1
+                 )",
+                [t0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO reading_ledger (
+                    record_key, work_key, source_id, manga_url, manga_title,
+                    chapter_url, chapter_name, read_at, read_duration,
+                    has_read_activity, completed, state_version, state_actor, hidden, updated_at
+                 ) VALUES (
+                    'record:eut2', 'work:0:t', 0, 'ArtistT', 'ArtistT',
+                    'ArtistT/OldRead.cbz', 'OldRead', ?1, 30000, 1, 0, 20, 'migration-fix-20261221', 0, ?1
+                 )",
+                [t0],
+            )
+            .unwrap();
+            (c1, c2)
+        };
+
+        let bytes = {
+            let conn = db.get_conn().unwrap();
+            export_tachibk_bytes(&conn, &cache).unwrap()
+        };
+
+        {
+            let mut conn = db.get_conn().unwrap();
+            import_tachibk_bytes(&mut conn, &cache, &bytes).unwrap();
+            let (r1, p1): (i64, i64) = conn
+                .query_row(
+                    "SELECT is_read, read_page FROM chapters WHERE id = ?1",
+                    [cid_prog],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((r1, p1), (0, 19), "显式未读且正在读的篇目导入 .tachibk 后不得清零页码");
+
+            let (r2, p2): (i64, i64) = conn
+                .query_row(
+                    "SELECT is_read, read_page FROM chapters WHERE id = ?1",
+                    [cid_old_read],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((r2, p2), (0, 0), "旧已读篇目仍必须被显式未读压回未读 0 页");
         }
     }
 }
