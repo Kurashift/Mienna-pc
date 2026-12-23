@@ -158,7 +158,9 @@ function loadClampedIntPref(
   max: number,
 ): number {
   try {
-    const raw = Number(localStorage.getItem(key));
+    const text = localStorage.getItem(key);
+    if (text === null || text.trim() === "") return fallback;
+    const raw = Number(text);
     if (Number.isFinite(raw)) {
       return Math.max(min, Math.min(max, Math.round(raw)));
     }
