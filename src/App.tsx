@@ -11,6 +11,7 @@ import {
   fetchLanStatus,
   fetchRelayStatus,
   fetchRoots,
+  getLastKnownPhoneOnline,
   getLibrarySourceMode,
   hideAppToTray,
   isPhonePeerConfigured,
@@ -18,8 +19,10 @@ import {
   loadPhonePeerConfig,
   pickFolderDialog,
   pickRandomChapter,
+  probePhonePeer,
   setLibrarySourceMode,
   subscribeLibrarySource,
+  subscribePhoneReachability,
   subscribeRelaySyncState,
   toggleAppFullscreen,
   triggerScan,
@@ -164,9 +167,13 @@ export function App() {
   const [phoneConfigured, setPhoneConfigured] = useState(() =>
     isPhonePeerConfigured(),
   );
+  const [phoneOnline, setPhoneOnline] = useState(() =>
+    getLastKnownPhoneOnline(),
+  );
   const [phoneDeviceName, setPhoneDeviceName] = useState(
     () => loadPhonePeerConfig().deviceName,
   );
+  const lastPhoneProbeAtRef = useRef<number>(0);
 
   // 单一事实来源：书架全局筛选上下文（供书架展示与阅读器跨作者随机共用）
   const [shelfFilter, setShelfFilter] = useState<ShelfFilterState>(
@@ -297,7 +304,7 @@ export function App() {
         relayStatus?.configured && relayStatus.mode !== "off",
       );
       const lanRunning = Boolean(lan?.running);
-      const phoneLinked = isPhonePeerConfigured();
+      const phoneReachable = getLastKnownPhoneOnline();
 
       if (
         relayStatus &&
@@ -317,7 +324,7 @@ export function App() {
         else if (relayStatus?.mode === "folder") activeChannels.push("共享目录");
       }
       if (lanRunning) activeChannels.push("局域网共享");
-      else if (phoneLinked) activeChannels.push("手机共享");
+      else if (phoneReachable) activeChannels.push("手机共享");
 
       if (syncingNow) {
         setSyncIndicator({
@@ -358,13 +365,45 @@ export function App() {
     });
   }, [refreshSyncIndicator]);
 
+  const maybeProbePhoneInBackground = useCallback((minIntervalMs = 20_000) => {
+    if (!isPhonePeerConfigured()) {
+      setPhoneOnline(false);
+      return;
+    }
+    const now = Date.now();
+    if (now - lastPhoneProbeAtRef.current < minIntervalMs) {
+      return;
+    }
+    lastPhoneProbeAtRef.current = now;
+    void probePhonePeer();
+  }, []);
+
+  useEffect(() => {
+    return subscribePhoneReachability((online) => {
+      setPhoneOnline(online);
+      void refreshSyncIndicator();
+    });
+  }, [refreshSyncIndicator]);
+
+  useEffect(() => {
+    if (phoneConfigured) {
+      maybeProbePhoneInBackground(0);
+    } else {
+      setPhoneOnline(false);
+    }
+  }, [phoneConfigured, maybeProbePhoneInBackground]);
+
   useEffect(() => {
     return subscribeLibrarySource(() => {
       const nextMode = getLibrarySourceMode();
       const cfg = loadPhonePeerConfig();
+      const configured = Boolean(cfg.baseUrl && cfg.token);
       setSourceMode(nextMode);
-      setPhoneConfigured(Boolean(cfg.baseUrl && cfg.token));
+      setPhoneConfigured(configured);
       setPhoneDeviceName(cfg.deviceName);
+      if (!configured) {
+        setPhoneOnline(false);
+      }
       setSelectedWork(null);
       setReaderSession(null);
       setRefreshSignal((n) => n + 1);
@@ -376,6 +415,7 @@ export function App() {
   useEffect(() => {
     const onResume = () => {
       if (document.visibilityState === "hidden") return;
+      maybeProbePhoneInBackground(20_000);
       void refreshSyncIndicator();
       void triggerSilentRelaySync(60_000).then((applied) => {
         if (applied) bumpRefresh();
@@ -387,7 +427,7 @@ export function App() {
       window.removeEventListener("focus", onResume);
       document.removeEventListener("visibilitychange", onResume);
     };
-  }, [bumpRefresh, refreshSyncIndicator]);
+  }, [bumpRefresh, maybeProbePhoneInBackground, refreshSyncIndicator]);
 
   // 前台非阅读态每 2 分钟执行一次极轻量摘要检查（< 500B，仅对端 sha256 变更时拉包合并）；
   // 同时每 12 秒轻量同步状态灯（感知后台 8 秒防抖自动推的待同步/同步中/异常态）。
@@ -1058,22 +1098,9 @@ export function App() {
         }
         isDark={appearance.isDark}
         onToggleTheme={appearance.toggleQuickDarkLight}
-        sourceMode={sourceMode}
-        phoneConfigured={phoneConfigured}
-        phoneDeviceName={phoneDeviceName}
         syncIndicator={syncIndicator}
         onOpenSyncSettings={handleOpenSyncSettings}
         hasUpdate={updater.hasUnignoredUpdate}
-        onToggleSourceMode={() => {
-          const next: LibrarySourceMode =
-            sourceMode === "remote" ? "local" : "remote";
-          setLibrarySourceMode(next);
-          showNotice(
-            next === "remote"
-              ? `已切换至手机主库（${phoneDeviceName || "Mihon"}）`
-              : "已切回电脑本机书库",
-          );
-        }}
       />
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
@@ -1125,6 +1152,17 @@ export function App() {
             suspended={
               Boolean(readerSession) || importModalPaths !== null || closeModalOpen
             }
+            sourceMode={sourceMode}
+            phoneOnline={phoneOnline}
+            phoneDeviceName={phoneDeviceName}
+            onSwitchSourceMode={(next) => {
+              setLibrarySourceMode(next);
+              showNotice(
+                next === "remote"
+                  ? `已切换至手机主库（${phoneDeviceName || "Mihon"}）`
+                  : "已切回电脑本机书库",
+              );
+            }}
           />
         ) : activeTab === "lists" ? (
           <PersonalListsView
@@ -1157,6 +1195,7 @@ export function App() {
               bumpRefresh();
             }}
             onOpenImport={handleOpenImport}
+            onOpenLibrary={() => setActiveTab("library")}
             onNotify={showNotice}
             refreshSignal={refreshSignal}
             initialNavigation={settingsNav}

@@ -2,16 +2,13 @@ import type { ComponentType } from "react";
 import {
   Cloud,
   History,
-  Laptop,
   List,
   LocateFixed,
   Moon,
   Play,
   Settings,
-  Smartphone,
   Sun,
 } from "lucide-react";
-import type { LibrarySourceMode } from "../api/client";
 import { MiennaLogo } from "./MiennaLogo";
 import { LocalFolderIcon } from "./MihonIcons";
 
@@ -30,10 +27,6 @@ interface NavigationRailProps {
   libraryActionMode?: LibraryRailActionMode;
   isDark: boolean;
   onToggleTheme: () => void;
-  sourceMode: LibrarySourceMode;
-  phoneConfigured: boolean;
-  phoneDeviceName: string;
-  onToggleSourceMode: () => void;
   syncIndicator: SyncIndicatorState;
   onOpenSyncSettings: () => void;
   hasUpdate?: boolean;
@@ -57,10 +50,6 @@ export function NavigationRail({
   libraryActionMode = "default",
   isDark,
   onToggleTheme,
-  sourceMode,
-  phoneConfigured,
-  phoneDeviceName,
-  onToggleSourceMode,
   syncIndicator,
   onOpenSyncSettings,
   hasUpdate = false,
@@ -171,30 +160,6 @@ export function NavigationRail({
       </div>
 
       <div className="flex flex-col items-center gap-3">
-        {phoneConfigured && (
-          <button
-            type="button"
-            onClick={onToggleSourceMode}
-            title={
-              sourceMode === "remote"
-                ? `正在直连手机主库（${phoneDeviceName || "Mihon"}），点击切回电脑本机库`
-                : `点击切换到手机主库（${phoneDeviceName || "Mihon"}）`
-            }
-            className={`flex cursor-pointer flex-col items-center gap-1 rounded-xl px-2 py-1.5 text-[10px] font-medium transition-colors ${
-              sourceMode === "remote"
-                ? "bg-primary text-on-primary"
-                : "bg-surface-container-high text-on-surface-variant hover:text-on-surface"
-            }`}
-          >
-            {sourceMode === "remote" ? (
-              <Smartphone className="h-4 w-4" />
-            ) : (
-              <Laptop className="h-4 w-4" />
-            )}
-            <span>{sourceMode === "remote" ? "手机库" : "本机库"}</span>
-          </button>
-        )}
-
         {syncIndicator.status !== "off" && (
           <button
             type="button"

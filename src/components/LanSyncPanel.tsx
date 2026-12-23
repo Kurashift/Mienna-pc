@@ -17,25 +17,31 @@ import {
   SlidersHorizontal,
   Smartphone,
   Trash2,
+  Unlink,
   Wifi,
   X,
 } from "lucide-react";
 import {
   COMPANION_LINKS,
   buildCloudSyncShareUri,
+  clearPhonePeerConfig,
   deleteCloudRoomDevice,
   fetchCloudRoomDevices,
   fetchLanStatus,
   fetchRelayConfig,
   fetchRelayStatus,
   fetchSyncClients,
+  getLastKnownPhoneOnline,
   getLibrarySourceMode,
+  hasKnownCompanionApp,
   isRelaySyncRunning,
   loadPhonePeerConfig,
   localQrSvgUrl,
+  markCompanionAppKnown,
   openExternalUrl,
   parsePhonePairUri,
   pickFolderDialog,
+  probePhonePeer,
   runRelaySync,
   savePhonePeerConfig,
   setLibrarySourceMode,
@@ -106,6 +112,7 @@ export function primeLanSyncSnapshot(snapshot: {
 interface LanSyncPanelProps {
   onBack?: () => void;
   onSynced?: () => void;
+  onOpenLibrary?: () => void;
 }
 
 function formatRelativeTime(ts: number): string {
@@ -158,9 +165,8 @@ function LiveStatusDot({
     );
   }
   return (
-    <span className="relative inline-flex h-4 w-4 shrink-0 items-center justify-center">
-      <span className="absolute h-2.5 w-2.5 animate-ping rounded-full bg-tertiary/60" />
-      <span className="relative h-2 w-2 rounded-full bg-tertiary" />
+    <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center">
+      <span className="h-2 w-2 rounded-full bg-tertiary" />
     </span>
   );
 }
@@ -171,7 +177,11 @@ function formatSizeCompact(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
+export function LanSyncPanel({
+  onBack,
+  onSynced,
+  onOpenLibrary,
+}: LanSyncPanelProps) {
   const initialTab = lanSyncCache.activeTab;
   const [activeTab, setActiveTab] = useState<SyncTab>(initialTab ?? "lan");
   const [tabReady, setTabReady] = useState<boolean>(initialTab !== null);
@@ -207,12 +217,28 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
   const [phoneName, setPhoneName] = useState(
     () => loadPhonePeerConfig().deviceName,
   );
+  const [phoneUrlDraft, setPhoneUrlDraft] = useState(
+    () => loadPhonePeerConfig().baseUrl,
+  );
+  const [phoneTokenDraft, setPhoneTokenDraft] = useState(
+    () => loadPhonePeerConfig().token,
+  );
   const [sourceMode, setSourceMode] = useState<LibrarySourceMode>(() =>
     getLibrarySourceMode(),
   );
   const [phoneBusy, setPhoneBusy] = useState(false);
-  const [phoneStatusMsg, setPhoneStatusMsg] = useState<string | null>(null);
+  const [phoneReachability, setPhoneReachability] = useState<
+    "idle" | "checking" | "online" | "offline"
+  >(() => {
+    const cfg = loadPhonePeerConfig();
+    if (!cfg.baseUrl || !cfg.token) return "idle";
+    return getLastKnownPhoneOnline() ? "online" : "checking";
+  });
+  const [phoneWorkCount, setPhoneWorkCount] = useState<number | null>(null);
   const [phoneError, setPhoneError] = useState<string | null>(null);
+  const [companionKnown, setCompanionKnown] = useState<boolean>(() =>
+    hasKnownCompanionApp(),
+  );
 
   // 云同步与高级备用中转状态
   const [relay, setRelay] = useState<RelayConfig | null>(lanSyncCache.relay);
@@ -252,8 +278,59 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
   useEffect(() => {
     return subscribeLibrarySource(() => {
       setSourceMode(getLibrarySourceMode());
+      const cfg = loadPhonePeerConfig();
+      setPhoneUrl(cfg.baseUrl);
+      setPhoneToken(cfg.token);
+      setPhoneName(cfg.deviceName);
+      setPhoneUrlDraft(cfg.baseUrl);
+      setPhoneTokenDraft(cfg.token);
+      if (!cfg.baseUrl || !cfg.token) {
+        setPhoneReachability("idle");
+        setPhoneWorkCount(null);
+      }
     });
   }, []);
+
+  const probeLinkedPhone = useCallback(
+    async (url = phoneUrl, tok = phoneToken) => {
+      const cleanUrl = url.trim();
+      const cleanTok = tok.trim();
+      if (!cleanUrl || !cleanTok) {
+        setPhoneReachability("idle");
+        setPhoneWorkCount(null);
+        return false;
+      }
+      setPhoneReachability("checking");
+      const res = await probePhonePeer(cleanUrl, cleanTok, 2500);
+      if (res.online) {
+        if (res.deviceName && res.deviceName !== phoneName) {
+          setPhoneName(res.deviceName);
+          savePhonePeerConfig({
+            baseUrl: cleanUrl,
+            token: cleanTok,
+            deviceName: res.deviceName,
+          });
+        }
+        setPhoneWorkCount(res.workCount ?? null);
+        setPhoneReachability("online");
+        setPhoneError(null);
+        setCompanionKnown(true);
+        return true;
+      }
+      setPhoneWorkCount(null);
+      setPhoneReachability("offline");
+      return false;
+    },
+    [phoneUrl, phoneToken, phoneName],
+  );
+
+  useEffect(() => {
+    if (phoneUrl.trim() && phoneToken.trim()) {
+      void probeLinkedPhone(phoneUrl, phoneToken);
+    }
+    // 仅在首次挂载或已配对目标切换时自动做一次轻量探活
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phoneUrl, phoneToken]);
 
   const load = useCallback(async () => {
     try {
@@ -282,6 +359,14 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
       setRelayDavUrl(relayCfg.webdav_url);
       setRelayDavUser(relayCfg.webdav_username);
       setRelayDavPass(relayCfg.webdav_password);
+      if (
+        syncList.length > 0 ||
+        relayCfg.mode === "cloud" ||
+        relayCfg.last_sync_at > 0
+      ) {
+        markCompanionAppKnown();
+        setCompanionKnown(true);
+      }
       if (relayCfg.mode === "webdav") {
         setAdvancedRelayMode("webdav");
       } else if (relayCfg.mode === "folder") {
@@ -364,6 +449,8 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
   };
 
   const isPhoneLinked = Boolean(phoneUrl.trim() && phoneToken.trim());
+  const isPhoneOnline = isPhoneLinked && phoneReachability === "online";
+  const isPhoneChecking = phoneBusy || phoneReachability === "checking";
   const relayMode = relay?.mode ?? relayStatus?.mode;
   const cloudEnabled = relayMode === "cloud";
   const cloudConfigured =
@@ -381,7 +468,13 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
     (cloudEnabled
       ? (relayStatus?.last_error_message ?? relay?.last_error_message ?? null)
       : null);
-  const lanActive = Boolean(status?.running || isPhoneLinked);
+  const lanActive = Boolean(status?.running || isPhoneOnline);
+  const showMobileCompanionHint =
+    !isPhoneLinked &&
+    !companionKnown &&
+    !cloudEnabled &&
+    clients.length === 0 &&
+    (relay?.last_sync_at ?? 0) <= 0;
 
   const applyUpdate = async (payload: {
     enabled?: boolean;
@@ -434,21 +527,30 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
     });
   };
 
-  const handleVerifyPhone = async (url = phoneUrl, tok = phoneToken) => {
+  const handleVerifyPhone = async (url = phoneUrlDraft, tok = phoneTokenDraft) => {
     setPhoneBusy(true);
     setPhoneError(null);
-    setPhoneStatusMsg(null);
+    setPhoneReachability("checking");
     try {
       const res = await verifyPhonePeer(url, tok);
+      setPhoneUrl(url.trim().replace(/\/+$/, ""));
+      setPhoneToken(tok.trim());
       setPhoneName(res.deviceName);
+      setPhoneUrlDraft(url.trim().replace(/\/+$/, ""));
+      setPhoneTokenDraft(tok.trim());
+      setPhoneWorkCount(res.workCount);
+      setPhoneReachability("online");
+      setCompanionKnown(true);
       savePhonePeerConfig({
         baseUrl: url,
         token: tok,
         deviceName: res.deviceName,
       });
-      setPhoneStatusMsg(`${res.deviceName} · ${res.workCount} 部作品`);
+      return true;
     } catch (err) {
       setPhoneError(err instanceof Error ? err.message : String(err));
+      setPhoneReachability(isPhoneLinked ? "offline" : "idle");
+      return false;
     } finally {
       setPhoneBusy(false);
     }
@@ -460,12 +562,42 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
       setPhoneError("配对码格式无效");
       return;
     }
-    setPhoneUrl(parsed.baseUrl);
-    setPhoneToken(parsed.token);
-    setPhoneName(parsed.deviceName);
-    setPhonePairDraft("");
-    savePhonePeerConfig(parsed);
-    await handleVerifyPhone(parsed.baseUrl, parsed.token);
+    const ok = await handleVerifyPhone(parsed.baseUrl, parsed.token);
+    if (ok) {
+      setPhonePairDraft("");
+    }
+  };
+
+  const handleDisconnectPhone = () => {
+    clearPhonePeerConfig();
+    setPhoneUrl("");
+    setPhoneToken("");
+    setPhoneName("");
+    setPhoneUrlDraft("");
+    setPhoneTokenDraft("");
+    setPhoneWorkCount(null);
+    setPhoneReachability("idle");
+    setPhoneError(null);
+    lanSyncCache.activeTab = resolveDefaultSyncTab(
+      Boolean(lanSyncCache.status?.enabled),
+      lanSyncCache.relay?.mode ?? lanSyncCache.relayStatus?.mode,
+    );
+  };
+
+  const handleTogglePhoneLibrary = async () => {
+    if (sourceMode === "remote") {
+      setLibrarySourceMode("local");
+      return;
+    }
+    if (!isPhoneOnline) {
+      const ok = await probeLinkedPhone(phoneUrl, phoneToken);
+      if (!ok) {
+        setPhoneError("手机未在线，请在手机端开启「共享本机书库」后重试");
+        return;
+      }
+    }
+    setLibrarySourceMode("remote");
+    onOpenLibrary?.();
   };
 
   const handleCloudSyncNow = async () => {
@@ -830,8 +962,11 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
                     共享本机书库
                   </div>
                   {status?.running && status.candidate_urls[0] && (
-                    <div className="mt-0.5 font-mono text-xs text-on-surface-variant">
-                      {status.candidate_urls[0]}
+                    <div className="mt-0.5 text-xs text-on-surface-variant">
+                      等待连接 ·{" "}
+                      <span className="font-mono">
+                        {status.candidate_urls[0]}
+                      </span>
                     </div>
                   )}
                 </div>
@@ -890,37 +1025,68 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
           {/* 卡片 2：连接手机书库 */}
           <section className="flex flex-col gap-3.5 rounded-2xl bg-surface-container-low p-5">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-3">
-                <LiveStatusDot active={isPhoneLinked} syncing={phoneBusy} />
-                <div>
-                  <div className="text-sm font-medium text-on-surface">
+              <div className="flex min-w-0 items-center gap-3">
+                <LiveStatusDot
+                  active={isPhoneOnline}
+                  syncing={isPhoneChecking}
+                />
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-medium text-on-surface">
                     {isPhoneLinked ? phoneName || "Mihon" : "连接手机书库"}
                   </div>
-                  {phoneStatusMsg && (
+                  {isPhoneLinked && (
                     <div className="mt-0.5 text-xs text-on-surface-variant">
-                      {phoneStatusMsg}
+                      {isPhoneChecking
+                        ? "正在检测连接…"
+                        : isPhoneOnline
+                          ? phoneWorkCount !== null
+                            ? `在线 · ${phoneWorkCount} 部作品`
+                            : "在线"
+                          : "未在线 · 请在手机端开启共享"}
                     </div>
                   )}
                 </div>
               </div>
 
               {isPhoneLinked && (
-                <button
-                  type="button"
-                  disabled={phoneBusy}
-                  onClick={() =>
-                    setLibrarySourceMode(
-                      sourceMode === "remote" ? "local" : "remote",
-                    )
-                  }
-                  className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-medium transition-colors ${
-                    sourceMode === "remote"
-                      ? "bg-primary text-on-primary"
-                      : "bg-secondary-container text-on-secondary-container hover:opacity-90"
-                  }`}
-                >
-                  {sourceMode === "remote" ? "切回本机书库" : "打开手机书库"}
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isPhoneChecking}
+                    onClick={() => void probeLinkedPhone(phoneUrl, phoneToken)}
+                    title="重新检测手机连接"
+                    aria-label="重新检测手机连接"
+                    className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${isPhoneChecking ? "animate-spin" : ""}`}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={phoneBusy}
+                    onClick={handleDisconnectPhone}
+                    title="断开连接"
+                    aria-label="断开连接"
+                    className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full text-on-surface-variant transition-colors hover:bg-error-container/60 hover:text-on-error-container disabled:opacity-50"
+                  >
+                    <Unlink className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={phoneBusy}
+                    onClick={() => void handleTogglePhoneLibrary()}
+                    className={`cursor-pointer rounded-full px-4 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                      sourceMode === "remote"
+                        ? "bg-primary text-on-primary"
+                        : isPhoneOnline
+                          ? "bg-secondary-container text-on-secondary-container hover:opacity-90"
+                          : "bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                    }`}
+                  >
+                    {sourceMode === "remote" ? "切回本机书库" : "打开手机书库"}
+                  </button>
+                </div>
               )}
             </div>
 
@@ -930,23 +1096,45 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
               </div>
             )}
 
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={phonePairDraft}
-                onChange={(e) => setPhonePairDraft(e.target.value)}
-                placeholder="粘贴手机配对码（mienna-phone://pair?…）"
-                className="h-10 flex-1 rounded-xl bg-surface-container-high px-3.5 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
-              />
-              <button
-                type="button"
-                disabled={phoneBusy || !phonePairDraft.trim()}
-                onClick={() => void handleApplyPhonePairUri()}
-                className="cursor-pointer rounded-xl bg-primary px-4 text-xs font-medium text-on-primary disabled:opacity-50"
-              >
-                连接
-              </button>
-            </div>
+            {!isPhoneLinked && (
+              <>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={phonePairDraft}
+                    onChange={(e) => setPhonePairDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && phonePairDraft.trim() && !phoneBusy) {
+                        void handleApplyPhonePairUri();
+                      }
+                    }}
+                    placeholder="粘贴手机配对码（mienna-phone://pair?…）"
+                    className="h-10 flex-1 rounded-xl bg-surface-container-high px-3.5 font-mono text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={phoneBusy || !phonePairDraft.trim()}
+                    onClick={() => void handleApplyPhonePairUri()}
+                    className="cursor-pointer rounded-xl bg-primary px-4 text-xs font-medium text-on-primary disabled:opacity-50"
+                  >
+                    连接
+                  </button>
+                </div>
+
+                {showMobileCompanionHint && (
+                  <div className="flex justify-center pt-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setDownloadModalOpen(true)}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/10"
+                    >
+                      <Smartphone className="h-3.5 w-3.5" />
+                      <span>还没有手机端？获取 Mihon</span>
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
           </section>
 
           <p className="pt-0.5 text-center text-[11px] text-on-surface-variant/70">
@@ -1106,22 +1294,24 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
                     <input
                       type="text"
-                      value={phoneUrl}
-                      onChange={(e) => setPhoneUrl(e.target.value)}
+                      value={phoneUrlDraft}
+                      onChange={(e) => setPhoneUrlDraft(e.target.value)}
                       placeholder="手机地址"
                       className="h-9 rounded-xl bg-surface-container px-3 font-mono text-xs text-on-surface focus:outline-none"
                     />
                     <input
                       type="password"
-                      value={phoneToken}
-                      onChange={(e) => setPhoneToken(e.target.value)}
+                      value={phoneTokenDraft}
+                      onChange={(e) => setPhoneTokenDraft(e.target.value)}
                       placeholder="手机密钥"
                       className="h-9 rounded-xl bg-surface-container px-3 font-mono text-xs text-on-surface focus:outline-none"
                     />
                     <button
                       type="button"
                       disabled={
-                        phoneBusy || !phoneUrl.trim() || !phoneToken.trim()
+                        phoneBusy ||
+                        !phoneUrlDraft.trim() ||
+                        !phoneTokenDraft.trim()
                       }
                       onClick={() => void handleVerifyPhone()}
                       className="cursor-pointer rounded-xl bg-surface-container px-3 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-50"

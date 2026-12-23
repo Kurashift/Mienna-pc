@@ -88,6 +88,7 @@ interface SettingsViewProps {
   };
   onRootsChanged: () => void;
   onOpenImport: () => void;
+  onOpenLibrary: () => void;
   onNotify: (msg: string) => void;
   refreshSignal: number;
   initialNavigation?: SettingsNavigationTarget | null;
@@ -134,6 +135,7 @@ export function SettingsView({
   appearance,
   onRootsChanged,
   onOpenImport,
+  onOpenLibrary,
   onNotify,
   initialNavigation,
 }: SettingsViewProps) {
@@ -811,6 +813,7 @@ export function SettingsView({
             <LanSyncPanel
               onBack={() => setDataSubPage("index")}
               onSynced={onRootsChanged}
+              onOpenLibrary={onOpenLibrary}
             />
           )}
 

@@ -20,6 +20,7 @@ import {
   Hash,
   Heart,
   History,
+  Laptop,
   LayoutGrid,
   List,
   ListPlus,
@@ -27,6 +28,7 @@ import {
   Plus,
   Rows3,
   Search,
+  Smartphone,
   Tag,
   Trash2,
   X,
@@ -141,6 +143,10 @@ interface LibraryViewProps {
   refreshSignal: number;
   locateWorkSignal?: { workId: number | null; token: number } | null;
   suspended?: boolean;
+  sourceMode?: LibrarySourceMode;
+  phoneOnline?: boolean;
+  phoneDeviceName?: string;
+  onSwitchSourceMode?: (mode: LibrarySourceMode) => void;
 }
 
 const DISPLAY_MODE_KEY = "mienna.shelf.displayMode";
@@ -285,6 +291,10 @@ export function LibraryView({
   refreshSignal,
   locateWorkSignal = null,
   suspended = false,
+  sourceMode = "local",
+  phoneOnline = false,
+  phoneDeviceName = "",
+  onSwitchSourceMode,
 }: LibraryViewProps) {
   const [displayMode, setDisplayMode] =
     useState<ShelfDisplayMode>(loadDisplayMode);
@@ -1140,6 +1150,46 @@ export function LibraryView({
       <header className="flex shrink-0 flex-col border-b border-outline-variant/50 bg-surface-container-lowest/85">
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-2.5">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            {/* 书库来源胶囊：仅手机在线或处于手机库模式时出现 */}
+            {(sourceMode === "remote" || phoneOnline) && onSwitchSourceMode && (
+              <div
+                className="flex h-8 shrink-0 items-center rounded-full bg-surface-container-high p-0.5 text-xs font-medium"
+                role="group"
+                aria-label="书库来源"
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    sourceMode !== "local" && onSwitchSourceMode("local")
+                  }
+                  title="切换到电脑本机书库"
+                  className={`flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 transition-colors ${
+                    sourceMode === "local"
+                      ? "bg-secondary-container text-on-secondary-container"
+                      : "text-on-surface-variant hover:text-on-surface"
+                  }`}
+                >
+                  <Laptop className="h-3.5 w-3.5 shrink-0" />
+                  <span>本机</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    sourceMode !== "remote" && onSwitchSourceMode("remote")
+                  }
+                  title={`切换到手机书库（${phoneDeviceName || "Mihon"}）`}
+                  className={`flex h-7 max-w-32 cursor-pointer items-center gap-1 rounded-full px-2.5 transition-colors ${
+                    sourceMode === "remote"
+                      ? "bg-primary text-on-primary"
+                      : "text-on-surface-variant hover:text-on-surface"
+                  }`}
+                >
+                  <Smartphone className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">{phoneDeviceName || "手机"}</span>
+                </button>
+              </div>
+            )}
+
             {/* 搜索框 */}
             <div className="relative w-56 max-w-full xl:w-64">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-on-surface-variant" />

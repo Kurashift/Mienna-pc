@@ -459,14 +459,50 @@ export interface PhonePeerConfig {
 
 const SOURCE_MODE_KEY = "mienna.library.sourceMode";
 const PHONE_PEER_KEY = "mienna.library.phonePeer";
+const COMPANION_KNOWN_KEY = "mienna.companion.known";
+
+export interface PhonePeerProbeResult {
+  online: boolean;
+  deviceName?: string;
+  workCount?: number;
+  error?: string;
+}
 
 const sourceListeners = new Set<() => void>();
+let lastPhoneOnlineState: boolean | null = null;
+const phoneReachabilityListeners = new Set<(online: boolean) => void>();
 
 export function subscribeLibrarySource(listener: () => void): () => void {
   sourceListeners.add(listener);
   return () => {
     sourceListeners.delete(listener);
   };
+}
+
+export function subscribePhoneReachability(
+  listener: (online: boolean) => void,
+): () => void {
+  phoneReachabilityListeners.add(listener);
+  return () => {
+    phoneReachabilityListeners.delete(listener);
+  };
+}
+
+export function getLastKnownPhoneOnline(): boolean {
+  return Boolean(lastPhoneOnlineState) && isPhonePeerConfigured();
+}
+
+export function setPhoneOnlineState(online: boolean) {
+  const effective = online && isPhonePeerConfigured();
+  if (lastPhoneOnlineState === effective) return;
+  lastPhoneOnlineState = effective;
+  phoneReachabilityListeners.forEach((fn) => {
+    try {
+      fn(effective);
+    } catch {
+      // ignore
+    }
+  });
 }
 
 function notifyLibrarySourceChanged() {
@@ -477,6 +513,25 @@ function notifyLibrarySourceChanged() {
       // ignore
     }
   });
+}
+
+export function hasKnownCompanionApp(): boolean {
+  try {
+    if (localStorage.getItem(COMPANION_KNOWN_KEY) === "1") {
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return isPhonePeerConfigured();
+}
+
+export function markCompanionAppKnown() {
+  try {
+    localStorage.setItem(COMPANION_KNOWN_KEY, "1");
+  } catch {
+    // ignore
+  }
 }
 
 export function loadPhonePeerConfig(): PhonePeerConfig {
@@ -508,10 +563,25 @@ export function savePhonePeerConfig(cfg: PhonePeerConfig) {
     // ignore
   }
   if (!clean.baseUrl || !clean.token) {
+    setPhoneOnlineState(false);
     setLibrarySourceMode("local");
   } else {
+    markCompanionAppKnown();
     notifyLibrarySourceChanged();
   }
+}
+
+export function clearPhonePeerConfig() {
+  if (isPhonePeerConfigured()) {
+    markCompanionAppKnown();
+  }
+  try {
+    localStorage.removeItem(PHONE_PEER_KEY);
+  } catch {
+    // ignore
+  }
+  setPhoneOnlineState(false);
+  setLibrarySourceMode("local");
 }
 
 export function isPhonePeerConfigured(): boolean {
@@ -564,34 +634,106 @@ export function parsePhonePairUri(raw: string): PhonePeerConfig | null {
   }
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit | undefined,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function verifyPhonePeer(
   baseUrl: string,
   token: string,
+  timeoutMs = 4000,
 ): Promise<{ deviceName: string; workCount: number }> {
   const cleanBase = baseUrl.trim().replace(/\/+$/, "");
   const cleanToken = token.trim();
   if (!cleanBase || !cleanToken) {
     throw new Error("请填写手机共享地址与 Bearer Token");
   }
-  const healthRes = await fetch(`${cleanBase}/api/v1/health`);
+  let healthRes: Response;
+  try {
+    healthRes = await fetchWithTimeout(
+      `${cleanBase}/api/v1/health`,
+      undefined,
+      timeoutMs,
+    );
+  } catch (err) {
+    setPhoneOnlineState(false);
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("连接超时，请确认手机已开启局域网共享且处于同一网络");
+    }
+    throw new Error("无法连接手机，请确认手机已开启局域网共享");
+  }
   if (!healthRes.ok) {
+    setPhoneOnlineState(false);
     throw new Error(`连接手机失败 (HTTP ${healthRes.status})`);
   }
   const healthJson = (await healthRes.json()) as { device_name?: string };
-  const rootsRes = await fetch(`${cleanBase}/api/v1/roots`, {
-    headers: { Authorization: `Bearer ${cleanToken}` },
-  });
+  let rootsRes: Response;
+  try {
+    rootsRes = await fetchWithTimeout(
+      `${cleanBase}/api/v1/roots`,
+      { headers: { Authorization: `Bearer ${cleanToken}` } },
+      timeoutMs,
+    );
+  } catch (err) {
+    setPhoneOnlineState(false);
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("读取手机书库超时");
+    }
+    throw new Error("读取手机书库失败");
+  }
   if (rootsRes.status === 401) {
+    setPhoneOnlineState(false);
     throw new Error("Bearer Token 校验未通过，请核对手机端最新密钥");
   }
   if (!rootsRes.ok) {
+    setPhoneOnlineState(false);
     throw new Error(`手机共享接口异常 (HTTP ${rootsRes.status})`);
   }
   const rootsJson = (await rootsRes.json()) as Array<{ work_count?: number }>;
-  return {
-    deviceName: healthJson.device_name || "Mihon Vienna",
-    workCount: rootsJson[0]?.work_count ?? 0,
-  };
+  const deviceName = healthJson.device_name || "Mihon Vienna";
+  const workCount = rootsJson[0]?.work_count ?? 0;
+  markCompanionAppKnown();
+  setPhoneOnlineState(true);
+  return { deviceName, workCount };
+}
+
+/** 轻量静默探活当前已配对手机（2.5 秒超时，不抛异常）。 */
+export async function probePhonePeer(
+  baseUrl?: string,
+  token?: string,
+  timeoutMs = 2500,
+): Promise<PhonePeerProbeResult> {
+  const cfg = loadPhonePeerConfig();
+  const targetUrl = (baseUrl ?? cfg.baseUrl).trim().replace(/\/+$/, "");
+  const targetToken = (token ?? cfg.token).trim();
+  if (!targetUrl || !targetToken) {
+    setPhoneOnlineState(false);
+    return { online: false };
+  }
+  try {
+    const res = await verifyPhonePeer(targetUrl, targetToken, timeoutMs);
+    return {
+      online: true,
+      deviceName: res.deviceName,
+      workCount: res.workCount,
+    };
+  } catch (err) {
+    setPhoneOnlineState(false);
+    return {
+      online: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 function isLocalOnlyApiPath(path: string, method?: string): boolean {
