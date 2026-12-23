@@ -40,6 +40,7 @@ mienna://pair?host=192.168.x.x&port=14280&token=<48-char-hex>&name=<url-encoded-
 | `GET /api/v1/covers/{work_id}` | 作品封面 WebP 缩略图 |
 | `GET /api/v1/chapters/{id}/pages` | 页序与像素宽高（含 `is_landscape`） |
 | `GET /api/v1/chapters/{id}/pages/{index}` | 原图流；移动端可附带 `?max_width=1280&format=webp`（或 `jpeg`）启用服务端 Lanczos3 缩放与磁盘缓存，不放大原图 |
+| `GET /api/v1/chapters/{id}/download` | 原始篇目文件直传（CBZ/ZIP/RAR/7Z/PDF/EPUB 原样传输，松散图片目录按自然页序无压缩打包为 `.cbz`），响应头附带 `Content-Length`、`Content-Disposition`、`X-Mienna-Rel-Path` 与 `X-Mienna-Source-Type` |
 | `POST /api/v1/chapters/{id}/progress` | 实时回写阅读进度 `{ "read_page": 12, "is_read": false }` |
 
 ## 4. 增量双向同步协议（手机 ↔ 电脑）
