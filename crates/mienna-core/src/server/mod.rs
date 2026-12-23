@@ -292,11 +292,15 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
         .route("/tree", get(library::browse_tree_handler))
         .route("/tags", get(organize::list_tags_handler))
         .route("/collections", get(organize::list_collections_handler))
-        // 阅读器页面流（含移动端缩放）、打开/进度回写、封面与双随机池
+        // 阅读器页面流（含移动端缩放）、原档直下、打开/进度回写、封面与双随机池
         .route("/chapters/{id}/pages", get(reader::get_chapter_pages_handler))
         .route(
             "/chapters/{id}/pages/{index}",
             get(reader::get_chapter_page_image_handler),
+        )
+        .route(
+            "/chapters/{id}/download",
+            get(reader::download_chapter_handler),
         )
         .route("/chapters/{id}/open", post(reader::open_chapter_handler))
         .route("/chapters/{id}/progress", post(reader::update_progress_handler))

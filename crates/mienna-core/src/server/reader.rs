@@ -1865,6 +1865,194 @@ pub async fn get_chapter_cover_handler(
     Ok(image_response(bytes, "image/webp", "public, max-age=3600"))
 }
 
+struct PreparedChapterDownload {
+    bytes: Vec<u8>,
+    content_type: &'static str,
+    download_filename: String,
+    rel_path: String,
+    source_type: &'static str,
+}
+
+fn percent_encode_utf8(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let is_unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/');
+        if is_unreserved {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn archive_content_type(source_type: SourceType, path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match (source_type, ext.as_deref()) {
+        (SourceType::Dir, _) => "application/vnd.comicbook+zip",
+        (SourceType::Zip, Some("cbz")) => "application/vnd.comicbook+zip",
+        (SourceType::Zip, _) => "application/zip",
+        (SourceType::Rar, _) => "application/vnd.comicbook-rar",
+        (SourceType::SevenZ, _) => "application/x-7z-compressed",
+        (SourceType::Tar, _) => "application/x-tar",
+        (SourceType::Pdf, _) => "application/pdf",
+        (SourceType::Epub, _) => "application/epub+zip",
+    }
+}
+
+fn pack_directory_to_cbz_bytes(
+    dir_path: &std::path::Path,
+    pages: &[PageMeta],
+    cache: &ArchiveMemoryCache,
+) -> CoreResult<Vec<u8>> {
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    if pages.is_empty() {
+        return Err(CoreError::NotFound("目录篇目内没有可打包的图片页".to_string()));
+    }
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (idx, page) in pages.iter().enumerate() {
+            let (raw, _) = read_page_bytes(dir_path, SourceType::Dir, page.page_index, &page.entry_name, cache)?;
+            let ext = std::path::Path::new(&page.entry_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|s| !s.is_empty() && s.len() <= 8)
+                .unwrap_or("jpg");
+            let entry_name = format!("{:04}.{}", idx + 1, ext.to_ascii_lowercase());
+            writer
+                .start_file(entry_name, opts)
+                .map_err(|e| CoreError::Archive(format!("打包 CBZ 条目失败: {e}")))?;
+            writer.write_all(&raw)?;
+        }
+        writer
+            .finish()
+            .map_err(|e| CoreError::Archive(format!("完成 CBZ 归档失败: {e}")))?;
+    }
+    Ok(cursor.into_inner())
+}
+
+fn prepare_chapter_download(
+    state: &AppState,
+    chapter_id: i64,
+) -> CoreResult<PreparedChapterDownload> {
+    let loc = {
+        let conn = state.db.get_conn()?;
+        queries::get_chapter_disk_location(&conn, chapter_id)?
+    };
+    let root_canon = std::fs::canonicalize(&loc.root_path).map_err(|e| {
+        CoreError::NotFound(format!("书库根目录不可访问: {} ({e})", loc.root_path.display()))
+    })?;
+    let abs_canon = std::fs::canonicalize(&loc.abs_path).map_err(|e| {
+        CoreError::NotFound(format!("篇目文件不存在或不可访问: {} ({e})", loc.abs_path.display()))
+    })?;
+    if !abs_canon.starts_with(&root_canon) {
+        return Err(CoreError::InvalidInput(
+            "篇目路径超出已注册书库根目录范围".to_string(),
+        ));
+    }
+
+    let norm_rel = loc.rel_path.replace('\\', "/").trim_matches('/').to_string();
+    if loc.source_type == SourceType::Dir {
+        let pages = ensure_chapter_pages(state, chapter_id)?;
+        let bytes = pack_directory_to_cbz_bytes(&abs_canon, &pages, &state.archive_cache)?;
+        let base_name = abs_canon
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("chapter");
+        let filename = if base_name.to_ascii_lowercase().ends_with(".cbz") {
+            base_name.to_string()
+        } else {
+            format!("{base_name}.cbz")
+        };
+        let target_rel = if norm_rel.to_ascii_lowercase().ends_with(".cbz") {
+            norm_rel
+        } else {
+            format!("{norm_rel}.cbz")
+        };
+        return Ok(PreparedChapterDownload {
+            bytes,
+            content_type: "application/vnd.comicbook+zip",
+            download_filename: filename,
+            rel_path: target_rel,
+            source_type: "cbz",
+        });
+    }
+
+    if !abs_canon.is_file() {
+        return Err(CoreError::NotFound(format!(
+            "篇目文件不存在: {}",
+            abs_canon.display()
+        )));
+    }
+    let bytes = std::fs::read(&abs_canon)?;
+    let filename = abs_canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("chapter.cbz")
+        .to_string();
+    let content_type = archive_content_type(loc.source_type, &abs_canon);
+    Ok(PreparedChapterDownload {
+        bytes,
+        content_type,
+        download_filename: filename,
+        rel_path: norm_rel,
+        source_type: loc.source_type.as_str(),
+    })
+}
+
+/// 局域网直传原始篇目压缩包（若为松散图片目录则按自然页序无压缩打包为 `.cbz`），
+/// 供手机端「下载并保存到本地藏库」保留原画质与相同 `rel_path`。
+pub async fn download_chapter_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+) -> CoreResult<Response> {
+    let st = Arc::clone(&state);
+    let prepared = tokio::task::spawn_blocking(move || prepare_chapter_download(&st, chapter_id))
+        .await??;
+
+    let content_len = prepared.bytes.len();
+    let mut resp = (StatusCode::OK, prepared.bytes).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(prepared.content_type),
+    );
+    if let Ok(len_val) = HeaderValue::from_str(&content_len.to_string()) {
+        headers.insert(header::CONTENT_LENGTH, len_val);
+    }
+    let encoded_name = percent_encode_utf8(&prepared.download_filename);
+    let disposition = format!("attachment; filename=\"chapter\"; filename*=UTF-8''{encoded_name}");
+    if let Ok(disp_val) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, disp_val);
+    }
+    let encoded_rel = percent_encode_utf8(&prepared.rel_path);
+    if let Ok(rel_val) = HeaderValue::from_str(&encoded_rel) {
+        headers.insert(
+            header::HeaderName::from_static("x-mienna-rel-path"),
+            rel_val,
+        );
+    }
+    headers.insert(
+        header::HeaderName::from_static("x-mienna-source-type"),
+        HeaderValue::from_static(prepared.source_type),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
 fn load_chapter_page_cover_webp(
     state: &AppState,
     chapter_id: i64,
@@ -1970,7 +2158,60 @@ fn image_response(bytes: Vec<u8>, content_type: &'static str, cache_control: &'s
 
 #[cfg(test)]
 mod tests {
-    use super::compute_adjusted_progress_after_deletion;
+    use super::{
+        archive_content_type, compute_adjusted_progress_after_deletion,
+        pack_directory_to_cbz_bytes, percent_encode_utf8,
+    };
+    use crate::archive::{cache::ArchiveMemoryCache, PageMeta, SourceType};
+
+    #[test]
+    fn percent_encode_and_archive_content_type_work() {
+        assert_eq!(
+            percent_encode_utf8("Nyuu Koubou/测试 01.cbz"),
+            "Nyuu%20Koubou/%E6%B5%8B%E8%AF%95%2001.cbz"
+        );
+        assert_eq!(
+            archive_content_type(SourceType::Zip, std::path::Path::new("a.cbz")),
+            "application/vnd.comicbook+zip"
+        );
+        assert_eq!(
+            archive_content_type(SourceType::Pdf, std::path::Path::new("a.pdf")),
+            "application/pdf"
+        );
+    }
+
+    #[test]
+    fn pack_directory_to_cbz_produces_valid_stored_archive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("01.jpg"), b"\xFF\xD8\xFF\xE0page1").expect("write p1");
+        std::fs::write(dir.path().join("02.png"), b"\x89PNGpage2").expect("write p2");
+        let pages = vec![
+            PageMeta {
+                page_index: 0,
+                entry_name: "01.jpg".to_string(),
+                width: 10,
+                height: 10,
+            },
+            PageMeta {
+                page_index: 1,
+                entry_name: "02.png".to_string(),
+                width: 10,
+                height: 10,
+            },
+        ];
+        let cache = ArchiveMemoryCache::new(4);
+        let cbz = pack_directory_to_cbz_bytes(dir.path(), &pages, &cache).expect("pack cbz");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(cbz)).expect("open zip");
+        assert_eq!(archive.len(), 2);
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut archive.by_name("0001.jpg").expect("0001"), &mut buf)
+            .expect("read");
+        assert_eq!(buf, b"\xFF\xD8\xFF\xE0page1");
+        buf.clear();
+        std::io::Read::read_to_end(&mut archive.by_name("0002.png").expect("0002"), &mut buf)
+            .expect("read");
+        assert_eq!(buf, b"\x89PNGpage2");
+    }
 
     #[test]
     fn delete_pages_adjusts_read_page_and_cover_source_index() {
