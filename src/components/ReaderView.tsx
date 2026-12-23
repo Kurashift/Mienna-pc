@@ -580,7 +580,7 @@ export function ReaderView({
     ) {
       return;
     }
-    // 若对端页码与当前已翻到的页码一致且均未读，静默对齐基线不打扰用户
+    // 若对端推进的页码与当前已翻到的页码一致且均未读，静默对齐基线不打扰用户
     if (
       !remote.is_read &&
       remote.read_page === latestReportedPageRef.current
@@ -593,7 +593,6 @@ export function ReaderView({
       setRemoteProgressPrompt(null);
       return;
     }
-    // 对齐基线（画面与本地内存页码保持不动）：关闭提示后用户继续翻页不会被 CAS 误拦
     serverBaselineRef.current = {
       chapterId: remote.id,
       readPage: remote.read_page,
@@ -1043,7 +1042,6 @@ export function ReaderView({
       return;
     }
     if (remote.is_read) {
-      // 已读态确认：不跳页、不改当前画面，仅收起胶囊
       serverBaselineRef.current = {
         chapterId: remote.id,
         readPage: remote.read_page,
