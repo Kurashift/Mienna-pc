@@ -515,13 +515,6 @@ export function HistoryView({
                                 {formatDuration(entry.read_duration_ms)}
                               </span>
                             )}
-                            {groupMode === "work" &&
-                              entry.work_history_count !== undefined &&
-                              entry.work_history_count > 1 && (
-                                <span className="rounded bg-surface-container-highest px-1.5 py-0.5 text-[10px] text-on-surface-variant">
-                                  共读 {entry.work_history_count} 篇
-                                </span>
-                              )}
                           </div>
 
                           {prog && prog.percent > 0 && (
