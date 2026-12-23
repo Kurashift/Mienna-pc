@@ -34,6 +34,7 @@ import {
   chapterCoverUrl,
   chapterPageUrl,
   exportChapterPageWithDialog,
+  fetchChapter,
   fetchChapterPages,
   fetchChapterPersonalLists,
   fetchWorkPersonalLists,
@@ -96,6 +97,7 @@ interface ReaderViewProps {
   chapterId: number;
   initialPage?: number;
   entryDirection?: ChapterEntryDirection;
+  syncAppliedRev?: number;
   canStepBackRandom: boolean;
   pendingDeletedEntryNames: string[];
   committedPageDeletion: {
@@ -257,6 +259,7 @@ export function ReaderView({
   chapterId,
   initialPage,
   entryDirection = "direct",
+  syncAppliedRev = 0,
   canStepBackRandom,
   pendingDeletedEntryNames,
   committedPageDeletion,
@@ -380,11 +383,20 @@ export function ReaderView({
     null,
   );
   const [toast, setToast] = useState<string | null>(null);
+  const [remoteProgressPrompt, setRemoteProgressPrompt] =
+    useState<ChapterItem | null>(null);
 
   const toastTimerRef = useRef<number | null>(null);
   const wheelLockRef = useRef<number>(0);
   const chapterSwitchLockRef = useRef<number>(0);
   const progressTimerRef = useRef<number | null>(null);
+  const serverBaselineRef = useRef<{
+    chapterId: number;
+    readPage: number;
+    isRead: boolean;
+  } | null>(null);
+  const progressWriteChainRef = useRef<Promise<void>>(Promise.resolve());
+  const handledSyncRevRef = useRef<number>(syncAppliedRev);
   const modePatchTimerRef = useRef<number | null>(null);
   const pendingModePatchRef = useRef<{
     workId: number;
@@ -554,11 +566,97 @@ export function ReaderView({
     setIsDragging(false);
   }, [commitBaseScale]);
 
-  const recordChapterOpenedOnce = useCallback((cid: number) => {
-    if (cid <= 0 || openedRecordedChapterRef.current === cid) return;
-    openedRecordedChapterRef.current = cid;
-    void openChapter(cid).catch(() => {});
+  const inspectRemoteChapterProgress = useCallback((remote: ChapterItem) => {
+    setWorkChapters((prev) =>
+      prev.map((c) => (c.id === remote.id ? remote : c)),
+    );
+    if (remote.id !== activeChapterIdRef.current) return;
+    const baseline = serverBaselineRef.current;
+    if (
+      baseline &&
+      baseline.chapterId === remote.id &&
+      baseline.readPage === remote.read_page &&
+      baseline.isRead === remote.is_read
+    ) {
+      return;
+    }
+    // 若对端推进的页码与当前已翻到的页码一致且均未读，静默对齐基线不打扰用户
+    if (
+      !remote.is_read &&
+      remote.read_page === latestReportedPageRef.current
+    ) {
+      serverBaselineRef.current = {
+        chapterId: remote.id,
+        readPage: remote.read_page,
+        isRead: remote.is_read,
+      };
+      setRemoteProgressPrompt(null);
+      return;
+    }
+    setRemoteProgressPrompt(remote);
   }, []);
+
+  const enqueueProgressWrite = useCallback(
+    (
+      cid: number,
+      readPage: number,
+      opts: {
+        completed?: boolean;
+        sessionDurationMs?: number;
+        durationOnly?: boolean;
+      },
+    ): Promise<void> => {
+      const run = async () => {
+        const baseline = serverBaselineRef.current;
+        const guardOpts =
+          !opts.durationOnly && baseline && baseline.chapterId === cid
+            ? {
+                expectedReadPage: baseline.readPage,
+                expectedIsRead: baseline.isRead,
+              }
+            : {};
+        try {
+          const updated = await updateChapterProgress(cid, readPage, {
+            ...opts,
+            ...guardOpts,
+          });
+          CHAPTER_PRELOAD_CACHE.delete(cid);
+          setWorkChapters((prev) =>
+            prev.map((c) => (c.id === updated.id ? updated : c)),
+          );
+          if (updated.stale_rejected) {
+            inspectRemoteChapterProgress(updated);
+          } else if (!opts.durationOnly && updated.id === activeChapterIdRef.current) {
+            serverBaselineRef.current = {
+              chapterId: updated.id,
+              readPage: updated.read_page,
+              isRead: updated.is_read,
+            };
+            setRemoteProgressPrompt(null);
+          }
+        } catch {
+          // 忽略偶发网络抖动
+        }
+      };
+      const next = progressWriteChainRef.current.then(run, run);
+      progressWriteChainRef.current = next;
+      return next;
+    },
+    [inspectRemoteChapterProgress],
+  );
+
+  const recordChapterOpenedOnce = useCallback(
+    (cid: number) => {
+      if (cid <= 0 || openedRecordedChapterRef.current === cid) return;
+      openedRecordedChapterRef.current = cid;
+      void openChapter(cid)
+        .then((opened) => {
+          inspectRemoteChapterProgress(opened);
+        })
+        .catch(() => {});
+    },
+    [inspectRemoteChapterProgress],
+  );
 
   const flushExitProgress = useCallback(async () => {
     if (progressTimerRef.current) {
@@ -578,27 +676,21 @@ export function ReaderView({
 
     if (decision && cid > 0) {
       openedRecordedChapterRef.current = cid;
-      await updateChapterProgress(cid, decision.pageIndex, {
+      await enqueueProgressWrite(cid, decision.pageIndex, {
         completed: decision.completed,
         sessionDurationMs: durationMs,
-      })
-        .then((updated) => {
-          setWorkChapters((prev) =>
-            prev.map((c) => (c.id === updated.id ? updated : c)),
-          );
-          CHAPTER_PRELOAD_CACHE.delete(cid);
-        })
-        .catch(() => {});
+      });
     } else if (durationMs !== undefined && cid > 0) {
-      // 仅当停留满 1.5s 以上或已记录真实阅读时才落盘时长，避免随机连按划过瞬间污染历史
+      // 未发生真实翻页交互时，退出仅落盘阅读时长（durationOnly=true），绝不以旧内存覆写 read_page 或时间戳
       if (durationMs >= 1500 || openedRecordedChapterRef.current === cid) {
         openedRecordedChapterRef.current = cid;
-        await updateChapterProgress(cid, latestReportedPageRef.current, {
+        await enqueueProgressWrite(cid, latestReportedPageRef.current, {
+          durationOnly: true,
           sessionDurationMs: durationMs,
-        }).catch(() => {});
+        });
       }
     }
-  }, [pauseDurationClock]);
+  }, [pauseDurationClock, enqueueProgressWrite]);
 
   useEffect(() => {
     let cancelled = false;
@@ -616,6 +708,8 @@ export function ReaderView({
     setOverviewSelectedEntries(new Set());
     overviewAnchorRef.current = null;
     readingSessionRef.current = null;
+    serverBaselineRef.current = null;
+    setRemoteProgressPrompt(null);
     activeChapterIdRef.current = chapterId;
     openedRecordedChapterRef.current = null;
     webtoonSuppressObserverRef.current = true;
@@ -629,6 +723,11 @@ export function ReaderView({
       setIsGoodDoujin(res.chapter.is_good_doujin);
       setInPersonalLists(Boolean(res.in_personal_lists));
       setWorkChapters(res.work_chapters);
+      serverBaselineRef.current = {
+        chapterId: res.chapter.id,
+        readPage: res.chapter.read_page,
+        isRead: res.chapter.is_read,
+      };
 
       const startPage =
         initialPage !== undefined
@@ -912,6 +1011,89 @@ export function ReaderView({
     return workChapters.filter((c) => c.id === chapterId || !c.is_read);
   }, [workChapters, episodesUnreadOnly, chapterId]);
 
+  // 监听后台多端同步落库事件：清空跨篇旧预加载缓存，并静默检查当前篇目是否被另一端推进
+  useEffect(() => {
+    if (syncAppliedRev === handledSyncRevRef.current) return;
+    handledSyncRevRef.current = syncAppliedRev;
+    CHAPTER_PRELOAD_CACHE.clear();
+    if (!payload || payload.chapter.id !== chapterId) return;
+    let cancelled = false;
+    void fetchChapter(chapterId)
+      .then((latest) => {
+        if (!cancelled) {
+          inspectRemoteChapterProgress(latest);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [syncAppliedRev, chapterId, payload, inspectRemoteChapterProgress]);
+
+  const handleAcceptRemoteProgress = useCallback(() => {
+    const remote = remoteProgressPrompt;
+    if (!remote || pages.length === 0) {
+      setRemoteProgressPrompt(null);
+      return;
+    }
+    const targetPage = remote.is_read
+      ? Math.max(0, pages.length - 1)
+      : Math.max(0, Math.min(remote.read_page, pages.length - 1));
+    serverBaselineRef.current = {
+      chapterId: remote.id,
+      readPage: remote.read_page,
+      isRead: remote.is_read,
+    };
+    readingSessionRef.current = new ChapterReadingSession(
+      pages.length,
+      remote.is_read,
+      "direct",
+      remote.read_page,
+    );
+    setPayload((prev) =>
+      prev && prev.chapter.id === remote.id ? { ...prev, chapter: remote } : prev,
+    );
+    setWorkChapters((prev) =>
+      prev.map((c) => (c.id === remote.id ? remote : c)),
+    );
+    webtoonSuppressObserverRef.current = false;
+    stopWebtoonMotion(true);
+    setCurrentPage(targetPage);
+    latestReportedPageRef.current = targetPage;
+    restoreToBaseScale();
+    if (mode === "webtoon" && webtoonContainerRef.current) {
+      const target = webtoonContainerRef.current.querySelector(
+        `[data-page-index="${targetPage}"]`,
+      );
+      target?.scrollIntoView({ behavior: "smooth" });
+    }
+    setRemoteProgressPrompt(null);
+    showToast(
+      remote.is_read
+        ? "已同步至已读末页"
+        : `已跳至第 ${targetPage + 1} / ${pages.length} 页`,
+    );
+  }, [
+    remoteProgressPrompt,
+    pages.length,
+    mode,
+    stopWebtoonMotion,
+    restoreToBaseScale,
+    showToast,
+  ]);
+
+  const handleKeepCurrentPage = useCallback(() => {
+    const remote = remoteProgressPrompt;
+    if (remote && remote.id === activeChapterIdRef.current) {
+      serverBaselineRef.current = {
+        chapterId: remote.id,
+        readPage: remote.read_page,
+        isRead: remote.is_read,
+      };
+    }
+    setRemoteProgressPrompt(null);
+  }, [remoteProgressPrompt]);
+
   useEffect(() => {
     if (!payload || pages.length === 0) return;
     const session = readingSessionRef.current;
@@ -922,24 +1104,17 @@ export function ReaderView({
       const decision = session.onSettled(reportedPage);
       if (!decision) return;
       const sessionDurationMs = drainSessionDurationMs();
-      void updateChapterProgress(payload.chapter.id, decision.pageIndex, {
+      void enqueueProgressWrite(payload.chapter.id, decision.pageIndex, {
         completed: decision.completed,
         sessionDurationMs,
-      })
-        .then((updated) => {
-          CHAPTER_PRELOAD_CACHE.delete(updated.id);
-          setWorkChapters((prev) =>
-            prev.map((c) => (c.id === updated.id ? updated : c)),
-          );
-        })
-        .catch(() => {});
+      });
     }, 280);
 
     return () => {
       if (progressTimerRef.current)
         window.clearTimeout(progressTimerRef.current);
     };
-  }, [payload, pages.length, reportedPage, drainSessionDurationMs]);
+  }, [payload, pages.length, reportedPage, drainSessionDurationMs, enqueueProgressWrite]);
 
   useEffect(() => {
     if (episodesOpen) {
@@ -3951,6 +4126,34 @@ export function ReaderView({
       {zoomBadge && (
         <div className="pointer-events-none fixed top-16 left-1/2 z-40 -translate-x-1/2 rounded-full bg-surface-container-highest/90 px-3 py-1 font-mono text-xs font-medium text-on-surface shadow-lg backdrop-blur-sm">
           {zoomBadge}
+        </div>
+      )}
+
+      {/* 跨端新进度轻提示胶囊（Kindle Whispersync 风格：不打断视线、一键跳转或留在当前页） */}
+      {remoteProgressPrompt && pages.length > 0 && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="fixed bottom-16 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2.5 rounded-full border border-outline-variant/60 bg-surface-container-high/95 py-1.5 pr-2 pl-4 text-xs text-on-surface shadow-2xl backdrop-blur-md"
+        >
+          <span className="whitespace-nowrap">
+            {remoteProgressPrompt.is_read
+              ? "另一端已读完本篇"
+              : `另一端已读到第 ${Math.min(remoteProgressPrompt.read_page + 1, pages.length)} / ${pages.length} 页`}
+          </span>
+          <button
+            type="button"
+            onClick={handleAcceptRemoteProgress}
+            className="cursor-pointer rounded-full bg-primary px-3 py-1 text-xs font-medium text-on-primary transition-opacity hover:opacity-90"
+          >
+            {remoteProgressPrompt.is_read ? "跳至末页" : "跳转"}
+          </button>
+          <button
+            type="button"
+            onClick={handleKeepCurrentPage}
+            className="cursor-pointer rounded-full px-2.5 py-1 text-xs text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
+          >
+            留在当前页
+          </button>
         </div>
       )}
 

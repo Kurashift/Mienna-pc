@@ -81,10 +81,23 @@ where
 
 #[derive(Debug, Deserialize)]
 pub struct ProgressUpdateRequest {
+    #[serde(default)]
     pub read_page: i64,
     pub is_read: Option<bool>,
     pub completed: Option<bool>,
     pub session_duration_ms: Option<i64>,
+    #[serde(default)]
+    pub duration_only: bool,
+    pub expected_read_page: Option<i64>,
+    pub expected_is_read: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProgressUpdateResponse {
+    #[serde(flatten)]
+    pub chapter: ChapterItem,
+    #[serde(default)]
+    pub stale_rejected: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -444,6 +457,19 @@ pub async fn get_chapter_page_image_handler(
     Ok(image_response(bytes, content_type, "public, max-age=86400"))
 }
 
+pub async fn get_chapter_handler(
+    State(state): State<Arc<AppState>>,
+    Path(chapter_id): Path<i64>,
+) -> CoreResult<Json<ChapterItem>> {
+    let db = state.db.clone();
+    let item = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::get_chapter_item(&conn, chapter_id)
+    })
+    .await??;
+    Ok(Json(item))
+}
+
 pub async fn open_chapter_handler(
     State(state): State<Arc<AppState>>,
     Path(chapter_id): Path<i64>,
@@ -461,21 +487,29 @@ pub async fn update_progress_handler(
     State(state): State<Arc<AppState>>,
     Path(chapter_id): Path<i64>,
     Json(req): Json<ProgressUpdateRequest>,
-) -> CoreResult<Json<ChapterItem>> {
+) -> CoreResult<Json<ProgressUpdateResponse>> {
     let db = state.db.clone();
-    let updated = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         let conn = db.get_conn()?;
-        queries::update_chapter_progress(
+        queries::update_chapter_progress_with_guard(
             &conn,
             chapter_id,
             req.read_page,
             req.is_read,
             req.completed,
             req.session_duration_ms,
+            queries::ProgressWriteGuard {
+                duration_only: req.duration_only,
+                expected_read_page: req.expected_read_page,
+                expected_is_read: req.expected_is_read,
+            },
         )
     })
     .await??;
-    Ok(Json(updated))
+    Ok(Json(ProgressUpdateResponse {
+        chapter: result.chapter,
+        stale_rejected: result.stale_rejected,
+    }))
 }
 
 pub async fn set_cover_handler(

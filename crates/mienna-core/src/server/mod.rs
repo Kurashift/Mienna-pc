@@ -195,7 +195,10 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
             "/chapters/restore-snapshot",
             post(library::restore_chapters_snapshot_handler),
         )
-        .route("/chapters/{id}", patch(organize::patch_chapter_handler))
+        .route(
+            "/chapters/{id}",
+            get(reader::get_chapter_handler).patch(organize::patch_chapter_handler),
+        )
         .route("/folders/{id}", patch(library::patch_folder_handler))
         .route("/folders/{id}/batch", post(library::batch_folder_handler))
         .route(

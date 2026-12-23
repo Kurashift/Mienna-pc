@@ -1422,6 +1422,10 @@ export function fetchSyncClients(): Promise<SyncClientItem[]> {
 // Reader, Covers & Random
 // ============================================================
 
+export function fetchChapter(chapterId: number): Promise<ChapterItem> {
+  return apiRequest(`/api/v1/chapters/${chapterId}`);
+}
+
 export function fetchChapterPages(
   chapterId: number,
 ): Promise<ChapterPagesResponse> {
@@ -1444,6 +1448,10 @@ export function openChapter(chapterId: number): Promise<ChapterItem> {
   });
 }
 
+export type ChapterProgressResponse = ChapterItem & {
+  stale_rejected?: boolean;
+};
+
 export function updateChapterProgress(
   chapterId: number,
   readPage: number,
@@ -1451,8 +1459,11 @@ export function updateChapterProgress(
     isRead?: boolean;
     completed?: boolean;
     sessionDurationMs?: number;
+    durationOnly?: boolean;
+    expectedReadPage?: number;
+    expectedIsRead?: boolean;
   },
-): Promise<ChapterItem> {
+): Promise<ChapterProgressResponse> {
   return apiRequest(`/api/v1/chapters/${chapterId}/progress`, {
     method: "POST",
     body: JSON.stringify({
@@ -1464,6 +1475,13 @@ export function updateChapterProgress(
       ...(options?.sessionDurationMs !== undefined &&
       options.sessionDurationMs > 0
         ? { session_duration_ms: Math.round(options.sessionDurationMs) }
+        : {}),
+      ...(options?.durationOnly ? { duration_only: true } : {}),
+      ...(options?.expectedReadPage !== undefined
+        ? { expected_read_page: options.expectedReadPage }
+        : {}),
+      ...(options?.expectedIsRead !== undefined
+        ? { expected_is_read: options.expectedIsRead }
         : {}),
     }),
   });

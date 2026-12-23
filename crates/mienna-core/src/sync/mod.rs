@@ -1855,9 +1855,29 @@ pub fn merge_sync_changes(
         };
 
         let local_lra = local_last_read.unwrap_or(0);
-        let local_act = local_lra.max(local_last_opened.unwrap_or(0));
         let remote_lra = inc.last_read_at.unwrap_or(0);
-        let remote_act = remote_lra.max(inc.last_opened_at.unwrap_or(0));
+        // 区分「真实翻页进度时间」与「仅打开看一眼时间」：
+        // - `last_opened_at` 继续照常合并以保障阅读历史排序；
+        // - 但 `read_page` 冲突消解优先采用 `last_read_at`，仅在无 `last_read_at` 且存在非零页码时回退到 `last_opened_at`，
+        //   防止「刚打开没翻页」刷新 `last_opened_at` 后把对端真实翻页进度挡住或覆写。
+        let effective_progress_ts =
+            |last_read: Option<i64>, last_opened: Option<i64>, page: i64| -> i64 {
+                let lra = last_read.unwrap_or(0);
+                if lra > 0 {
+                    lra
+                } else if page > 0 {
+                    last_opened.unwrap_or(0)
+                } else {
+                    0
+                }
+            };
+        let local_prog_ts =
+            effective_progress_ts(local_last_read, local_last_opened, local_read_page);
+        let remote_prog_ts = effective_progress_ts(
+            inc.last_read_at,
+            inc.last_opened_at,
+            inc.read_page.unwrap_or(0).max(0),
+        );
         let merged_last_read = match (local_last_read, inc.last_read_at) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
@@ -1895,7 +1915,7 @@ pub fn merge_sync_changes(
             // 显式未读权威指令（state_version > 0 && completed = 0）：
             // 1) 若本机仍为已读，立即压回未读并清零；
             // 2) 绝不采纳对端旧的 is_read = true（及其旧末页/marked_read_at）；
-            // 3) 若对端也是未读（!is_read），允许正常合并未读态下新推进的页码，避免清零重读进度。
+            // 3) 若对端也是未读（!is_read），按有效进度时间正常合并未读态下新推进的非零页码，避免清零重读进度。
             if local_is_read {
                 merged_is_read = false;
                 merged_read_page = 0;
@@ -1913,10 +1933,12 @@ pub fn merge_sync_changes(
                     let base_page = merged_read_page;
                     let take_remote = if local_is_read {
                         rp > 0
-                    } else if remote_act > local_act {
-                        rp > 0 || remote_newer
+                    } else if rp == 0 && base_page > 0 {
+                        false
+                    } else if remote_prog_ts > local_prog_ts {
+                        rp > 0
                     } else {
-                        remote_act == local_act && rp > base_page
+                        remote_prog_ts == local_prog_ts && rp > base_page
                     };
                     if take_remote && rp != base_page {
                         merged_read_page = rp;
@@ -1925,10 +1947,18 @@ pub fn merge_sync_changes(
                 }
             }
         } else {
+            let remote_is_read = inc.is_read == Some(true);
             if let Some(rp) = inc.read_page.map(|p| p.max(0)) {
-                if (remote_act > local_act || (remote_act == local_act && rp > local_read_page))
-                    && rp != local_read_page
-                {
+                let take_remote = if remote_is_read && !local_is_read {
+                    rp > local_read_page
+                } else if rp == 0 && local_read_page > 0 {
+                    // 非显式未读场景，绝不允许对端 0 页（如同步前误点未翻页）把本机中途页码冲回 0
+                    false
+                } else {
+                    remote_prog_ts > local_prog_ts
+                        || (remote_prog_ts == local_prog_ts && rp > local_read_page)
+                };
+                if take_remote && rp != local_read_page {
                     merged_read_page = rp;
                     changed = true;
                 }
@@ -3881,5 +3911,117 @@ mod tests {
             .unwrap();
         assert_eq!(a_read2, 0);
         assert_eq!(a_page2, 60, "显式未读状态下应允许同步推进新的未读页码");
+    }
+
+    #[test]
+    fn sync_merge_opened_only_and_remote_zero_do_not_overwrite_real_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(&dir.path().join("mienna.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let t0 = 1_760_000_000_000_i64;
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, created_at, updated_at) VALUES ('/lib', 'lib', ?1, ?1)",
+            [t0],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, original_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistW', 'ArtistW', ?3, ?3)",
+            params![new_sync_uid(), root_id, t0],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+
+        // 场景 A：本机在 t0+60s 仅点开看过一眼（read_page=0, last_read_at=NULL, last_opened_at=t0+60s），
+        // 对端在更早的 t0+30s 真实翻到了第 119 页（read_page=118, last_read_at=t0+30s）
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistW/CaseA.cbz', 'zip', 'CaseA', 244, 0, 0, NULL, ?3, ?4, ?3)",
+            params![new_sync_uid(), wid, t0 + 60_000, t0],
+        )
+        .unwrap();
+        let cid_a = conn.last_insert_rowid();
+
+        // 场景 B：本机曾经在 t0 读到第 59 页，又在 t0+60s 点开没翻页（last_read_at=t0, last_opened_at=t0+60s）；
+        // 对端在 t0+30s 真实推进到了第 119 页（read_page=118, last_read_at=t0+30s）
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistW/CaseB.cbz', 'zip', 'CaseB', 244, 58, 0, ?3, ?4, ?3, ?4)",
+            params![new_sync_uid(), wid, t0, t0 + 60_000],
+        )
+        .unwrap();
+        let cid_b = conn.last_insert_rowid();
+
+        // 场景 C：本机在 t0+30s 真实读到了第 119 页（read_page=118）；
+        // 对端（例如同步前手机误点未翻页）在 t0+60s 传回 read_page=0, is_read=false（无显式未读账本）
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistW/CaseC.cbz', 'zip', 'CaseC', 244, 118, 0, ?3, ?3, ?4, ?3)",
+            params![new_sync_uid(), wid, t0 + 30_000, t0],
+        )
+        .unwrap();
+        let cid_c = conn.last_insert_rowid();
+
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "phone".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                chapters: vec![
+                    IncomingChapterSync {
+                        rel_path: Some("ArtistW/CaseA.cbz".to_string()),
+                        read_page: Some(118),
+                        is_read: Some(false),
+                        last_read_at: Some(t0 + 30_000),
+                        last_opened_at: Some(t0 + 30_000),
+                        updated_at: t0 + 30_000,
+                        ..Default::default()
+                    },
+                    IncomingChapterSync {
+                        rel_path: Some("ArtistW/CaseB.cbz".to_string()),
+                        read_page: Some(118),
+                        is_read: Some(false),
+                        last_read_at: Some(t0 + 30_000),
+                        last_opened_at: Some(t0 + 30_000),
+                        updated_at: t0 + 30_000,
+                        ..Default::default()
+                    },
+                    IncomingChapterSync {
+                        rel_path: Some("ArtistW/CaseC.cbz".to_string()),
+                        read_page: Some(0),
+                        is_read: Some(false),
+                        last_read_at: Some(t0 + 60_000),
+                        last_opened_at: Some(t0 + 60_000),
+                        updated_at: t0 + 60_000,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (a_page, a_opened): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT read_page, last_opened_at FROM chapters WHERE id = ?1",
+                [cid_a],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(a_page, 118, "仅打开未翻页不应挡住对端真实进度");
+        assert_eq!(a_opened, Some(t0 + 60_000), "阅读历史打开时间仍应保留最新值");
+
+        let b_page: i64 = conn
+            .query_row("SELECT read_page FROM chapters WHERE id = ?1", [cid_b], |r| r.get(0))
+            .unwrap();
+        assert_eq!(b_page, 118, "旧页码仅刷新 last_opened_at 不应挡住对端更新的 last_read_at 进度");
+
+        let c_page: i64 = conn
+            .query_row("SELECT read_page FROM chapters WHERE id = ?1", [cid_c], |r| r.get(0))
+            .unwrap();
+        assert_eq!(c_page, 118, "非显式未读场景下，对端误点产生的 0 页绝不能清空本机中途进度");
     }
 }

@@ -3416,6 +3416,23 @@ pub fn touch_chapter_opened(conn: &Connection, chapter_id: i64) -> CoreResult<Ch
     get_chapter_item(conn, chapter_id)
 }
 
+/// 阅读器写入进度时的可选护栏与模式控制：
+/// - `duration_only`: 仅累加阅读时长（未发生翻页交互时退出），绝不改动 `read_page` / `is_read` / 时间戳；
+/// - `expected_read_page` / `expected_is_read`: 阅读器加载或上次落盘时的进度基线（乐观 CAS），
+///   若期间数据库已被跨端同步推进，则拒绝旧窗口内存覆写并返回 `stale_rejected = true`。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProgressWriteGuard {
+    pub duration_only: bool,
+    pub expected_read_page: Option<i64>,
+    pub expected_is_read: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChapterProgressWriteResult {
+    pub chapter: ChapterItem,
+    pub stale_rejected: bool,
+}
+
 /// 严格对齐 Mihon Vienna 的阅读进度、完结与历史口径：
 /// - 后端绝不擅自因为 `read_page + 1 >= page_count` 就自动置 `is_read = 1`；
 /// - 区分「阅读器自然看完 (`completed == Some(true)`)」与「手动标已读 (`is_read == Some(true)` 且 `completed != Some(true)`)」：
@@ -3432,17 +3449,80 @@ pub fn update_chapter_progress(
     completed: Option<bool>,
     session_duration_ms: Option<i64>,
 ) -> CoreResult<ChapterItem> {
-    let (page_count, current_is_read): (i64, bool) = conn
+    update_chapter_progress_with_guard(
+        conn,
+        chapter_id,
+        read_page,
+        is_read,
+        completed,
+        session_duration_ms,
+        ProgressWriteGuard::default(),
+    )
+    .map(|res| res.chapter)
+}
+
+pub fn update_chapter_progress_with_guard(
+    conn: &Connection,
+    chapter_id: i64,
+    read_page: i64,
+    is_read: Option<bool>,
+    completed: Option<bool>,
+    session_duration_ms: Option<i64>,
+    guard: ProgressWriteGuard,
+) -> CoreResult<ChapterProgressWriteResult> {
+    let (page_count, current_read_page, current_is_read): (i64, i64, bool) = conn
         .query_row(
-            "SELECT page_count, is_read FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT page_count, read_page, is_read FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
             [chapter_id],
-            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get::<_, i64>(2)? != 0)),
         )
         .optional()?
         .ok_or_else(|| CoreError::NotFound(format!("未找到篇目 id={chapter_id}")))?;
 
+    if guard.duration_only {
+        if let Some(dur) = session_duration_ms {
+            if dur > 0 {
+                let _ = crate::db::personal_lists::record_local_reading_duration(
+                    conn,
+                    chapter_id,
+                    dur,
+                );
+            }
+        }
+        return Ok(ChapterProgressWriteResult {
+            chapter: get_chapter_item(conn, chapter_id)?,
+            stale_rejected: false,
+        });
+    }
+
     let max_idx = if page_count > 0 { page_count - 1 } else { read_page.max(0) };
     let clamped_page = read_page.max(0).min(max_idx);
+
+    // 乐观 CAS 保护：仅对阅读器普通翻页/自然完结写入生效（显式手动标已读/未读不拦截）。
+    // 若数据库中的进度或已读态已与阅读器加载/上次落盘基线不一致，说明后台同步或外部已更新进度，
+    // 拒绝旧窗口覆写页码，但仍保留本次真实阅读时长并返回最新状态供前端弹出跳转提示。
+    if is_read.is_none() {
+        if let (Some(exp_page), Some(exp_read)) = (guard.expected_read_page, guard.expected_is_read) {
+            let clamped_exp = exp_page.max(0).min(max_idx);
+            let clamped_cur = current_read_page.max(0).min(max_idx);
+            if current_is_read != exp_read || clamped_cur != clamped_exp {
+                if let Some(dur) = session_duration_ms {
+                    if dur > 0 {
+                        let _ = crate::db::personal_lists::record_local_reading_duration(
+                            conn,
+                            chapter_id,
+                            dur,
+                        );
+                    }
+                }
+                return Ok(ChapterProgressWriteResult {
+                    chapter: get_chapter_item(conn, chapter_id)?,
+                    stale_rejected: true,
+                });
+            }
+        }
+    }
+
     let now = now_unix_ms();
 
     if is_read == Some(false) {
@@ -3585,7 +3665,10 @@ pub fn update_chapter_progress(
         }
     }
 
-    get_chapter_item(conn, chapter_id)
+    Ok(ChapterProgressWriteResult {
+        chapter: get_chapter_item(conn, chapter_id)?,
+        stale_rejected: false,
+    })
 }
 
 /// 一键将整部作品的所有活跃篇目标为已读或未读（绝不伪造阅读历史时间，并同步维护 reading_ledger）。
@@ -5593,5 +5676,142 @@ mod tests {
         let after_folder_reorder = reorder_folder_chapters(&mut conn, fid, &custom_ep_order).unwrap();
         assert_eq!(after_folder_reorder.chapters[0].id, ep_ids[2]);
         assert_eq!(after_folder_reorder.chapters[10].id, oneshot_id);
+    }
+
+    #[test]
+    fn duration_only_update_preserves_page_and_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(&dir.path().join("mienna.db")).unwrap();
+        let conn = db.get_conn().unwrap();
+        let t0 = 1_760_000_000_000_i64;
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, created_at, updated_at) VALUES ('/lib', 'lib', ?1, ?1)",
+            [t0],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, original_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistG', 'ArtistG', ?3, ?3)",
+            params![new_sync_uid(), root_id, t0],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistG/Book.cbz', 'zip', 'Book', 244, 118, 0, ?3, ?3, ?3, ?3)",
+            params![new_sync_uid(), wid, t0],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+
+        let res = update_chapter_progress_with_guard(
+            &conn,
+            cid,
+            58,
+            None,
+            None,
+            Some(12_000),
+            ProgressWriteGuard {
+                duration_only: true,
+                expected_read_page: None,
+                expected_is_read: None,
+            },
+        )
+        .unwrap();
+
+        assert!(!res.stale_rejected);
+        assert_eq!(res.chapter.read_page, 118, "duration_only 绝不能改写 read_page");
+        assert!(!res.chapter.is_read);
+        assert_eq!(res.chapter.last_read_at, Some(t0));
+        assert_eq!(res.chapter.last_opened_at, Some(t0));
+        assert_eq!(res.chapter.updated_at, t0);
+
+        let total_dur: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(duration_ms), 0) FROM reading_duration_buckets WHERE chapter_id = ?1",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total_dur, 12_000, "duration_only 仍应正常累加阅读时长");
+    }
+
+    #[test]
+    fn stale_progress_write_rejected_when_db_advanced_externally() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(&dir.path().join("mienna.db")).unwrap();
+        let conn = db.get_conn().unwrap();
+        let t0 = 1_760_000_000_000_i64;
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, created_at, updated_at) VALUES ('/lib', 'lib', ?1, ?1)",
+            [t0],
+        )
+        .unwrap();
+        let root_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, original_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistH', 'ArtistH', ?3, ?3)",
+            params![new_sync_uid(), root_id, t0],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+        // 模拟后台同步已将数据库推进到第 119 页 (read_page = 118)
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistH/Book.cbz', 'zip', 'Book', 244, 118, 0, ?3, ?3, ?3, ?3)",
+            params![new_sync_uid(), wid, t0],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+
+        // 旧阅读器窗口停留在旧基线 read_page=58，翻了一页到 59 或退出时尝试回写
+        let rejected = update_chapter_progress_with_guard(
+            &conn,
+            cid,
+            59,
+            None,
+            Some(false),
+            Some(8_000),
+            ProgressWriteGuard {
+                duration_only: false,
+                expected_read_page: Some(58),
+                expected_is_read: Some(false),
+            },
+        )
+        .unwrap();
+
+        assert!(rejected.stale_rejected, "基线与数据库不一致时必须拒绝陈旧覆写");
+        assert_eq!(rejected.chapter.read_page, 118, "数据库新进度必须原封不动");
+        assert_eq!(rejected.chapter.updated_at, t0);
+
+        let total_dur: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(duration_ms), 0) FROM reading_duration_buckets WHERE chapter_id = ?1",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total_dur, 8_000, "拒绝页码覆写的同时不应丢弃真实阅读时长");
+
+        // 一旦前端同步更新基线为 118（用户点击“留在当前页”或“跳转”后），后续正常翻页放行
+        let accepted = update_chapter_progress_with_guard(
+            &conn,
+            cid,
+            125,
+            None,
+            Some(false),
+            None,
+            ProgressWriteGuard {
+                duration_only: false,
+                expected_read_page: Some(118),
+                expected_is_read: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(!accepted.stale_rejected);
+        assert_eq!(accepted.chapter.read_page, 125);
     }
 }

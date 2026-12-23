@@ -312,6 +312,12 @@ export function App() {
   }, [shelfFilter]);
 
   const lastAppliedRevRef = useRef<number>(0);
+  const [syncAppliedRev, setSyncAppliedRev] = useState<number>(0);
+
+  const notifySyncApplied = useCallback(() => {
+    setSyncAppliedRev((n) => n + 1);
+    bumpRefresh();
+  }, [bumpRefresh]);
 
   const refreshSyncIndicator = useCallback(async () => {
     const syncingClient = isRelaySyncRunning();
@@ -335,7 +341,7 @@ export function App() {
         const hadPrev = lastAppliedRevRef.current > 0;
         lastAppliedRevRef.current = relayStatus.applied_revision;
         if (hadPrev) {
-          bumpRefresh();
+          notifySyncApplied();
         }
       }
 
@@ -440,7 +446,7 @@ export function App() {
       maybeProbePhoneInBackground(20_000);
       void refreshSyncIndicator();
       void triggerSilentRelaySync(60_000).then((applied) => {
-        if (applied) bumpRefresh();
+        if (applied) notifySyncApplied();
       });
     };
     window.addEventListener("focus", onResume);
@@ -449,9 +455,9 @@ export function App() {
       window.removeEventListener("focus", onResume);
       document.removeEventListener("visibilitychange", onResume);
     };
-  }, [bumpRefresh, maybeProbePhoneInBackground, refreshSyncIndicator]);
+  }, [notifySyncApplied, maybeProbePhoneInBackground, refreshSyncIndicator]);
 
-  // 前台非阅读态每 2 分钟执行一次极轻量摘要检查（< 500B，仅对端 sha256 变更时拉包合并）；
+  // 前台每 2 分钟执行一次极轻量摘要检查（< 500B，仅对端 sha256 变更时拉包合并，阅读态也可即时感知跨端新进度）；
   // 同时每 12 秒轻量同步状态灯（感知后台 8 秒防抖自动推的待同步/同步中/异常态）。
   useEffect(() => {
     if (health.status !== "ok") return;
@@ -460,18 +466,18 @@ export function App() {
       void refreshSyncIndicator();
     }, 12_000);
     const pullTimer = window.setInterval(() => {
-      if (document.visibilityState === "hidden" || readerSession !== null) {
+      if (document.visibilityState === "hidden") {
         return;
       }
       void triggerSilentRelaySync(110_000).then((applied) => {
-        if (applied) bumpRefresh();
+        if (applied) notifySyncApplied();
       });
     }, 120_000);
     return () => {
       window.clearInterval(statusTimer);
       window.clearInterval(pullTimer);
     };
-  }, [health.status, readerSession, bumpRefresh, refreshSyncIndicator]);
+  }, [health.status, notifySyncApplied, refreshSyncIndicator]);
 
   // 全局全屏快捷键（默认 F / \ / F11，并额外兼容小键盘 Num*）
   useEffect(() => {
@@ -1535,6 +1541,7 @@ export function App() {
           chapterId={readerSession.chapterId}
           initialPage={readerSession.initialPage}
           entryDirection={readerSession.entryDirection ?? "direct"}
+          syncAppliedRev={syncAppliedRev}
           canStepBackRandom={randomStack.length > 0}
           pendingDeletedEntryNames={
             pageDeletion.batch &&
