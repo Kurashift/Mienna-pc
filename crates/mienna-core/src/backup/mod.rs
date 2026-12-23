@@ -590,6 +590,7 @@ pub fn import_tachibk_bytes(
                      bookmark_updated_at = CASE WHEN ?4 != bookmark THEN ?5 ELSE bookmark_updated_at END,
                      last_read_at = ?6,
                      last_opened_at = CASE WHEN ?6 IS NOT NULL THEN MAX(COALESCE(last_opened_at, 0), ?6) ELSE last_opened_at END,
+                     history_hidden_at = CASE WHEN ?6 IS NOT NULL THEN NULL ELSE history_hidden_at END,
                      marked_read_at = ?7,
                      custom_cover_path = COALESCE(?8, custom_cover_path),
                      custom_cover_hash = COALESCE(?9, custom_cover_hash),
@@ -907,6 +908,10 @@ pub fn import_tachibk_bytes(
                         WHEN excluded.state_version > state_version THEN excluded.state_actor
                         ELSE state_actor
                     END,
+                    hidden = CASE
+                        WHEN excluded.hidden = 0 THEN 0
+                        ELSE hidden
+                    END,
                     updated_at = excluded.updated_at",
                 params![
                     rec.record_key,
@@ -957,6 +962,7 @@ pub fn import_tachibk_bytes(
                             "UPDATE chapters
                              SET last_read_at = MAX(COALESCE(last_read_at, 0), ?1),
                                  last_opened_at = MAX(COALESCE(last_opened_at, 0), ?1),
+                                 history_hidden_at = NULL,
                                  updated_at = MAX(updated_at, ?2)
                              WHERE id = ?3",
                             params![rec.read_at, now, chapter_id],
@@ -1792,5 +1798,95 @@ mod tests {
         assert_eq!(ch_rel.as_deref(), Some("ArtistF/MultiEp/001.cbz"));
         assert_eq!(page_idx, Some(2));
         assert!(hash.is_some());
+    }
+
+    #[test]
+    fn tachibk_import_restores_hidden_history_visibility() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("hist_restore.db")).unwrap();
+        let cache = ThumbnailCache::new(tmp.path().join("cache")).unwrap();
+        let t0 = now_unix_ms() - 60_000;
+
+        let chapter_id: i64 = {
+            let conn = db.get_conn().unwrap();
+            conn.execute(
+                "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+                 VALUES ('/lib', 'Lib', 0, ?1, ?1)",
+                [t0],
+            )
+            .unwrap();
+            let rid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, created_at, updated_at)
+                 VALUES ('w-hr-1', ?1, 'ArtistH', 0, 'ArtistH', ?2, ?2)",
+                params![rid, t0],
+            )
+            .unwrap();
+            let wid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO chapters (
+                    sync_uid, work_id, rel_path, source_type, original_title,
+                    page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at
+                 ) VALUES ('c-hr-1', ?1, 'ArtistH/Ep1.cbz', 'zip', 'Ep1', 20, 8, 0, ?2, ?2, ?2, ?2)",
+                params![wid, t0],
+            )
+            .unwrap();
+            let cid = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO reading_ledger (
+                    record_key, work_key, source_id, manga_url, manga_title,
+                    chapter_url, chapter_name, read_at, read_duration,
+                    has_read_activity, completed, state_version, state_actor, hidden, updated_at
+                 ) VALUES (
+                    'local:ArtistH/Ep1.cbz', 'local:ArtistH', 0, 'ArtistH', 'ArtistH',
+                    'ArtistH/Ep1.cbz', 'Ep1', ?1, 120000, 1, 0, 0, '', 0, ?1
+                 )",
+                [t0],
+            )
+            .unwrap();
+            cid
+        };
+
+        // 1) 清空历史前导出标准 .tachibk 备份
+        let backup_bytes = {
+            let conn = db.get_conn().unwrap();
+            export_tachibk_bytes(&conn, &cache).unwrap()
+        };
+
+        // 2) 清空全部历史（写入 chapters.history_hidden_at 与 reading_ledger.hidden = 1）
+        {
+            let mut conn = db.get_conn().unwrap();
+            crate::db::personal_lists::clear_all_history(&mut conn).unwrap();
+            let before = crate::db::personal_lists::list_unified_history(&conn, None, 20)
+                .unwrap();
+            assert!(before.items.is_empty(), "清空后统一历史应为空");
+        }
+
+        // 3) 还原备份后，chapters.history_hidden_at 应归 NULL、reading_ledger.hidden 归 0，且统一历史重新可见
+        {
+            let mut conn = db.get_conn().unwrap();
+            import_tachibk_bytes(&mut conn, &cache, &backup_bytes).unwrap();
+            let hidden_at: Option<i64> = conn
+                .query_row(
+                    "SELECT history_hidden_at FROM chapters WHERE id = ?1",
+                    [chapter_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(hidden_at, None, "还原 .tachibk 后应清除 history_hidden_at");
+
+            let ledger_hidden: i64 = conn
+                .query_row(
+                    "SELECT hidden FROM reading_ledger WHERE record_key = 'local:ArtistH/Ep1.cbz'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ledger_hidden, 0, "还原 .tachibk 后非隐藏账本记录应恢复可见");
+
+            let after = crate::db::personal_lists::list_unified_history(&conn, None, 20)
+                .unwrap();
+            assert_eq!(after.items.len(), 1, "还原后统一历史应重新显示该篇目");
+        }
     }
 }

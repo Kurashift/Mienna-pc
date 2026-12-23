@@ -181,6 +181,7 @@ export function SettingsView({
       } catch {
         // 忽略
       }
+      window.dispatchEvent(new Event("mienna:reader-prefs-changed"));
       return next;
     });
   };
@@ -1110,22 +1111,35 @@ export function SettingsView({
               {safetySnapshots.length > 0 && (
                 <section className="flex flex-col gap-3 rounded-2xl bg-surface-container-low p-5">
                   <div className="text-xs font-medium text-primary">
-                    同步前自动安全快照
+                    自动安全快照
                   </div>
                   <div className="flex flex-col divide-y divide-outline-variant/40 rounded-xl bg-surface-container px-3.5">
-                    {safetySnapshots.map((snap) => (
+                    {safetySnapshots.map((snap) => {
+                      const snapKind = snap.filename.startsWith(
+                        "pre-clear-history-",
+                      )
+                        ? "清空历史前"
+                        : snap.filename.startsWith("pre-clear-")
+                          ? "清空进度前"
+                          : "同步前";
+                      return (
                       <div
                         key={snap.filename}
                         className="flex items-center justify-between gap-3 py-2.5 text-xs"
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="truncate font-mono text-on-surface">
-                            {new Date(snap.created_at).toLocaleString("zh-CN", {
-                              month: "2-digit",
-                              day: "2-digit",
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            })}
+                          <div className="flex items-center gap-2 truncate font-mono text-on-surface">
+                            <span>
+                              {new Date(snap.created_at).toLocaleString("zh-CN", {
+                                month: "2-digit",
+                                day: "2-digit",
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })}
+                            </span>
+                            <span className="rounded bg-surface-container-highest px-1.5 py-0.5 font-sans text-[10px] text-on-surface-variant">
+                              {snapKind}
+                            </span>
                           </div>
                           <div className="text-[11px] text-on-surface-variant">
                             {(snap.size_bytes / 1024).toFixed(0)} KB
@@ -1147,7 +1161,8 @@ export function SettingsView({
                             : "还原"}
                         </button>
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </section>
               )}

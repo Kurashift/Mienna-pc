@@ -196,7 +196,42 @@ pub async fn get_chapter_pages_handler(
     Ok(Json(resp))
 }
 
-/// 原子删除指定篇目中的 1 张或多张图片页，并刷新页面元数据缓存、页数与阅读进度钳制。
+/// 对齐手机端 `ReaderPageDeletionProgress.kt`：删页后按被删页的原始索引精确回退阅读进度与封面源页索引。
+fn compute_adjusted_progress_after_deletion(
+    old_read_page: i64,
+    is_read: bool,
+    old_cover_page: Option<i64>,
+    removed_indexes: &[usize],
+    new_count: i64,
+) -> (i64, Option<i64>) {
+    if new_count <= 0 {
+        return (0, None);
+    }
+    let max_idx = new_count - 1;
+    let new_read_page = if is_read {
+        max_idx
+    } else {
+        let removed_before = removed_indexes
+            .iter()
+            .filter(|&&idx| (idx as i64) < old_read_page)
+            .count() as i64;
+        (old_read_page - removed_before).clamp(0, max_idx)
+    };
+    let new_cover_page = old_cover_page.and_then(|cp| {
+        if cp < 0 || removed_indexes.iter().any(|&idx| (idx as i64) == cp) {
+            None
+        } else {
+            let removed_before = removed_indexes
+                .iter()
+                .filter(|&&idx| (idx as i64) < cp)
+                .count() as i64;
+            Some((cp - removed_before).clamp(0, max_idx))
+        }
+    });
+    (new_read_page, new_cover_page)
+}
+
+/// 原子删除指定篇目中的 1 张或多张图片页，并刷新页面元数据缓存、页数与精确回退阅读进度/封面源页。
 pub async fn delete_chapter_pages_handler(
     State(state): State<Arc<AppState>>,
     Path(chapter_id): Path<i64>,
@@ -208,6 +243,16 @@ pub async fn delete_chapter_pages_handler(
             let conn = st.db.get_conn()?;
             queries::get_chapter_disk_location(&conn, chapter_id)?
         };
+
+        // 在删页前记录原始页表，计算被删条目的 0-based 原始索引以精准回退进度与封面源页
+        let before_pages = ensure_chapter_pages(&st, chapter_id).unwrap_or_default();
+        let target_names: std::collections::HashSet<&str> =
+            req.entry_names.iter().map(|s| s.as_str()).collect();
+        let removed_indexes: Vec<usize> = before_pages
+            .iter()
+            .filter(|p| target_names.contains(p.entry_name.as_str()))
+            .map(|p| p.page_index)
+            .collect();
 
         let deleted_count = delete_chapter_pages(
             &loc.abs_path,
@@ -234,24 +279,44 @@ pub async fn delete_chapter_pages_handler(
         let now = now_unix_ms();
 
         let mut conn = st.db.get_conn()?;
+        let (old_read_page, old_is_read, old_cover_page): (i64, bool, Option<i64>) = conn
+            .query_row(
+                "SELECT read_page, is_read, cover_source_page_index
+                 FROM chapters
+                 WHERE id = ?1 AND deleted_at IS NULL",
+                [chapter_id],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?)),
+            )
+            .unwrap_or((0, false, None));
+        let (new_read_page, new_cover_page) = compute_adjusted_progress_after_deletion(
+            old_read_page,
+            old_is_read,
+            old_cover_page,
+            &removed_indexes,
+            new_count,
+        );
+
         queries::save_page_meta_cache(&mut conn, chapter_id, &pages)?;
         conn.execute(
             "UPDATE chapters
              SET page_count = ?1,
-                 read_page = CASE
-                     WHEN read_page >= ?1 THEN MAX(0, ?1 - 1)
-                     ELSE read_page
-                 END,
-                 file_size = ?2,
-                 file_mtime = ?3,
-                 content_hash = COALESCE(?4, content_hash),
-                 cover_source_page_index = CASE
-                     WHEN cover_source_page_index IS NOT NULL AND cover_source_page_index >= ?1 THEN NULL
-                     ELSE cover_source_page_index
-                 END,
-                 updated_at = ?5
-             WHERE id = ?6 AND deleted_at IS NULL",
-            rusqlite::params![new_count, new_size, new_mtime, new_hash, now, chapter_id],
+                 read_page = ?2,
+                 file_size = ?3,
+                 file_mtime = ?4,
+                 content_hash = COALESCE(?5, content_hash),
+                 cover_source_page_index = ?6,
+                 updated_at = ?7
+             WHERE id = ?8 AND deleted_at IS NULL",
+            rusqlite::params![
+                new_count,
+                new_read_page,
+                new_size,
+                new_mtime,
+                new_hash,
+                new_cover_page,
+                now,
+                chapter_id
+            ],
         )?;
         st.sync.mark_dirty();
 
@@ -1901,4 +1966,32 @@ fn image_response(bytes: Vec<u8>, content_type: &'static str, cache_control: &'s
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_adjusted_progress_after_deletion;
+
+    #[test]
+    fn delete_pages_adjusts_read_page_and_cover_source_index() {
+        // 20 页看到第 10 页（idx=9），删除前 3 页（0,1,2），剩余 17 页：进度应精确回退至 idx=6，封面源页 idx=5 应前移至 2
+        let (rp, cp) = compute_adjusted_progress_after_deletion(9, false, Some(5), &[0, 1, 2], 17);
+        assert_eq!(rp, 6);
+        assert_eq!(cp, Some(2));
+
+        // 删除当前页之后的页（12,15），未读进度 idx=9 与封面源页 idx=4 均不动
+        let (rp2, cp2) = compute_adjusted_progress_after_deletion(9, false, Some(4), &[12, 15], 18);
+        assert_eq!(rp2, 9);
+        assert_eq!(cp2, Some(4));
+
+        // 删除的正好是封面源页（idx=4），封面源页应清空为 None
+        let (rp3, cp3) = compute_adjusted_progress_after_deletion(9, false, Some(4), &[2, 4], 18);
+        assert_eq!(rp3, 7);
+        assert_eq!(cp3, None);
+
+        // 已读篇目删页后始终保持新末页（new_count - 1）
+        let (rp4, cp4) = compute_adjusted_progress_after_deletion(19, true, Some(0), &[1, 2], 18);
+        assert_eq!(rp4, 17);
+        assert_eq!(cp4, Some(0));
+    }
 }

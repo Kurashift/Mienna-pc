@@ -35,6 +35,7 @@ use crate::{
 const RELAY_SETTINGS_KEY: &str = "sync_relay_config";
 const SAFETY_SNAPSHOT_INTERVAL_MS: i64 = 12 * 60 * 60 * 1000;
 const SAFETY_SNAPSHOT_KEEP_COUNT: usize = 3;
+const PRE_CLEAR_SNAPSHOT_KEEP_COUNT: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -561,6 +562,33 @@ pub fn safety_snapshots_dir_for_db(db_path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("auto_snapshots"))
 }
 
+fn is_valid_safety_snapshot_name(fname: &str) -> bool {
+    (fname.starts_with("pre-sync-") || fname.starts_with("pre-clear-"))
+        && fname.ends_with(".tachibk")
+        && !fname.contains("..")
+        && !fname.contains('/')
+        && !fname.contains('\\')
+}
+
+fn parse_snapshot_timestamp(fname: &str) -> Option<i64> {
+    let stem = fname.strip_suffix(".tachibk")?;
+    let last_dash = stem.rfind('-')?;
+    stem[last_dash + 1..].parse::<i64>().ok()
+}
+
+fn sanitize_snapshot_reason(reason: &str) -> String {
+    let cleaned: String = reason
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "op".to_string()
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
+}
+
 /// 若距上次快照超过 12 小时（或尚未留存快照），在同步合并前自动写入一份轻量 `.tachibk` 安全回滚点，滚动保留最近 3 份。
 pub fn maybe_create_safety_snapshot(
     conn: &Connection,
@@ -569,7 +597,10 @@ pub fn maybe_create_safety_snapshot(
     force: bool,
 ) -> CoreResult<Option<PathBuf>> {
     std::fs::create_dir_all(snapshots_dir)?;
-    let existing = list_safety_snapshots_in_dir(snapshots_dir)?;
+    let existing: Vec<SafetySnapshotItem> = list_safety_snapshots_in_dir(snapshots_dir)?
+        .into_iter()
+        .filter(|it| it.filename.starts_with("pre-sync-"))
+        .collect();
     let now = now_unix_ms();
     if !force {
         if let Some(latest) = existing.first() {
@@ -586,12 +617,42 @@ pub fn maybe_create_safety_snapshot(
     std::fs::write(&tmp, &bytes)?;
     std::fs::rename(&tmp, &target)?;
 
-    // 滚动清理超出保留数量的历史安全快照
-    let updated = list_safety_snapshots_in_dir(snapshots_dir)?;
+    // 仅清理超出保留数量的同步前快照，不触碰 pre-clear-* 备份
+    let updated: Vec<SafetySnapshotItem> = list_safety_snapshots_in_dir(snapshots_dir)?
+        .into_iter()
+        .filter(|it| it.filename.starts_with("pre-sync-"))
+        .collect();
     for old in updated.into_iter().skip(SAFETY_SNAPSHOT_KEEP_COUNT) {
         let _ = std::fs::remove_file(snapshots_dir.join(&old.filename));
     }
     Ok(Some(target))
+}
+
+/// 高危清空操作（清空历史、批量重置多篇阅读进度）前自动写入一份独立轮转的 `.tachibk` 安全快照，保留最近 5 份，不挤占同步前快照。
+pub fn create_pre_clear_snapshot(
+    conn: &Connection,
+    thumb_cache: &ThumbnailCache,
+    snapshots_dir: &Path,
+    reason: &str,
+) -> CoreResult<PathBuf> {
+    std::fs::create_dir_all(snapshots_dir)?;
+    let now = now_unix_ms();
+    let tag = sanitize_snapshot_reason(reason);
+    let bytes = export_tachibk_bytes(conn, thumb_cache)?;
+    let fname = format!("pre-clear-{tag}-{now}.tachibk");
+    let target = snapshots_dir.join(&fname);
+    let tmp = snapshots_dir.join(format!(".{fname}.tmp"));
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, &target)?;
+
+    let updated: Vec<SafetySnapshotItem> = list_safety_snapshots_in_dir(snapshots_dir)?
+        .into_iter()
+        .filter(|it| it.filename.starts_with("pre-clear-"))
+        .collect();
+    for old in updated.into_iter().skip(PRE_CLEAR_SNAPSHOT_KEEP_COUNT) {
+        let _ = std::fs::remove_file(snapshots_dir.join(&old.filename));
+    }
+    Ok(target)
 }
 
 pub fn list_safety_snapshots_in_dir(snapshots_dir: &Path) -> CoreResult<Vec<SafetySnapshotItem>> {
@@ -604,7 +665,7 @@ pub fn list_safety_snapshots_in_dir(snapshots_dir: &Path) -> CoreResult<Vec<Safe
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !fname.starts_with("pre-sync-") || !fname.ends_with(".tachibk") {
+        if !is_valid_safety_snapshot_name(fname) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -613,11 +674,7 @@ pub fn list_safety_snapshots_in_dir(snapshots_dir: &Path) -> CoreResult<Vec<Safe
         if !meta.is_file() {
             continue;
         }
-        let ts_from_name = fname
-            .strip_prefix("pre-sync-")
-            .and_then(|s| s.strip_suffix(".tachibk"))
-            .and_then(|s| s.parse::<i64>().ok());
-        let created_at = ts_from_name.unwrap_or_else(|| {
+        let created_at = parse_snapshot_timestamp(fname).unwrap_or_else(|| {
             meta.modified()
                 .ok()
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -641,12 +698,7 @@ pub fn restore_safety_snapshot_from_dir(
     filename: &str,
 ) -> CoreResult<TachibkImportReport> {
     let trimmed = filename.trim();
-    if !trimmed.starts_with("pre-sync-")
-        || !trimmed.ends_with(".tachibk")
-        || trimmed.contains("..")
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-    {
+    if !is_valid_safety_snapshot_name(trimmed) {
         return Err(CoreError::InvalidInput("无效的安全快照文件名".to_string()));
     }
     let path = snapshots_dir.join(trimmed);
@@ -1968,6 +2020,57 @@ mod tests {
             &cache,
             &snap_dir,
             &items[0].filename,
+        )
+        .unwrap();
+        assert_eq!(report.matched_works, 0);
+    }
+
+    #[test]
+    fn pre_clear_snapshot_rotates_independently_from_sync_snapshots() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("pre_clear.db")).unwrap();
+        let cache = ThumbnailCache::new(tmp.path().join("cache")).unwrap();
+        let snap_dir = safety_snapshots_dir_for_db(db.path());
+        let mut conn = db.get_conn().unwrap();
+
+        // 先写入 2 份同步前快照
+        for i in 0..2u64 {
+            std::thread::sleep(std::time::Duration::from_millis(5 + i));
+            maybe_create_safety_snapshot(&conn, &cache, &snap_dir, true).unwrap();
+        }
+        // 再连续写入 7 份清空前快照，应独立保留 5 份且绝不挤占 2 份同步前快照
+        for i in 0..7u64 {
+            std::thread::sleep(std::time::Duration::from_millis(5 + i));
+            let path = create_pre_clear_snapshot(&conn, &cache, &snap_dir, "history").unwrap();
+            assert!(path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("pre-clear-history-"));
+        }
+
+        let items = list_safety_snapshots_in_dir(&snap_dir).unwrap();
+        let sync_count = items
+            .iter()
+            .filter(|i| i.filename.starts_with("pre-sync-"))
+            .count();
+        let clear_count = items
+            .iter()
+            .filter(|i| i.filename.starts_with("pre-clear-"))
+            .count();
+        assert_eq!(sync_count, 2);
+        assert_eq!(clear_count, PRE_CLEAR_SNAPSHOT_KEEP_COUNT);
+
+        // pre-clear 快照应可直接通过同一安全快照接口还原
+        let clear_item = items
+            .iter()
+            .find(|i| i.filename.starts_with("pre-clear-"))
+            .unwrap();
+        let report = restore_safety_snapshot_from_dir(
+            &mut conn,
+            &cache,
+            &snap_dir,
+            &clear_item.filename,
         )
         .unwrap();
         assert_eq!(report.matched_works, 0);

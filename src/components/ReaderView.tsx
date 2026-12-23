@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { backdropCloseProps } from "../utils/backdropClose";
 import {
   ArrowLeft,
   Check,
@@ -134,8 +135,38 @@ const CROP_STORAGE_KEY = "mienna.reader.autoCrop";
 const GAP_STORAGE_KEY = "mienna.reader.spreadGapPx";
 const SKIP_READ_STORAGE_KEY = "mienna.reader.skipRead";
 const LOOP_LOCAL_CHAPTERS_KEY = "mienna.reader.loopLocalChapters";
+const SINGLE_FIT_STORAGE_KEY = "mienna.reader.singleFit";
+const BRIGHTNESS_STORAGE_KEY = "mienna.reader.brightness";
+const WARMTH_STORAGE_KEY = "mienna.reader.warmth";
 const BASE_SCALE_STORAGE_KEY = "mienna.reader.baseScale";
 const WEBTOON_WIDTH_PCT_STORAGE_KEY = "mienna.reader.webtoonWidthPct";
+
+function loadSingleFit(): SingleFitMode {
+  try {
+    const raw = localStorage.getItem(SINGLE_FIT_STORAGE_KEY);
+    if (raw === "height" || raw === "width" || raw === "original") return raw;
+  } catch {
+    // 忽略
+  }
+  return "height";
+}
+
+function loadClampedIntPref(
+  key: string,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  try {
+    const raw = Number(localStorage.getItem(key));
+    if (Number.isFinite(raw)) {
+      return Math.max(min, Math.min(max, Math.round(raw)));
+    }
+  } catch {
+    // 忽略
+  }
+  return fallback;
+}
 
 const DEFAULT_WEBTOON_WIDTH_PCT = 60;
 const MIN_WEBTOON_WIDTH_PCT = 30;
@@ -254,12 +285,12 @@ export function ReaderView({
     loadBoolPref(SKIP_READ_STORAGE_KEY, true),
   );
   const [episodesUnreadOnly, setEpisodesUnreadOnly] = useState(false);
-  const [loopLocalChapters] = useState<boolean>(() =>
+  const [loopLocalChapters, setLoopLocalChapters] = useState<boolean>(() =>
     loadBoolPref(LOOP_LOCAL_CHAPTERS_KEY, true),
   );
 
   const [currentPage, setCurrentPage] = useState<number>(initialPage ?? 0);
-  const [singleFit, setSingleFit] = useState<SingleFitMode>("height");
+  const [singleFit, setSingleFit] = useState<SingleFitMode>(loadSingleFit);
   const [webtoonWidthPct, setWebtoonWidthPct] =
     useState<number>(loadWebtoonWidthPct);
 
@@ -324,8 +355,12 @@ export function ReaderView({
   const [autoCrop, setAutoCrop] = useState<boolean>(
     () => loadStored<"0" | "1">(CROP_STORAGE_KEY, "0") === "1",
   );
-  const [brightness, setBrightness] = useState<number>(100);
-  const [warmth, setWarmth] = useState<number>(0);
+  const [brightness, setBrightness] = useState<number>(() =>
+    loadClampedIntPref(BRIGHTNESS_STORAGE_KEY, 100, 60, 115),
+  );
+  const [warmth, setWarmth] = useState<number>(() =>
+    loadClampedIntPref(WARMTH_STORAGE_KEY, 0, 0, 45),
+  );
   const [pageVisuals, setPageVisuals] = useState<
     Record<number, PageVisualAnalysis>
   >({});
@@ -393,7 +428,12 @@ export function ReaderView({
   }, []);
 
   const resumeDurationClock = useCallback(() => {
-    if (document.visibilityState === "visible" && activeSinceRef.current === null) {
+    // Windows 多窗口/双屏下窗口虽可见但失焦（blur）时绝不重启阅读计时，对齐手机端 #73
+    if (
+      document.visibilityState === "visible" &&
+      document.hasFocus() &&
+      activeSinceRef.current === null
+    ) {
       activeSinceRef.current = Date.now();
     }
   }, []);
@@ -427,6 +467,21 @@ export function ReaderView({
       window.removeEventListener("focus", onFocus);
     };
   }, [pauseDurationClock, resumeDurationClock]);
+
+  useEffect(() => {
+    const onReaderPrefsChanged = () => {
+      setLoopLocalChapters(loadBoolPref(LOOP_LOCAL_CHAPTERS_KEY, true));
+    };
+    window.addEventListener("mienna:reader-prefs-changed", onReaderPrefsChanged);
+    window.addEventListener("storage", onReaderPrefsChanged);
+    return () => {
+      window.removeEventListener(
+        "mienna:reader-prefs-changed",
+        onReaderPrefsChanged,
+      );
+      window.removeEventListener("storage", onReaderPrefsChanged);
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -610,7 +665,9 @@ export function ReaderView({
       );
       pendingDurationMsRef.current = 0;
       activeSinceRef.current =
-        document.visibilityState === "visible" ? Date.now() : null;
+        document.visibilityState === "visible" && document.hasFocus()
+          ? Date.now()
+          : null;
       setLoading(false);
     };
 
@@ -734,13 +791,42 @@ export function ReaderView({
     payload?.can_delete_pages && getLibrarySourceMode() !== "remote",
   );
 
-  // 删除页面后自动钳制当前页码并裁剪缩略图多选残留
+  // 删除页面后按被删页的原始位置精确回退当前页索引（对齐手机端 ReaderPageDeletionProgress.kt），绝不往后跳页
+  const prevPageSnapshotRef = useRef<{ chapterId: number; names: string[] }>({
+    chapterId: -1,
+    names: [],
+  });
   useEffect(() => {
+    const currentNames = pages.map((p) => p.entry_name);
+    const prevSnap = prevPageSnapshotRef.current;
+    prevPageSnapshotRef.current = { chapterId, names: currentNames };
     if (pages.length === 0) return;
-    setCurrentPage((prev) => Math.min(prev, pages.length - 1));
+
+    setCurrentPage((prevIdx) => {
+      if (
+        prevSnap.chapterId === chapterId &&
+        prevSnap.names.length > 0 &&
+        prevSnap.names.length !== currentNames.length
+      ) {
+        const prevEntry = prevSnap.names[prevIdx];
+        if (prevEntry) {
+          const exactIdx = currentNames.indexOf(prevEntry);
+          if (exactIdx >= 0) return exactIdx;
+        }
+        const surviving = new Set(currentNames);
+        let removedBefore = 0;
+        for (let i = 0; i < Math.min(prevIdx, prevSnap.names.length); i++) {
+          if (!surviving.has(prevSnap.names[i])) {
+            removedBefore++;
+          }
+        }
+        return Math.max(0, Math.min(prevIdx - removedBefore, pages.length - 1));
+      }
+      return Math.min(prevIdx, pages.length - 1);
+    });
     setOverviewSelectedEntries((prev) => {
       if (prev.size === 0) return prev;
-      const valid = new Set(pages.map((p) => p.entry_name));
+      const valid = new Set(currentNames);
       let changed = false;
       const next = new Set<string>();
       for (const name of prev) {
@@ -749,7 +835,7 @@ export function ReaderView({
       }
       return changed ? next : prev;
     });
-  }, [pages]);
+  }, [pages, chapterId]);
 
   const spreads = useMemo(
     () => buildSpreads(pages, spreadOffset),
@@ -797,7 +883,7 @@ export function ReaderView({
     navigableIndex >= 0 && navigableIndex + 1 < navigableChapters.length
       ? navigableChapters[navigableIndex + 1]
       : null;
-  // 用于后台预加载的目标下一篇（含合集内循环至首篇未读）
+  // 用于后台预加载的目标下一篇 / 上一篇（含合集首尾循环）
   const prefetchNextEpisode = useMemo(() => {
     if (nextEpisode) return nextEpisode;
     if (loopLocalChapters && navigableChapters.length > 1) {
@@ -806,6 +892,37 @@ export function ReaderView({
     }
     return null;
   }, [nextEpisode, loopLocalChapters, navigableChapters, chapterId]);
+
+  const prefetchPrevEpisode = useMemo(() => {
+    if (prevEpisode) return prevEpisode;
+    if (loopLocalChapters && navigableChapters.length > 1) {
+      const last = navigableChapters[navigableChapters.length - 1];
+      if (last && last.id !== chapterId) return last;
+    }
+    return null;
+  }, [prevEpisode, loopLocalChapters, navigableChapters, chapterId]);
+
+  // 对齐手机端 #167：多篇合集从未全读完跃迁至全部读完时，底部短暂提示一次
+  const prevAllReadRef = useRef<{ workId: number; allRead: boolean } | null>(
+    null,
+  );
+  useEffect(() => {
+    const workId = payload?.chapter.work_id;
+    if (!workId || workChapters.length <= 1) {
+      prevAllReadRef.current = workId ? { workId, allRead: false } : null;
+      return;
+    }
+    const allRead = readEpisodesCount === workChapters.length;
+    const prev = prevAllReadRef.current;
+    if (!prev || prev.workId !== workId) {
+      prevAllReadRef.current = { workId, allRead };
+      return;
+    }
+    if (!prev.allRead && allRead) {
+      showToast("本合集已全部读完");
+    }
+    prevAllReadRef.current = { workId, allRead };
+  }, [payload?.chapter.work_id, readEpisodesCount, workChapters.length, showToast]);
 
   const drawerChapters = useMemo(() => {
     if (!episodesUnreadOnly) return workChapters;
@@ -827,6 +944,7 @@ export function ReaderView({
         sessionDurationMs,
       })
         .then((updated) => {
+          CHAPTER_PRELOAD_CACHE.delete(updated.id);
           setWorkChapters((prev) =>
             prev.map((c) => (c.id === updated.id ? updated : c)),
           );
@@ -924,6 +1042,38 @@ export function ReaderView({
       cancelled = true;
     };
   }, [payload, pages.length, reportedPage, prefetchNextEpisode]);
+
+  // 反向跨篇预加载：处于篇首 <= 2 页时静默预热上一篇（或首篇循环至末篇）及其目标落点页
+  useEffect(() => {
+    if (!payload || pages.length === 0 || !prefetchPrevEpisode) return;
+    if (currentPage > 2) return;
+    const targetId = prefetchPrevEpisode.id;
+    if (CHAPTER_PRELOAD_CACHE.has(targetId)) return;
+
+    let cancelled = false;
+    void fetchChapterPages(targetId)
+      .then((res) => {
+        if (cancelled) return;
+        putPreloadedChapter(res);
+        const startIdx = resolveResumePageIndex(res.chapter);
+        const version = res.chapter.file_mtime ?? 0;
+        for (let offset = 0; offset <= 2; offset++) {
+          const p = res.pages[startIdx + offset];
+          if (!p) continue;
+          const img = new Image();
+          img.decoding = "async";
+          img.src = chapterPageUrl(res.chapter.id, p.index, false, version);
+          if (typeof img.decode === "function") {
+            void img.decode().catch(() => {});
+          }
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [payload, pages.length, currentPage, prefetchPrevEpisode]);
 
   // 条漫模式：在首帧绘制前同步对齐至目标页（配合每页精确 aspectRatio，彻底消除切入条漫时的首帧回顶与塌陷闪烁）
   useLayoutEffect(() => {
@@ -2627,8 +2777,18 @@ export function ReaderView({
                     ? `${payload.chapter.folder_display_title} · ${payload.chapter.display_title}`
                     : payload.chapter.display_title}
                 </div>
-                <div className="truncate text-[11px] leading-tight text-on-surface-variant">
-                  {payload.chapter.work_title}
+                <div className="flex items-center gap-1 text-[11px] leading-tight text-on-surface-variant">
+                  <span className="min-w-0 truncate">
+                    {payload.chapter.work_title}
+                  </span>
+                  {workChapters.length > 1 && (
+                    <>
+                      <span className="shrink-0 opacity-60">·</span>
+                      <span className="shrink-0 whitespace-nowrap font-mono opacity-80">
+                        {readEpisodesCount}/{workChapters.length}
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
               <ChevronRight className="h-3.5 w-3.5 shrink-0 text-on-surface-variant/75 transition-transform group-hover:translate-x-0.5 group-hover:text-on-surface" />
@@ -2876,6 +3036,11 @@ export function ReaderView({
                     type="button"
                     onClick={() => {
                       setSingleFit(opt.id);
+                      try {
+                        localStorage.setItem(SINGLE_FIT_STORAGE_KEY, opt.id);
+                      } catch {
+                        // 忽略
+                      }
                       restoreToBaseScale();
                     }}
                     className={`cursor-pointer rounded-lg py-1.5 font-medium transition-colors ${
@@ -2977,7 +3142,15 @@ export function ReaderView({
               min={60}
               max={115}
               value={brightness}
-              onChange={(e) => setBrightness(Number(e.target.value))}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setBrightness(next);
+                try {
+                  localStorage.setItem(BRIGHTNESS_STORAGE_KEY, String(next));
+                } catch {
+                  // 忽略
+                }
+              }}
               className="w-full accent-primary"
             />
           </div>
@@ -2992,7 +3165,15 @@ export function ReaderView({
               min={0}
               max={45}
               value={warmth}
-              onChange={(e) => setWarmth(Number(e.target.value))}
+              onChange={(e) => {
+                const next = Number(e.target.value);
+                setWarmth(next);
+                try {
+                  localStorage.setItem(WARMTH_STORAGE_KEY, String(next));
+                } catch {
+                  // 忽略
+                }
+              }}
               className="w-full accent-primary"
             />
           </div>
@@ -3018,7 +3199,7 @@ export function ReaderView({
       {/* 选集侧滑抽屉 */}
       {episodesOpen && payload && (
         <div
-          onClick={() => setEpisodesOpen(false)}
+          {...backdropCloseProps(() => setEpisodesOpen(false))}
           className="fixed inset-0 top-14 z-40 flex justify-end bg-surface-container-lowest/55 backdrop-blur-xs"
         >
           <aside

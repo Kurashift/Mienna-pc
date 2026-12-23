@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { backdropCloseProps } from "../utils/backdropClose";
 import type { LucideIcon } from "lucide-react";
 
 export type ContextMenuEntry =
@@ -157,7 +158,7 @@ export function ConfirmDialog({
 
   return (
     <div
-      onClick={onCancel}
+      {...backdropCloseProps(onCancel)}
       className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
     >
       <div
@@ -229,7 +230,7 @@ export function PromptDialog({
 
   return (
     <div
-      onClick={onCancel}
+      {...backdropCloseProps(onCancel)}
       className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
     >
       <form

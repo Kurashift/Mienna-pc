@@ -15,6 +15,7 @@ use crate::{
     },
     error::CoreResult,
     server::AppState,
+    sync::relay::{create_pre_clear_snapshot, safety_snapshots_dir_for_db},
 };
 
 #[derive(Debug, Deserialize)]
@@ -405,8 +406,13 @@ pub async fn clear_history_handler(
     State(state): State<Arc<AppState>>,
 ) -> CoreResult<Json<serde_json::Value>> {
     let db = state.db.clone();
+    let thumb_cache = state.thumb_cache.clone();
     let hidden = tokio::task::spawn_blocking(move || {
         let mut conn = db.get_conn()?;
+        let snap_dir = safety_snapshots_dir_for_db(db.path());
+        if let Err(err) = create_pre_clear_snapshot(&conn, &thumb_cache, &snap_dir, "history") {
+            tracing::warn!(error = %err, "清空历史前自动写入安全快照失败（不阻塞清空）");
+        }
         personal_lists::clear_all_history(&mut conn)
     })
     .await??;

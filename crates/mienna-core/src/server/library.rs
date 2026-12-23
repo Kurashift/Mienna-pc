@@ -17,6 +17,7 @@ use crate::{
     error::CoreResult,
     library_ops,
     server::AppState,
+    sync::relay::{create_pre_clear_snapshot, safety_snapshots_dir_for_db},
 };
 
 #[derive(Debug, Deserialize)]
@@ -326,6 +327,7 @@ pub async fn batch_works_handler(
     Json(req): Json<BatchWorksRequest>,
 ) -> CoreResult<Json<BatchMutationResponse>> {
     let db = state.db.clone();
+    let thumb_cache = state.thumb_cache.clone();
     let resp = tokio::task::spawn_blocking(move || {
         if req.action == "trash" {
             let mut affected = 0usize;
@@ -337,6 +339,17 @@ pub async fn batch_works_handler(
             Ok(BatchMutationResponse { affected })
         } else {
             let mut conn = db.get_conn()?;
+            if req.action == "set_read_state"
+                && req.is_read == Some(false)
+                && !req.work_ids.is_empty()
+            {
+                let snap_dir = safety_snapshots_dir_for_db(db.path());
+                if let Err(err) =
+                    create_pre_clear_snapshot(&conn, &thumb_cache, &snap_dir, "works-progress")
+                {
+                    tracing::warn!(error = %err, "批量重置作品阅读进度前自动备份失败（不阻塞清空）");
+                }
+            }
             queries::batch_update_works(&mut conn, &req)
         }
     })
@@ -349,6 +362,7 @@ pub async fn batch_chapters_handler(
     Json(req): Json<BatchChaptersRequest>,
 ) -> CoreResult<Json<BatchMutationResponse>> {
     let db = state.db.clone();
+    let thumb_cache = state.thumb_cache.clone();
     let resp = tokio::task::spawn_blocking(move || {
         if req.action == "trash" {
             let mut affected = 0usize;
@@ -360,6 +374,17 @@ pub async fn batch_chapters_handler(
             Ok(BatchMutationResponse { affected })
         } else {
             let mut conn = db.get_conn()?;
+            if req.action == "set_read_state"
+                && req.is_read == Some(false)
+                && req.chapter_ids.len() >= 3
+            {
+                let snap_dir = safety_snapshots_dir_for_db(db.path());
+                if let Err(err) =
+                    create_pre_clear_snapshot(&conn, &thumb_cache, &snap_dir, "chapters-progress")
+                {
+                    tracing::warn!(error = %err, "批量重置篇目阅读进度前自动备份失败（不阻塞清空）");
+                }
+            }
             queries::batch_update_chapters(&mut conn, &req)
         }
     })

@@ -7,6 +7,7 @@ import {
   useState,
   type DragEvent as ReactDragEvent,
 } from "react";
+import { backdropCloseProps } from "../utils/backdropClose";
 import {
   ArrowDown,
   ArrowLeft,
@@ -3993,10 +3994,10 @@ export function WorkDetailView({
       {/* 移动篇目 / 文件夹弹窗（自定义 M3 可搜索列表，替代原生 <select>） */}
       {((movingChapterIds && movingChapterIds.length > 0) || movingFolder) && (
         <div
-          onClick={() => {
+          {...backdropCloseProps(() => {
             setMovingChapterIds(null);
             setMovingFolder(null);
-          }}
+          })}
           className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
         >
           <div

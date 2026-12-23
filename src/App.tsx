@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { backdropCloseProps } from "./utils/backdropClose";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -44,9 +45,12 @@ import { ImportModal } from "./components/ImportModal";
 import {
   LibraryView,
   type ShelfFilterState,
-  type SyncIndicatorState,
 } from "./components/LibraryView";
-import { NavigationRail, type NavTab } from "./components/NavigationRail";
+import {
+  NavigationRail,
+  type NavTab,
+  type SyncIndicatorState,
+} from "./components/NavigationRail";
 import { useAppearance } from "./theme";
 import { PageDeletionUndoBar } from "./components/PageDeletionUndoBar";
 import { PersonalListsView } from "./components/PersonalListsView";
@@ -1053,6 +1057,8 @@ export function App() {
         sourceMode={sourceMode}
         phoneConfigured={phoneConfigured}
         phoneDeviceName={phoneDeviceName}
+        syncIndicator={syncIndicator}
+        onOpenSyncSettings={handleOpenSyncSettings}
         hasUpdate={updater.hasUnignoredUpdate}
         onToggleSourceMode={() => {
           const next: LibrarySourceMode =
@@ -1097,8 +1103,6 @@ export function App() {
             scanning={scanning}
             filter={shelfFilter}
             onChangeFilter={setShelfFilter}
-            syncIndicator={syncIndicator}
-            onOpenSyncSettings={handleOpenSyncSettings}
             onScanAll={() => void handleScanAll()}
             onOpenAddRoot={() => void handleOpenAddRoot()}
             onOpenWork={openWorkDetail}
@@ -1212,7 +1216,7 @@ export function App() {
       {/* 极简留白关闭卡片：一步直点，无冗长副标题与冗余确认按钮 */}
       {closeModalOpen && (
         <div
-          onClick={() => setCloseModalOpen(false)}
+          {...backdropCloseProps(() => setCloseModalOpen(false))}
           className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
         >
           <div

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { backdropCloseProps } from "../utils/backdropClose";
 import {
   Check,
   ChevronDown,
@@ -121,7 +122,7 @@ export function ImportModal({
 
   return (
     <div
-      onClick={onClose}
+      {...backdropCloseProps(onClose)}
       className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
     >
       <div

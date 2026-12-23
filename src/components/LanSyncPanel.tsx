@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { backdropCloseProps } from "../utils/backdropClose";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -835,7 +836,7 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
       {/* 极简弹窗：获取手机端 Mihon */}
       {downloadModalOpen && (
         <div
-          onClick={() => setDownloadModalOpen(false)}
+          {...backdropCloseProps(() => setDownloadModalOpen(false))}
           className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
         >
           <div
@@ -879,7 +880,7 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
       {/* 极简弹窗：高级设置（端口、密钥、手动连接、共享目录/WebDAV） */}
       {advancedModalOpen && (
         <div
-          onClick={() => setAdvancedModalOpen(false)}
+          {...backdropCloseProps(() => setAdvancedModalOpen(false))}
           className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
         >
           <div

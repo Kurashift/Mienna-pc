@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { backdropCloseProps } from "../utils/backdropClose";
 import {
   ArrowDownAZ,
   ArrowLeft,
@@ -2416,7 +2417,7 @@ export function PersonalListsView({
       {/* 折叠作品文件夹选话弹窗 */}
       {openedFolderModal && (
         <div
-          onClick={() => setOpenedFolderModal(null)}
+          {...backdropCloseProps(() => setOpenedFolderModal(null))}
           className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
         >
           <div
@@ -2601,7 +2602,7 @@ export function PersonalListsView({
       {/* 新建/编辑清单弹窗 */}
       {editor && (
         <div
-          onClick={() => setEditor(null)}
+          {...backdropCloseProps(() => setEditor(null))}
           className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
         >
           <form
@@ -2722,7 +2723,7 @@ export function PersonalListsView({
       {/* 移动条目至其他清单（支持单条与批量） */}
       {movingItemIds && (
         <div
-          onClick={() => setMovingItemIds(null)}
+          {...backdropCloseProps(() => setMovingItemIds(null))}
           className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
         >
           <div
