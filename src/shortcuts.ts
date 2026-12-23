@@ -45,7 +45,7 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
   {
     action: "goBack",
     label: "返回 / 关闭",
-    hint: "逐层关闭菜单、浮层、全屏或退出阅读器（Esc 始终兜底）",
+    hint: "逐层关闭菜单、浮层或退出阅读器（不退全屏；Esc 可退全屏）",
     scope: "global",
     group: "navigation",
     defaultKeys: ["Tab", "Backspace", "Numpad0"],

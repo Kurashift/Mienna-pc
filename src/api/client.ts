@@ -1843,6 +1843,13 @@ export async function openExternalUrl(url: string): Promise<void> {
   window.open(url, "_blank", "noopener,noreferrer");
 }
 
+export async function isAppFullscreen(): Promise<boolean> {
+  if (isTauri()) {
+    return invoke<boolean>("get_fullscreen");
+  }
+  return Boolean(document.fullscreenElement);
+}
+
 export async function toggleAppFullscreen(): Promise<boolean> {
   if (isTauri()) {
     return invoke<boolean>("toggle_fullscreen");

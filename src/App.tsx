@@ -85,13 +85,15 @@ interface ReaderSession {
   initialPage?: number;
   entryDirection?: ChapterEntryDirection;
   randomScope: RandomPickRequest;
-  /** 退出阅读器时是否落回当前作品详情页（从详情页进入、点随机进入、或阅读中触发过随机跳转均为 true） */
+  /** 退出阅读器后先进入当前作品详情页，再按 Tab 回到来源顶级页 */
   returnToWorkDetail: boolean;
+  returnTab: NavTab;
 }
 
 interface SelectedWorkState {
   workId: number;
   markFilter?: MarkFilterMode;
+  returnTab?: NavTab;
 }
 
 const SHELF_FILTER_STORAGE_KEY = "mienna.shelf.filter.v1";
@@ -210,12 +212,23 @@ export function App() {
       // ignore
     }
   }, []);
+  const resolveOriginTab = useCallback((): NavTab => {
+    if (selectedWork?.returnTab) return selectedWork.returnTab;
+    return activeTab === "lists" || activeTab === "history"
+      ? activeTab
+      : "library";
+  }, [activeTab, selectedWork]);
+
   const openWorkDetail = useCallback(
     (workId: number, markFilter?: MarkFilterMode) => {
       rememberVisitedWork(workId);
-      setSelectedWork({ workId, markFilter });
+      setSelectedWork({
+        workId,
+        markFilter,
+        returnTab: resolveOriginTab(),
+      });
     },
-    [rememberVisitedWork],
+    [rememberVisitedWork, resolveOriginTab],
   );
   const [readerSession, setReaderSession] = useState<ReaderSession | null>(
     null,
@@ -859,10 +872,15 @@ export function App() {
         initialPage,
         entryDirection: "direct",
         randomScope: mergedScope,
-        returnToWorkDetail: selectedWork !== null,
+        returnToWorkDetail: true,
+        returnTab: resolveOriginTab(),
       });
     },
-    [buildActiveShelfRandomScope, rememberVisitedWork, selectedWork],
+    [
+      buildActiveShelfRandomScope,
+      rememberVisitedWork,
+      resolveOriginTab,
+    ],
   );
 
   const handleSelectChapterInReader = useCallback(
@@ -895,11 +913,12 @@ export function App() {
           initialPage,
           entryDirection,
           randomScope: nextScope,
-          returnToWorkDetail: prev?.returnToWorkDetail ?? false,
+          returnToWorkDetail: true,
+          returnTab: prev?.returnTab ?? resolveOriginTab(),
         };
       });
     },
-    [buildActiveShelfRandomScope],
+    [buildActiveShelfRandomScope, resolveOriginTab],
   );
 
   const handleRandomPickFromShelf = useCallback(
@@ -937,6 +956,7 @@ export function App() {
           entryDirection: "direct",
           randomScope: readerScope,
           returnToWorkDetail: true,
+          returnTab: resolveOriginTab(),
         });
         if (picked.cooldown_reset) {
           showNotice("本轮已抽完，重新随机");
@@ -945,7 +965,12 @@ export function App() {
         showNotice(err instanceof Error ? err.message : "没有可抽取的作品");
       }
     },
-    [buildActiveShelfRandomScope, rememberVisitedWork, showNotice],
+    [
+      buildActiveShelfRandomScope,
+      rememberVisitedWork,
+      resolveOriginTab,
+      showNotice,
+    ],
   );
 
   const handleRandomNextInReader = useCallback(
@@ -1009,6 +1034,7 @@ export function App() {
           entryDirection: "direct",
           randomScope: nextScope,
           returnToWorkDetail: true,
+          returnTab: readerSession?.returnTab ?? resolveOriginTab(),
         });
         if (picked.cooldown_reset) {
           showNotice(
@@ -1055,14 +1081,16 @@ export function App() {
           curr?.randomScope ??
           lastReadingScopeRef.current ??
           buildActiveShelfRandomScope(),
-        returnToWorkDetail: curr?.returnToWorkDetail ?? true,
+        returnToWorkDetail: true,
+        returnTab: curr?.returnTab ?? resolveOriginTab(),
       }));
       return prev.slice(0, -1);
     });
-  }, [buildActiveShelfRandomScope, rememberVisitedWork]);
+  }, [buildActiveShelfRandomScope, rememberVisitedWork, resolveOriginTab]);
 
   /** 阅读器外全局按 C / / / Num.：一键续读最近阅读（误退出不丢本轮回退栈；冷启动兜底读历史最新篇目）。 */
   const handleResumeLastReading = useCallback(async () => {
+    const originTab = resolveOriginTab();
     const cached = lastReadingPosRef.current;
     if (cached && cached.chapterId > 0) {
       setRailFocused(false);
@@ -1079,7 +1107,8 @@ export function App() {
           buildActiveShelfRandomScope(
             cached.workId > 0 ? cached.workId : undefined,
           ),
-        returnToWorkDetail: selectedWork !== null,
+        returnToWorkDetail: true,
+        returnTab: originTab,
       });
       return;
     }
@@ -1108,7 +1137,8 @@ export function App() {
         initialPage: resumePage,
         entryDirection: "direct",
         randomScope: scope,
-        returnToWorkDetail: selectedWork !== null,
+        returnToWorkDetail: true,
+        returnTab: originTab,
       });
     } catch {
       showNotice("无法读取最近阅读记录");
@@ -1116,15 +1146,16 @@ export function App() {
   }, [
     buildActiveShelfRandomScope,
     rememberVisitedWork,
-    selectedWork,
+    resolveOriginTab,
     showNotice,
   ]);
 
   const handleCloseReader = useCallback(
     (closedWorkId?: number, lastPos?: RandomHistoryEntry) => {
       const targetWorkId = closedWorkId ?? lastPos?.workId ?? readerSession?.workId;
+      const originTab = readerSession?.returnTab ?? resolveOriginTab();
       const shouldReturnToWork = Boolean(
-        readerSession?.returnToWorkDetail && targetWorkId,
+        (readerSession?.returnToWorkDetail ?? true) && targetWorkId,
       );
       if (lastPos && lastPos.chapterId > 0) {
         lastReadingPosRef.current = lastPos;
@@ -1141,9 +1172,10 @@ export function App() {
       setReaderSession(null);
       // 保留 randomStack：误退回主页后再按 C 秒回时，仍可继续回退本轮上一本
       if (shouldReturnToWork && targetWorkId) {
-        setActiveTab("library");
         setSelectedWork((prev) =>
-          prev?.workId === targetWorkId ? prev : { workId: targetWorkId },
+          prev?.workId === targetWorkId
+            ? { ...prev, returnTab: prev.returnTab ?? originTab }
+            : { workId: targetWorkId, returnTab: originTab },
         );
       }
       bumpRefresh();
@@ -1152,23 +1184,24 @@ export function App() {
         if (synced) bumpRefresh();
       });
     },
-    [bumpRefresh, readerSession, rememberVisitedWork],
+    [bumpRefresh, readerSession, rememberVisitedWork, resolveOriginTab],
   );
 
   const handleOpenWorkDetailFromReader = useCallback(
     (workId: number, lastPos?: RandomHistoryEntry) => {
+      const originTab = readerSession?.returnTab ?? resolveOriginTab();
       if (lastPos && lastPos.chapterId > 0) {
         lastReadingPosRef.current = lastPos;
       }
       setReaderSession(null);
-      setActiveTab("library");
-      openWorkDetail(workId);
+      rememberVisitedWork(workId);
+      setSelectedWork({ workId, returnTab: originTab });
       bumpRefresh();
       void triggerSilentRelaySync(3_000).then((synced) => {
         if (synced) bumpRefresh();
       });
     },
-    [bumpRefresh, openWorkDetail],
+    [bumpRefresh, readerSession, rememberVisitedWork, resolveOriginTab],
   );
 
   const handleGoHome = useCallback(() => {
@@ -1352,7 +1385,9 @@ export function App() {
             enterFocusSignal={contentEnterFocusSignal}
             clearFocusSignal={contentClearFocusSignal}
             onBack={() => {
+              const targetTab = selectedWork?.returnTab ?? "library";
               setSelectedWork(null);
+              setActiveTab(targetTab);
               void loadRoots();
               bumpRefresh();
             }}

@@ -209,16 +209,17 @@ export class ChapterReadingSession {
 }
 
 /**
- * 严格复刻 Mihon `Chapter.toChapterProgressUi()`：
+ * 严格复刻 Mihon `chapterProgressUi()`（含 #169 未翻页 0/N 口径）：
  * - `pageCount <= 0` 时返回 `null`（不展示确定进度条）；
  * - `isRead == true` 时展示 `pageCount / pageCount`（100%）；
- * - `isRead == false` 时将展示页数封顶于 `pageCount - 1`，确保最后一格严格保留给真正读完的篇目。
+ * - `isRead == false` 时：未翻页（`readPageZeroBased <= 0`）展示 `0 / pageCount`，
+ *   已翻页则展示 `min(readPageZeroBased + 1, pageCount - 1)`，确保最后一格严格保留给真正读完的篇目。
  */
 export function computeChapterProgressUi(
   readPageZeroBased: number,
   pageCount: number,
   isRead: boolean,
-  hasReadActivity: boolean,
+  _hasReadActivity = false,
 ): ChapterProgressUi | null {
   if (pageCount <= 0) return null;
 
@@ -227,7 +228,7 @@ export function computeChapterProgressUi(
     readPages = pageCount;
   } else {
     const rawOneBased =
-      readPageZeroBased <= 0 && !hasReadActivity ? 0 : readPageZeroBased + 1;
+      readPageZeroBased <= 0 ? 0 : readPageZeroBased + 1;
     readPages = Math.max(0, Math.min(rawOneBased, Math.max(0, pageCount - 1)));
   }
 

@@ -38,6 +38,7 @@ import {
   fetchChapterPersonalLists,
   fetchWorkPersonalLists,
   getLibrarySourceMode,
+  isAppFullscreen,
   openChapter,
   patchWork,
   setChapterGoodDoujin,
@@ -1666,8 +1667,14 @@ export function ReaderView({
     }
   }, []);
 
-  // 同步全局快捷键（F / \ / F11 / Num*）切换后的全屏状态
+  // 挂载时读取窗口真实全屏态，并同步全局快捷键（F / \ / F11 / Num*）切换后的全屏状态
   useEffect(() => {
+    let cancelled = false;
+    void isAppFullscreen()
+      .then((fs) => {
+        if (!cancelled) setIsFullscreen(fs);
+      })
+      .catch(() => {});
     const onFsChanged = (e: Event) => {
       const detail = (e as CustomEvent<boolean>).detail;
       if (typeof detail === "boolean") {
@@ -1675,8 +1682,10 @@ export function ReaderView({
       }
     };
     window.addEventListener("mienna:fullscreen-changed", onFsChanged);
-    return () =>
+    return () => {
+      cancelled = true;
       window.removeEventListener("mienna:fullscreen-changed", onFsChanged);
+    };
   }, []);
 
   const handleToggleEpisodesOrHud = useCallback(() => {
@@ -2020,8 +2029,10 @@ export function ReaderView({
         return;
       }
 
-      // 1. 高频返回 / 逐层退出（Tab / Backspace / Num0，Esc 始终兜底）
-      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
+      // 1. 高频返回 / 逐层退出（Tab / Backspace / Num0 永不退全屏；仅 Esc 可在无浮层时退出全屏）
+      const isEscape = e.key === "Escape";
+      const isGoBack = matchesShortcut(e, shortcuts.goBack);
+      if (isEscape || isGoBack) {
         e.preventDefault();
         if (contextMenu) {
           setContextMenu(null);
@@ -2049,7 +2060,7 @@ export function ReaderView({
           setListPickerOpen(false);
           return;
         }
-        if (isFullscreen) {
+        if (isEscape && isFullscreen) {
           void handleToggleFullscreen();
           return;
         }

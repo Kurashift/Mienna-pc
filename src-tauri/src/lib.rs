@@ -50,6 +50,11 @@ fn get_api_info(state: State<'_, BackendState>) -> ApiInfo {
 }
 
 #[tauri::command]
+fn get_fullscreen(window: tauri::Window) -> Result<bool, String> {
+    window.is_fullscreen().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn toggle_fullscreen(window: tauri::Window) -> Result<bool, String> {
     let current = window.is_fullscreen().map_err(|e| e.to_string())?;
     let next = !current;
@@ -450,6 +455,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_api_info,
+            get_fullscreen,
             toggle_fullscreen,
             set_window_appearance,
             hide_to_tray,

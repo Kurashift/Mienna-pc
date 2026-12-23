@@ -16,6 +16,11 @@ import {
   getPersonalListColor,
   getPersonalListIcon,
 } from "./personalListTheme";
+import {
+  PersonalListEditorModal,
+  type PersonalListEditorDraft,
+} from "./PersonalListEditorModal";
+import { isEditableElement, matchesShortcut, useShortcuts } from "../shortcuts";
 
 interface PersonalListPickerModalProps {
   target:
@@ -32,11 +37,12 @@ export function PersonalListPickerModal({
   onSaved,
   onClose,
 }: PersonalListPickerModalProps) {
+  const { shortcuts } = useShortcuts();
   const [lists, setLists] = useState<PersonalListSummary[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [note, setNote] = useState("");
   const [initialNote, setInitialNote] = useState("");
-  const [newListName, setNewListName] = useState("");
+  const [createModalOpen, setCreateModalOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -71,12 +77,26 @@ export function PersonalListPickerModal({
   }, [target]);
 
   useEffect(() => {
+    if (createModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if (!isEditableElement(e.target) && matchesShortcut(e, shortcuts.goBack)) {
+        e.preventDefault();
+        onClose();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !saving && !loading) {
+        e.preventDefault();
+        void handleSave();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  }, [createModalOpen, onClose, shortcuts.goBack, saving, loading, selectedIds, note]);
 
   const toggleId = (id: number) => {
     setSelectedIds((prev) => {
@@ -87,14 +107,16 @@ export function PersonalListPickerModal({
     });
   };
 
-  const handleQuickCreate = async () => {
-    const name = newListName.trim();
-    if (!name) return;
+  const handleCreateList = async (draft: PersonalListEditorDraft) => {
     try {
-      const created = await createPersonalList({ name });
+      const created = await createPersonalList({
+        name: draft.name,
+        color_key: draft.colorKey,
+        icon_key: draft.iconKey,
+      });
       setLists((prev) => [...prev, created]);
       setSelectedIds((prev) => new Set(prev).add(created.id));
-      setNewListName("");
+      setCreateModalOpen(false);
     } catch {
       // ignore
     }
@@ -208,59 +230,53 @@ export function PersonalListPickerModal({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
-          <input
-            type="text"
-            value={newListName}
-            onChange={(e) => setNewListName(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                void handleQuickCreate();
-              }
-            }}
-            placeholder="新建清单…"
-            className="h-8 flex-1 rounded-xl bg-surface-container px-3 text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
-          />
-          <button
-            type="button"
-            disabled={!newListName.trim()}
-            onClick={() => void handleQuickCreate()}
-            className="flex h-8 cursor-pointer items-center gap-1 rounded-xl bg-surface-container px-3 text-xs font-medium text-on-surface hover:bg-surface-container-highest disabled:opacity-45"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            新建
-          </button>
-        </div>
-
         {!isBatch && (
           <input
             type="text"
             value={note}
             onChange={(e) => setNote(e.target.value)}
             placeholder="可选备注…"
-            className="h-8 w-full rounded-xl bg-surface-container px-3 text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+            className="h-9 w-full rounded-xl bg-surface-container px-3 text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
           />
         )}
 
-        <div className="flex justify-end gap-2">
+        <div className="flex items-center justify-between gap-2 pt-0.5">
           <button
             type="button"
-            onClick={onClose}
-            className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+            onClick={() => setCreateModalOpen(true)}
+            className="flex cursor-pointer items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-medium text-primary transition-colors hover:bg-primary/10"
           >
-            取消
+            <Plus className="h-3.5 w-3.5" />
+            <span>新建清单</span>
           </button>
-          <button
-            type="button"
-            disabled={saving || loading}
-            onClick={() => void handleSave()}
-            className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary hover:opacity-90 disabled:opacity-50"
-          >
-            保存
-          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={saving || loading}
+              onClick={() => void handleSave()}
+              className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary hover:opacity-90 disabled:opacity-50"
+            >
+              保存
+            </button>
+          </div>
         </div>
       </div>
+
+      {createModalOpen && (
+        <PersonalListEditorModal
+          mode="create"
+          onSubmit={handleCreateList}
+          onClose={() => setCreateModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

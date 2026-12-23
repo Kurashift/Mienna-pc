@@ -84,10 +84,12 @@ import {
 } from "./MarqueeSelection";
 import { SelectionActionBar } from "./SelectionActionBar";
 import { DiceHeartIcon } from "./MihonIcons";
+import {
+  PersonalListEditorModal,
+  type PersonalListEditorDraft,
+} from "./PersonalListEditorModal";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
 import {
-  PERSONAL_LIST_COLORS,
-  PERSONAL_LIST_ICONS,
   getPersonalListColor,
   getPersonalListIcon,
 } from "./personalListTheme";
@@ -1123,24 +1125,23 @@ export function PersonalListsView({
     ];
   };
 
-  const handleSaveEditor = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editor || !editor.name.trim()) return;
+  const handleSaveEditor = async (draft: PersonalListEditorDraft) => {
+    if (!editor || !draft.name.trim()) return;
     try {
       if (editor.mode === "create") {
         const created = await createPersonalList({
-          name: editor.name.trim(),
-          color_key: editor.colorKey,
-          icon_key: editor.iconKey,
+          name: draft.name.trim(),
+          color_key: draft.colorKey,
+          icon_key: draft.iconKey,
         });
         setEditor(null);
         await loadLists();
         setActiveTab({ kind: "list", listId: created.id });
       } else if (editor.listId !== undefined) {
         await updatePersonalList(editor.listId, {
-          name: editor.name.trim(),
-          color_key: editor.colorKey,
-          icon_key: editor.iconKey,
+          name: draft.name.trim(),
+          color_key: draft.colorKey,
+          icon_key: draft.iconKey,
         });
         setEditor(null);
         await loadLists();
@@ -1505,7 +1506,7 @@ export function PersonalListsView({
           />
 
           {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
-          {marquee.selectionMode ? (
+          {marquee.selectionMode && (
             <div
               className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
                 isSelected
@@ -1515,23 +1516,13 @@ export function PersonalListsView({
             >
               {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
             </div>
-          ) : (
-            !isChapter && (
-              <span className="absolute top-1 left-1 rounded bg-cover-badge-bg px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                作品
-              </span>
-            )
           )}
 
-          {prog ? (
+          {prog && (
             <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
               {prog.readPages > 0
                 ? `${prog.readPages}/${prog.totalPages}`
                 : `${prog.totalPages}P`}
-            </div>
-          ) : (
-            <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg/85">
-              {formatDateShort(entry.added_at)}
             </div>
           )}
 
@@ -1553,18 +1544,24 @@ export function PersonalListsView({
         >
           {title}
         </h3>
-        {isChapter && entry.work_title !== title && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenWork(entry.work_id);
-            }}
-            title={`进入作品：${entry.work_title}`}
-            className="mt-0.5 truncate px-0.5 text-left text-[10px] text-on-surface-variant hover:text-primary cursor-pointer"
-          >
-            {entry.work_title}
-          </button>
+        {!isChapter ? (
+          <div className="mt-0.5 truncate px-0.5 text-[10px] text-on-surface-variant">
+            合集 · {formatDateShort(entry.added_at)}
+          </div>
+        ) : (
+          entry.work_title !== title && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenWork(entry.work_id);
+              }}
+              title={`进入作品：${entry.work_title}`}
+              className="mt-0.5 cursor-pointer truncate px-0.5 text-left text-[10px] text-on-surface-variant hover:text-primary"
+            >
+              {entry.work_title}
+            </button>
+          )
         )}
         {entry.note && (
           <div
@@ -1886,10 +1883,10 @@ export function PersonalListsView({
       : first?.chapter_id
         ? chapterCoverUrl(first.chapter_id, first.chapter_updated_at ?? undefined)
         : workCoverUrl(node.workId);
-    const badgeLabel =
+    const countLabel =
       node.episodeTotal && node.episodeTotal > 0
-        ? `命中 ${node.entries.length}/${node.episodeTotal} 话`
-        : `命中 ${node.entries.length} 话`;
+        ? `${node.entries.length}/${node.episodeTotal} 话`
+        : `${node.entries.length} 话`;
     const navIdx = navIndexByKey.get(node.key) ?? -1;
     const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(node.key);
@@ -1934,7 +1931,7 @@ export function PersonalListsView({
             className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
           />
           {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
-          {marquee.selectionMode ? (
+          {marquee.selectionMode && (
             <div
               className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
                 isSelected
@@ -1944,14 +1941,7 @@ export function PersonalListsView({
             >
               {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
             </div>
-          ) : (
-            <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
-              <Folder className="h-3 w-3 text-primary" />
-            </div>
           )}
-          <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
-            {badgeLabel}
-          </div>
         </div>
         <h3
           title={node.folderTitle}
@@ -1967,7 +1957,7 @@ export function PersonalListsView({
           }}
           className="mt-0.5 cursor-pointer truncate px-0.5 text-left text-[10px] text-on-surface-variant hover:text-primary"
         >
-          {node.workTitle}
+          {node.workTitle} · {countLabel}
         </button>
       </article>
     );
@@ -1983,8 +1973,8 @@ export function PersonalListsView({
         : workCoverUrl(node.workId);
     const badgeLabel =
       node.episodeTotal && node.episodeTotal > 0
-        ? `命中 ${node.entries.length}/${node.episodeTotal} 话`
-        : `命中 ${node.entries.length} 话`;
+        ? `${node.entries.length}/${node.episodeTotal} 话`
+        : `${node.entries.length} 话`;
     const navIdx = navIndexByKey.get(node.key) ?? -1;
     const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(node.key);
@@ -2106,7 +2096,7 @@ export function PersonalListsView({
             className="h-full w-full transition-transform duration-300 group-hover:scale-[1.03]"
           />
           {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
-          {marquee.selectionMode ? (
+          {marquee.selectionMode && (
             <div
               className={`absolute top-1.5 left-1.5 flex h-5 w-5 items-center justify-center rounded-full border ${
                 isSelected
@@ -2116,17 +2106,7 @@ export function PersonalListsView({
             >
               {isSelected && <Check className="h-3 w-3" strokeWidth={3} />}
             </div>
-          ) : (
-            <div className="absolute top-1 left-1 flex items-center gap-1 rounded bg-cover-badge-bg px-1.5 py-0.5">
-              <Folder className="h-3 w-3 text-primary" />
-              {activeTab.kind === "good_doujin" && (
-                <Heart className="h-3 w-3 text-good-doujin" fill="currentColor" />
-              )}
-            </div>
           )}
-          <div className="absolute top-0 right-0 rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
-            命中 {node.chapters.length} 话
-          </div>
         </div>
         <h3
           title={node.folderTitle}
@@ -2134,7 +2114,7 @@ export function PersonalListsView({
         >
           {node.folderTitle}
         </h3>
-        {sortMode !== "group_by_work" && (
+        {sortMode !== "group_by_work" ? (
           <button
             type="button"
             onClick={(e) => {
@@ -2143,8 +2123,12 @@ export function PersonalListsView({
             }}
             className="mt-0.5 cursor-pointer truncate px-0.5 text-left text-[10px] text-on-surface-variant hover:text-primary"
           >
-            {node.workTitle}
+            {node.workTitle} · {node.chapters.length} 话
           </button>
+        ) : (
+          <div className="mt-0.5 truncate px-0.5 text-[10px] text-on-surface-variant">
+            {node.chapters.length} 话
+          </div>
         )}
       </article>
     );
@@ -2215,7 +2199,7 @@ export function PersonalListsView({
               {node.folderTitle}
             </span>
             <span className="shrink-0 rounded bg-secondary-container px-1.5 py-0.5 font-mono text-[10px] font-medium text-on-secondary-container">
-              命中 {node.chapters.length} 话
+              {node.chapters.length} 话
             </span>
           </div>
           <div className="mt-0.5 truncate text-xs text-on-surface-variant">
@@ -2851,9 +2835,9 @@ export function PersonalListsView({
                   <span className="font-mono">
                     {openedFolderModal.kind === "list"
                       ? openedFolderModal.episodeTotal
-                        ? `命中 ${openedFolderModal.entries.length}/${openedFolderModal.episodeTotal} 话`
-                        : `命中 ${openedFolderModal.entries.length} 话`
-                      : `命中 ${openedFolderModal.chapters.length} 话`}
+                        ? `${openedFolderModal.entries.length}/${openedFolderModal.episodeTotal} 话`
+                        : `${openedFolderModal.entries.length} 话`
+                      : `${openedFolderModal.chapters.length} 话`}
                   </span>
                 </div>
               </div>
@@ -3005,123 +2989,23 @@ export function PersonalListsView({
 
       {/* 新建/编辑清单弹窗 */}
       {editor && (
-        <div
-          {...backdropCloseProps(() => setEditor(null))}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
-        >
-          <form
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={(e) => void handleSaveEditor(e)}
-            className="flex w-full max-w-sm flex-col gap-4 rounded-2xl border border-outline-variant/60 bg-surface-container-high p-5 shadow-2xl"
-          >
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-on-surface">
-                {editor.mode === "create" ? "新建清单" : "编辑清单"}
-              </h3>
-              <button
-                type="button"
-                onClick={() => setEditor(null)}
-                className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-full text-on-surface-variant hover:bg-surface-container-highest"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-
-            <input
-              type="text"
-              autoFocus
-              value={editor.name}
-              onChange={(e) => setEditor({ ...editor, name: e.target.value })}
-              placeholder="清单名称"
-              className="h-9 rounded-xl bg-surface-container px-3 text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
-            />
-
-            <div className="flex flex-col gap-2">
-              <span className="text-[11px] text-on-surface-variant">配色</span>
-              <div className="flex flex-wrap gap-2">
-                {PERSONAL_LIST_COLORS.map((c) => {
-                  const selected = editor.colorKey === c.key;
-                  return (
-                    <button
-                      key={c.key}
-                      type="button"
-                      title={c.label}
-                      onClick={() => setEditor({ ...editor, colorKey: c.key })}
-                      className={`flex h-7 w-7 cursor-pointer items-center justify-center rounded-full transition-transform ${
-                        selected
-                          ? `ring-2 ring-offset-2 ring-offset-surface-container-high ${c.ringClass} scale-105`
-                          : "opacity-80 hover:opacity-100"
-                      }`}
-                    >
-                      <span className={`h-5 w-5 rounded-full ${c.dotClass}`} />
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-2">
-              <span className="text-[11px] text-on-surface-variant">图标</span>
-              <div className="grid grid-cols-8 gap-1.5">
-                {PERSONAL_LIST_ICONS.map(({ key, label, Icon }) => {
-                  const selected = editor.iconKey === key;
-                  const activeColor = getPersonalListColor(editor.colorKey);
-                  return (
-                    <button
-                      key={key}
-                      type="button"
-                      title={label}
-                      onClick={() => setEditor({ ...editor, iconKey: key })}
-                      className={`flex h-8 cursor-pointer items-center justify-center rounded-lg transition-colors ${
-                        selected
-                          ? `${activeColor.softBgClass} ${activeColor.textClass}`
-                          : "bg-surface-container text-on-surface-variant hover:text-on-surface"
-                      }`}
-                    >
-                      <Icon className="h-4 w-4" />
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 pt-1">
-              {editingListSummary &&
-              editingListSummary.slug !== "default_marks" ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const target = editingListSummary;
-                    setEditor(null);
-                    setDeletingList(target);
-                  }}
-                  className="flex cursor-pointer items-center gap-1 rounded-full px-3 py-1.5 text-xs text-error transition-colors hover:bg-error-container hover:text-on-error-container"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                  删除清单
-                </button>
-              ) : (
-                <span />
-              )}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setEditor(null)}
-                  className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant"
-                >
-                  取消
-                </button>
-                <button
-                  type="submit"
-                  disabled={!editor.name.trim()}
-                  className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary disabled:opacity-50"
-                >
-                  保存
-                </button>
-              </div>
-            </div>
-          </form>
-        </div>
+        <PersonalListEditorModal
+          mode={editor.mode}
+          initialName={editor.name}
+          initialColorKey={editor.colorKey}
+          initialIconKey={editor.iconKey}
+          canDelete={Boolean(
+            editingListSummary && editingListSummary.slug !== "default_marks",
+          )}
+          onDelete={() => {
+            if (!editingListSummary) return;
+            const target = editingListSummary;
+            setEditor(null);
+            setDeletingList(target);
+          }}
+          onSubmit={handleSaveEditor}
+          onClose={() => setEditor(null)}
+        />
       )}
 
       {/* 移动条目至其他清单（支持单条与批量） */}

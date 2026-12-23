@@ -39,17 +39,18 @@ interface UseChapterGesturesOptions {
   onDropOnFolderCover?: (chapterId: number) => void;
 }
 
-const HOLD_MS = 200;
-const DEADZONE_PX = 6;
+const HOLD_MS = 320;
+const SWIPE_DEADZONE_PX = 12;
+const DRAG_DEADZONE_PX = 14;
 const SWIPE_TRIGGER_PX = 48;
 const SWIPE_MAX_PX = 96;
 
 /**
  * 篇目卡片三态零冲突指针状态机（短按阅读 / 左右横滑快捷标记 / 拖拽换位或拖至主封面替换）：
- * - 短按 (< 200ms 且位移 < 6px)：放行点击打开阅读器；
- * - 水平拖动 (位移 >= 6px 且 |dx| > |dy| * 1.35)：进入左右滑快捷标记
+ * - 短按或轻微触摸板抖动（位移 < 12px 且未触发换位/横滑）：始终放行点击打开阅读器，绝不误吞点击；
+ * - 水平拖动（位移 >= 12px 且 |dx| > |dy| * 1.45）：进入左右滑快捷标记
  *   （右滑 >= 48px 切换已读/未读，左滑 <= -48px 切换好本子；若继续左拖至左侧作品主封面区域则自动升格为「设为作品主封面」）；
- * - 原地按住 >= 200ms，或鼠标垂直/斜向拖动 (>= 6px)：浮起进入拖拽模式，
+ * - 原地按住 >= 320ms，或鼠标垂直/斜向拖动（>= 14px）：浮起进入拖拽模式，
  *   拖至其他篇目槽位松手保存手动排序，拖至左侧主封面松手直接将该篇封面设为作品主封面。
  */
 export function useChapterGestures({
@@ -110,6 +111,7 @@ export function useChapterGestures({
       const grabOffsetY = startY - cardRect.top;
       let latestX = startX;
       let latestY = startY;
+      let maxMovedPx = 0;
       let phase: "pending" | "swiping" | "reordering" | "cancelled" = "pending";
       let currentDx = 0;
       const initialOrder = [...orderedIdsRef.current];
@@ -357,20 +359,28 @@ export function useChapterGestures({
         latestY = ev.clientY;
         const dx = ev.clientX - startX;
         const dy = ev.clientY - startY;
+        const dist = Math.hypot(dx, dy);
+        if (dist > maxMovedPx) {
+          maxMovedPx = dist;
+        }
 
         if (phase === "pending") {
-          if (Math.hypot(dx, dy) < DEADZONE_PX) {
+          if (dist < SWIPE_DEADZONE_PX) {
             return;
           }
-          window.clearTimeout(holdTimer);
-          if (Math.abs(dx) > Math.abs(dy) * 1.35) {
+          if (Math.abs(dx) > Math.abs(dy) * 1.45) {
+            window.clearTimeout(holdTimer);
             phase = "swiping";
             document.body.style.userSelect = "none";
+          } else if (dist < DRAG_DEADZONE_PX) {
+            return;
           } else if (pointerType === "mouse" && canDrag) {
-            // PC 桌面鼠标用户不会拖动卡片滚屏，竖向/斜向拖动直接丝滑进入拖拽重排/换封面模式
+            window.clearTimeout(holdTimer);
+            // PC 桌面鼠标用户不会拖动卡片滚屏，竖向/斜向拖动超过死区后进入拖拽重排/换封面模式
             enterReordering();
             return;
           } else {
+            window.clearTimeout(holdTimer);
             phase = "cancelled";
             cleanupListeners();
             return;
@@ -433,16 +443,29 @@ export function useChapterGestures({
         cleanupListeners();
 
         if (endedPhase === "swiping") {
-          suppressClickUntilRef.current = performance.now() + 260;
           setSwipeState(null);
+          if (Math.abs(currentDx) >= 20 || maxMovedPx >= 20) {
+            suppressClickUntilRef.current = performance.now() + 260;
+          }
           if (currentDx >= SWIPE_TRIGGER_PX) {
             callbacksRef.current.onSwipeRight(chapterId);
           } else if (currentDx <= -SWIPE_TRIGGER_PX) {
             callbacksRef.current.onSwipeLeft(chapterId);
           }
         } else if (endedPhase === "reordering") {
-          suppressClickUntilRef.current = performance.now() + 260;
           setReorderState(null);
+          const changed =
+            reorderEnabled &&
+            liveOrder.length === initialOrder.length &&
+            liveOrder.some((id, idx) => id !== initialOrder[idx]);
+          if (
+            droppedOnFolderCover ||
+            droppedOnWorkCover ||
+            changed ||
+            maxMovedPx >= 16
+          ) {
+            suppressClickUntilRef.current = performance.now() + 260;
+          }
           if (droppedOnFolderCover && callbacksRef.current.onDropOnFolderCover) {
             callbacksRef.current.onDropOnFolderCover(chapterId);
             return;
@@ -451,13 +474,8 @@ export function useChapterGestures({
             callbacksRef.current.onDropOnWorkCover(chapterId);
             return;
           }
-          if (reorderEnabled) {
-            const changed =
-              liveOrder.length === initialOrder.length &&
-              liveOrder.some((id, idx) => id !== initialOrder[idx]);
-            if (changed) {
-              callbacksRef.current.onCommitOrder(liveOrder);
-            }
+          if (changed) {
+            callbacksRef.current.onCommitOrder(liveOrder);
           }
         }
       };
