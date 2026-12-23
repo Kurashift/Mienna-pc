@@ -5,20 +5,15 @@ import {
   ArrowLeft,
   ChevronRight,
   Cloud,
-  Code2,
   Download,
-  Eye,
-  EyeOff,
   FolderPlus,
   HardDrive,
   Info,
   Keyboard,
   Languages,
-  Mouse,
   Palette,
   Plus,
   RefreshCw,
-  Repeat,
   RotateCcw,
   Sliders,
   Trash2,
@@ -37,7 +32,6 @@ import {
   pickFolderDialog,
   restoreSafetySnapshot,
   triggerScan,
-  updateRoot,
   type LibraryRootItem,
   type SafetySnapshotItem,
   type TachibkImportReport,
@@ -49,40 +43,23 @@ import {
   formatShortcutLabel,
   keyboardEventToBinding,
   useCloseBehavior,
-  useMouseGesturePrefs,
   useShortcuts,
   type CloseBehavior,
-  type MouseGesturePrefs,
   type ShortcutAction,
 } from "../shortcuts";
 import { AboutPanel } from "./AboutPanel";
 import { AppearancePanel } from "./AppearancePanel";
 import type { AppThemeId, AppearanceSettings, ThemeMode } from "../theme";
-import {
-  BackendStatusPanel,
-  type HealthState,
-} from "./BackendStatusPanel";
 import type { AppUpdaterController } from "../hooks/useAppUpdater";
 import { LanSyncPanel } from "./LanSyncPanel";
 import { LibraryToolsView } from "./LibraryToolsView";
 import { LocalFolderIcon } from "./MihonIcons";
-
-const LOOP_LOCAL_CHAPTERS_KEY = "mienna.reader.loopLocalChapters";
-
-function loadLoopLocalChapters(): boolean {
-  try {
-    return localStorage.getItem(LOOP_LOCAL_CHAPTERS_KEY) !== "0";
-  } catch {
-    return true;
-  }
-}
 
 export type SettingsCategory =
   | "library"
   | "appearance"
   | "general"
   | "data"
-  | "advanced"
   | "about";
 export type DataSubPage =
   | "index"
@@ -99,7 +76,6 @@ export interface SettingsNavigationTarget {
 
 interface SettingsViewProps {
   roots: LibraryRootItem[];
-  health: HealthState;
   updater: AppUpdaterController;
   appearance: {
     settings: AppearanceSettings;
@@ -108,7 +84,6 @@ interface SettingsViewProps {
     setAppTheme: (theme: AppThemeId) => void;
     setAmoled: (amoled: boolean) => void;
   };
-  onRefreshHealth: () => void;
   onRootsChanged: () => void;
   onOpenImport: () => void;
   onNotify: (msg: string) => void;
@@ -125,16 +100,13 @@ const SETTINGS_CATEGORIES: Array<{
   { id: "appearance", label: "外观", icon: Palette },
   { id: "general", label: "常规", icon: Sliders },
   { id: "data", label: "数据与存储", icon: HardDrive },
-  { id: "advanced", label: "高级", icon: Code2 },
   { id: "about", label: "关于", icon: Info },
 ];
 
 export function SettingsView({
   roots,
-  health,
   updater,
   appearance,
-  onRefreshHealth,
   onRootsChanged,
   onOpenImport,
   onNotify,
@@ -161,30 +133,14 @@ export function SettingsView({
   const [scanningId, setScanningId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // 常规：快捷键（左手 / 右手 / 小键盘三槽绑定）、鼠标手势与关闭行为
+  // 常规：快捷键（左手 / 右手 / 小键盘三槽绑定）与关闭行为
   const { shortcuts, updateShortcut, removeShortcutSlot, resetShortcuts } =
     useShortcuts();
-  const [mousePrefs, updateMousePrefs] = useMouseGesturePrefs();
   const [recordingSlot, setRecordingSlot] = useState<{
     action: ShortcutAction;
     slotIndex: number;
   } | null>(null);
   const [closeBehavior, setCloseBehavior] = useCloseBehavior();
-  const [loopLocalChapters, setLoopLocalChapters] = useState<boolean>(
-    loadLoopLocalChapters,
-  );
-  const toggleLoopLocalChapters = () => {
-    setLoopLocalChapters((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem(LOOP_LOCAL_CHAPTERS_KEY, next ? "1" : "0");
-      } catch {
-        // 忽略
-      }
-      window.dispatchEvent(new Event("mienna:reader-prefs-changed"));
-      return next;
-    });
-  };
 
   // 数据与存储：.tachibk 备份与恢复 + 同步前自动安全快照
   const tachibkInputRef = useRef<HTMLInputElement | null>(null);
@@ -303,16 +259,6 @@ export function SettingsView({
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setScanningId(null);
-    }
-  };
-
-  const handleToggleWatch = async (root: LibraryRootItem) => {
-    setErrorMsg(null);
-    try {
-      await updateRoot(root.id, { watch_enabled: !root.watch_enabled });
-      onRootsChanged();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -514,27 +460,6 @@ export function SettingsView({
                             <div className="flex shrink-0 items-center gap-1.5">
                               <button
                                 type="button"
-                                onClick={() => void handleToggleWatch(root)}
-                                title={
-                                  root.watch_enabled
-                                    ? "自动监听已开启"
-                                    : "自动监听已关闭"
-                                }
-                                className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
-                                  root.watch_enabled
-                                    ? "bg-secondary-container text-on-secondary-container"
-                                    : "bg-surface-container-high text-on-surface-variant"
-                                }`}
-                              >
-                                {root.watch_enabled ? (
-                                  <Eye className="h-3.5 w-3.5" />
-                                ) : (
-                                  <EyeOff className="h-3.5 w-3.5" />
-                                )}
-                              </button>
-
-                              <button
-                                type="button"
                                 disabled={scanningId === root.id}
                                 onClick={() => void handleScanRoot(root.id)}
                                 title="立即扫描"
@@ -625,122 +550,6 @@ export function SettingsView({
                       </button>
                     ))}
                   </div>
-                </div>
-              </section>
-
-              <section className="rounded-2xl bg-surface-container-low p-5">
-                <div className="flex items-center justify-between gap-4">
-                  <div className="flex min-w-0 items-start gap-2.5">
-                    <Repeat className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-on-surface">
-                        本地合集内循环
-                      </div>
-                      <div className="mt-0.5 text-xs text-on-surface-variant">
-                        读完本地多篇合集的最后一篇后，切下一篇自动回到首篇
-                      </div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={loopLocalChapters}
-                    onClick={toggleLoopLocalChapters}
-                    className={`relative h-6 w-10.5 shrink-0 cursor-pointer rounded-full transition-colors ${
-                      loopLocalChapters
-                        ? "bg-primary"
-                        : "bg-surface-container-highest"
-                    }`}
-                  >
-                    <span
-                      className={`absolute top-0.5 left-0.5 h-5 w-5 rounded-full transition-transform ${
-                        loopLocalChapters
-                          ? "translate-x-4.5 bg-on-primary"
-                          : "translate-x-0 bg-on-surface-variant"
-                      }`}
-                    />
-                  </button>
-                </div>
-              </section>
-
-              <section className="rounded-2xl bg-surface-container-low p-5">
-                <div className="mb-3.5 flex items-center gap-2">
-                  <Mouse className="h-4 w-4 text-primary" />
-                  <span className="text-sm font-medium text-on-surface">
-                    鼠标手势
-                  </span>
-                </div>
-                <div className="divide-y divide-outline-variant/25">
-                  {(
-                    [
-                      {
-                        key: "rightWheelRandom",
-                        title: "双向随机",
-                        gesture: "右键 + 滚轮上/下",
-                        desc: "上滚普通随机，下滚珍藏随机",
-                      },
-                      {
-                        key: "sideButtonsNav",
-                        title: "侧键导航",
-                        gesture: "后退 / 前进侧键",
-                        desc: "阅读器切上下集，详情页返回",
-                      },
-                      {
-                        key: "middleClickEpisodes",
-                        title: "中键选集",
-                        gesture: "滚轮按下",
-                        desc: "阅读器开关选集抽屉",
-                      },
-                    ] as Array<{
-                      key: keyof MouseGesturePrefs;
-                      title: string;
-                      gesture: string;
-                      desc: string;
-                    }>
-                  ).map((item) => {
-                    const enabled = mousePrefs[item.key];
-                    return (
-                      <div
-                        key={item.key}
-                        className="flex items-center justify-between gap-4 py-2.5 first:pt-0 last:pb-0"
-                      >
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-medium text-on-surface">
-                              {item.title}
-                            </span>
-                            <span className="rounded-md bg-surface-container-high px-2 py-0.5 font-mono text-[11px] text-on-surface-variant">
-                              {item.gesture}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 text-[11px] text-on-surface-variant/80">
-                            {item.desc}
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={enabled}
-                          onClick={() =>
-                            updateMousePrefs({ [item.key]: !enabled })
-                          }
-                          className={`relative h-6 w-10.5 shrink-0 cursor-pointer rounded-full transition-colors ${
-                            enabled
-                              ? "bg-primary"
-                              : "bg-surface-container-highest"
-                          }`}
-                        >
-                          <span
-                            className={`absolute top-0.5 left-0.5 h-5 w-5 rounded-full transition-transform ${
-                              enabled
-                                ? "translate-x-4.5 bg-on-primary"
-                                : "translate-x-0 bg-on-surface-variant"
-                            }`}
-                          />
-                        </button>
-                      </div>
-                    );
-                  })}
                 </div>
               </section>
 
@@ -1194,15 +1003,7 @@ export function SettingsView({
             </div>
           )}
 
-          {/* 4. 高级 */}
-          {category === "advanced" && (
-            <div className="flex flex-col gap-5">
-              <h2 className="text-base font-semibold text-on-surface">高级</h2>
-              <BackendStatusPanel health={health} onRefresh={onRefreshHealth} />
-            </div>
-          )}
-
-          {/* 5. 关于 */}
+          {/* 4. 关于 */}
           {category === "about" && (
             <AboutPanel updater={updater} onNotify={onNotify} />
           )}

@@ -100,7 +100,6 @@ import type { ShowUndoFn } from "../hooks/useUndoPill";
 import {
   isEditableElement,
   matchesShortcut,
-  useMouseGesturePrefs,
   useShortcuts,
 } from "../shortcuts";
 import { computeChapterProgressUi } from "../reader/readingSession";
@@ -210,7 +209,6 @@ export function WorkDetailView({
   suspended = false,
 }: WorkDetailViewProps) {
   const { shortcuts } = useShortcuts();
-  const [mousePrefs] = useMouseGesturePrefs();
   const [detail, setDetail] = useState<WorkDetailResponse | null>(null);
   const [transferBusy, setTransferBusy] = useState(false);
   const [allPersonalLists, setAllPersonalLists] = useState<
@@ -561,13 +559,13 @@ export function WorkDetailView({
     };
 
     const onMouseDown = (e: MouseEvent) => {
-      if (e.button === 3 && mousePrefs.sideButtonsNav && !hasDetailModalOpen) {
+      if (e.button === 3 && !hasDetailModalOpen) {
         e.preventDefault();
       }
     };
 
     const onMouseUp = (e: MouseEvent) => {
-      if (e.button === 3 && mousePrefs.sideButtonsNav && !hasDetailModalOpen) {
+      if (e.button === 3 && !hasDetailModalOpen) {
         e.preventDefault();
         if (activeFolderRelPath) {
           setActiveFolderRelPath(null);
@@ -589,7 +587,6 @@ export function WorkDetailView({
     suspended,
     hasDetailModalOpen,
     shortcuts,
-    mousePrefs.sideButtonsNav,
     activeFolderRelPath,
     onBack,
     onRandomPick,

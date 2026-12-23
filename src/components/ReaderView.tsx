@@ -78,7 +78,6 @@ import {
   isEditableElement,
   matchesShortcut,
   resolveNavDirection,
-  useMouseGesturePrefs,
   useShortcuts,
 } from "../shortcuts";
 
@@ -134,7 +133,6 @@ const BG_STORAGE_KEY = "mienna.reader.bg";
 const CROP_STORAGE_KEY = "mienna.reader.autoCrop";
 const GAP_STORAGE_KEY = "mienna.reader.spreadGapPx";
 const SKIP_READ_STORAGE_KEY = "mienna.reader.skipRead";
-const LOOP_LOCAL_CHAPTERS_KEY = "mienna.reader.loopLocalChapters";
 const SINGLE_FIT_STORAGE_KEY = "mienna.reader.singleFit";
 const BRIGHTNESS_STORAGE_KEY = "mienna.reader.brightness";
 const WARMTH_STORAGE_KEY = "mienna.reader.warmth";
@@ -287,9 +285,6 @@ export function ReaderView({
     loadBoolPref(SKIP_READ_STORAGE_KEY, true),
   );
   const [episodesUnreadOnly, setEpisodesUnreadOnly] = useState(false);
-  const [loopLocalChapters, setLoopLocalChapters] = useState<boolean>(() =>
-    loadBoolPref(LOOP_LOCAL_CHAPTERS_KEY, true),
-  );
 
   const [currentPage, setCurrentPage] = useState<number>(initialPage ?? 0);
   const [singleFit, setSingleFit] = useState<SingleFitMode>(loadSingleFit);
@@ -417,7 +412,6 @@ export function ReaderView({
   const activeSinceRef = useRef<number | null>(null);
   const pendingDurationMsRef = useRef<number>(0);
   const { shortcuts } = useShortcuts();
-  const [mousePrefs] = useMouseGesturePrefs();
 
   const pauseDurationClock = useCallback(() => {
     if (activeSinceRef.current !== null) {
@@ -469,21 +463,6 @@ export function ReaderView({
       window.removeEventListener("focus", onFocus);
     };
   }, [pauseDurationClock, resumeDurationClock]);
-
-  useEffect(() => {
-    const onReaderPrefsChanged = () => {
-      setLoopLocalChapters(loadBoolPref(LOOP_LOCAL_CHAPTERS_KEY, true));
-    };
-    window.addEventListener("mienna:reader-prefs-changed", onReaderPrefsChanged);
-    window.addEventListener("storage", onReaderPrefsChanged);
-    return () => {
-      window.removeEventListener(
-        "mienna:reader-prefs-changed",
-        onReaderPrefsChanged,
-      );
-      window.removeEventListener("storage", onReaderPrefsChanged);
-    };
-  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -888,21 +867,21 @@ export function ReaderView({
   // 用于后台预加载的目标下一篇 / 上一篇（含合集首尾循环）
   const prefetchNextEpisode = useMemo(() => {
     if (nextEpisode) return nextEpisode;
-    if (loopLocalChapters && navigableChapters.length > 1) {
+    if (navigableChapters.length > 1) {
       const first = navigableChapters[0];
       if (first && first.id !== chapterId) return first;
     }
     return null;
-  }, [nextEpisode, loopLocalChapters, navigableChapters, chapterId]);
+  }, [nextEpisode, navigableChapters, chapterId]);
 
   const prefetchPrevEpisode = useMemo(() => {
     if (prevEpisode) return prevEpisode;
-    if (loopLocalChapters && navigableChapters.length > 1) {
+    if (navigableChapters.length > 1) {
       const last = navigableChapters[navigableChapters.length - 1];
       if (last && last.id !== chapterId) return last;
     }
     return null;
-  }, [prevEpisode, loopLocalChapters, navigableChapters, chapterId]);
+  }, [prevEpisode, navigableChapters, chapterId]);
 
   // 对齐手机端 #167：多篇合集从未全读完跃迁至全部读完时，底部短暂提示一次
   const prevAllReadRef = useRef<{ workId: number; allRead: boolean } | null>(
@@ -1408,8 +1387,8 @@ export function ReaderView({
         handleSwitchEpisode(nextEpisode, fromBoundary ? "forward" : "direct", resumePage);
         return;
       }
-      // 对齐 Mihon #137：本地多篇合集且开启「合集内循环」时，最后一篇向后自动回环至首篇（遵循跳过已读）
-      if (loopLocalChapters && navigableChapters.length > 1) {
+      // 对齐 Mihon #137：本地多篇合集最后一篇向后默认回环至首篇（遵循跳过已读）
+      if (navigableChapters.length > 1) {
         const first = navigableChapters[0];
         if (first && first.id !== chapterId) {
           const resumePage = resolveResumePageIndex(first);
@@ -1434,7 +1413,6 @@ export function ReaderView({
     },
     [
       nextEpisode,
-      loopLocalChapters,
       navigableChapters,
       workChapters.length,
       skipRead,
@@ -1466,7 +1444,7 @@ export function ReaderView({
         handleSwitchEpisode(prevEpisode, "direct", resumePage);
         return;
       }
-      if (loopLocalChapters && navigableChapters.length > 1) {
+      if (navigableChapters.length > 1) {
         const last = navigableChapters[navigableChapters.length - 1];
         if (last && last.id !== chapterId) {
           const resumePage = resolveResumePageIndex(last);
@@ -1485,7 +1463,6 @@ export function ReaderView({
     },
     [
       prevEpisode,
-      loopLocalChapters,
       navigableChapters,
       skipRead,
       chapterId,
@@ -2293,13 +2270,13 @@ export function ReaderView({
           wheelUsed: false,
           lastTriggerAt: rightHoldRef.current.lastTriggerAt,
         };
-      } else if (e.button === 1 && mousePrefs.middleClickEpisodes) {
+      } else if (e.button === 1) {
         // 阻止浏览器默认中键自动滚屏图标
         const target = e.target as HTMLElement | null;
         if (!target?.closest("input, textarea, select")) {
           e.preventDefault();
         }
-      } else if ((e.button === 3 || e.button === 4) && mousePrefs.sideButtonsNav) {
+      } else if (e.button === 3 || e.button === 4) {
         e.preventDefault();
       }
     };
@@ -2318,19 +2295,13 @@ export function ReaderView({
         dragRef.current.active = false;
         dragRef.current.moved = false;
         setIsDragging(false);
-      } else if (
-        e.button === 1 &&
-        mousePrefs.middleClickEpisodes &&
-        !listPickerOpen &&
-        !contextMenu
-      ) {
+      } else if (e.button === 1 && !listPickerOpen && !contextMenu) {
         const target = e.target as HTMLElement | null;
         if (!target?.closest("button, input, textarea, select, a")) {
           e.preventDefault();
           handleToggleEpisodesOrHud();
         }
       } else if (
-        mousePrefs.sideButtonsNav &&
         !listPickerOpen &&
         !contextMenu &&
         !overviewOpen &&
@@ -2348,10 +2319,7 @@ export function ReaderView({
     };
 
     const onAuxClick = (e: MouseEvent) => {
-      if (
-        (e.button === 1 && mousePrefs.middleClickEpisodes) ||
-        ((e.button === 3 || e.button === 4) && mousePrefs.sideButtonsNav)
-      ) {
+      if (e.button === 1 || e.button === 3 || e.button === 4) {
         e.preventDefault();
       }
     };
@@ -2365,7 +2333,6 @@ export function ReaderView({
       window.removeEventListener("auxclick", onAuxClick, true);
     };
   }, [
-    mousePrefs,
     listPickerOpen,
     contextMenu,
     overviewOpen,
@@ -2380,10 +2347,7 @@ export function ReaderView({
     if (listPickerOpen) return;
 
     // 1. 按住右键 + 滚轮上/下 = 普通随机 / 珍藏随机（复刻手机端双向随机手势）
-    if (
-      mousePrefs.rightWheelRandom &&
-      (rightHoldRef.current.down || (e.buttons & 2) !== 0)
-    ) {
+    if (rightHoldRef.current.down || (e.buttons & 2) !== 0) {
       e.preventDefault();
       e.stopPropagation();
       rightHoldRef.current.wheelUsed = true;

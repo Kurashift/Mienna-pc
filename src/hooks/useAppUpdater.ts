@@ -22,7 +22,6 @@ export interface AppUpdaterController {
   skipThisSession: () => void;
   ignoreVersion: (version: string) => Promise<void>;
   clearIgnored: () => Promise<void>;
-  setAutoCheck: (enabled: boolean) => Promise<void>;
 }
 
 export function useAppUpdater(backendReady: boolean): AppUpdaterController {
@@ -49,7 +48,7 @@ export function useAppUpdater(backendReady: boolean): AppUpdaterController {
     }
   }, []);
 
-  // 后端就绪后读取初始更新状态，并在开启自动检查时延后静默检测（不拖慢首屏）
+  // 后端就绪后读取初始更新状态，并延后静默检测（不拖慢首屏）
   useEffect(() => {
     if (!backendReady) return;
     let cancelled = false;
@@ -59,7 +58,7 @@ export function useAppUpdater(backendReady: boolean): AppUpdaterController {
       .then((initial) => {
         if (cancelled) return;
         setSnapshot(initial);
-        if (initial.auto_check && !autoCheckedRef.current) {
+        if (!autoCheckedRef.current) {
           autoCheckedRef.current = true;
           timerId = window.setTimeout(() => {
             if (!cancelled) {
@@ -148,16 +147,6 @@ export function useAppUpdater(backendReady: boolean): AppUpdaterController {
     }
   }, []);
 
-  const setAutoCheck = useCallback(async (enabled: boolean) => {
-    setError(null);
-    try {
-      const next = await updateUpdaterPrefs({ auto_check: enabled });
-      setSnapshot(next);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
-
   const hasUnignoredUpdate = Boolean(
     snapshot?.update_available && !snapshot.is_ignored,
   );
@@ -181,6 +170,5 @@ export function useAppUpdater(backendReady: boolean): AppUpdaterController {
     skipThisSession,
     ignoreVersion,
     clearIgnored,
-    setAutoCheck,
   };
 }

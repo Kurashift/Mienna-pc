@@ -39,7 +39,10 @@ import {
   saveCloseBehavior,
   useShortcuts,
 } from "./shortcuts";
-import type { HealthState } from "./components/BackendStatusPanel";
+type HealthState =
+  | { status: "loading" }
+  | { status: "ok" }
+  | { status: "error" };
 import { HistoryView } from "./components/HistoryView";
 import { ImportModal } from "./components/ImportModal";
 import {
@@ -506,14 +509,13 @@ export function App() {
   const checkHealth = useCallback(async (signal?: AbortSignal) => {
     setHealth({ status: "loading" });
     try {
-      const result = await fetchHealth(signal);
+      await fetchHealth(signal);
       if (!signal?.aborted) {
-        setHealth({ status: "ok", result });
+        setHealth({ status: "ok" });
       }
-    } catch (err) {
+    } catch {
       if (signal?.aborted) return;
-      const message = err instanceof Error ? err.message : String(err);
-      setHealth({ status: "error", message });
+      setHealth({ status: "error" });
     }
   }, []);
 
@@ -1146,10 +1148,8 @@ export function App() {
         ) : (
           <SettingsView
             roots={roots}
-            health={health}
             updater={updater}
             appearance={appearance}
-            onRefreshHealth={() => void checkHealth()}
             onRootsChanged={() => {
               void loadRoots();
               bumpRefresh();

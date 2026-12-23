@@ -308,56 +308,27 @@ export function AboutPanel({ updater, onNotify }: AboutPanelProps) {
           </div>
         )}
 
-        {/* 静默偏好行 */}
-        <div className="flex flex-col gap-4">
+        {/* 已忽略版本恢复提醒 */}
+        {snapshot?.ignored_version && !updateAvailable && (
           <div className="flex items-center justify-between gap-4">
-            <span className="text-xs text-on-surface-variant">
-              启动时自动检查更新
+            <span className="text-xs text-on-surface-variant/75">
+              已忽略版本{" "}
+              <span className="font-mono tabular-nums">
+                {snapshot.ignored_version}
+              </span>
             </span>
             <button
               type="button"
-              role="switch"
-              aria-checked={snapshot?.auto_check ?? true}
-              onClick={() =>
-                void updater.setAutoCheck(!(snapshot?.auto_check ?? true))
-              }
-              className={`relative h-5 w-9 cursor-pointer rounded-full transition-colors ${
-                (snapshot?.auto_check ?? true)
-                  ? "bg-primary"
-                  : "bg-surface-container-highest"
-              }`}
+              onClick={() => {
+                void updater.clearIgnored();
+                onNotify("已恢复更新提醒");
+              }}
+              className="cursor-pointer text-xs text-on-surface-variant transition-colors hover:text-on-surface"
             >
-              <span
-                className={`absolute top-0.5 left-0.5 h-4 w-4 rounded-full transition-transform ${
-                  (snapshot?.auto_check ?? true)
-                    ? "translate-x-4 bg-on-primary"
-                    : "translate-x-0 bg-on-surface-variant"
-                }`}
-              />
+              取消忽略
             </button>
           </div>
-
-          {snapshot?.ignored_version && !updateAvailable && (
-            <div className="flex items-center justify-between gap-4">
-              <span className="text-xs text-on-surface-variant/75">
-                已忽略版本{" "}
-                <span className="font-mono tabular-nums">
-                  {snapshot.ignored_version}
-                </span>
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  void updater.clearIgnored();
-                  onNotify("已恢复更新提醒");
-                }}
-                className="cursor-pointer text-xs text-on-surface-variant transition-colors hover:text-on-surface"
-              >
-                取消忽略
-              </button>
-            </div>
-          )}
-        </div>
+        )}
       </section>
 
       <div className="h-px bg-outline-variant/35" />
