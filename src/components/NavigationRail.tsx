@@ -1,5 +1,6 @@
 import type { ComponentType } from "react";
 import {
+  Cloud,
   History,
   Laptop,
   List,
@@ -17,6 +18,11 @@ import { LocalFolderIcon } from "./MihonIcons";
 export type NavTab = "library" | "lists" | "history" | "settings";
 export type LibraryRailActionMode = "default" | "locate" | "resume";
 
+export interface SyncIndicatorState {
+  status: "off" | "active" | "syncing" | "pending" | "error";
+  label: string;
+}
+
 interface NavigationRailProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
@@ -28,6 +34,8 @@ interface NavigationRailProps {
   phoneConfigured: boolean;
   phoneDeviceName: string;
   onToggleSourceMode: () => void;
+  syncIndicator: SyncIndicatorState;
+  onOpenSyncSettings: () => void;
   hasUpdate?: boolean;
 }
 
@@ -53,6 +61,8 @@ export function NavigationRail({
   phoneConfigured,
   phoneDeviceName,
   onToggleSourceMode,
+  syncIndicator,
+  onOpenSyncSettings,
   hasUpdate = false,
 }: NavigationRailProps) {
   return (
@@ -182,6 +192,40 @@ export function NavigationRail({
               <Laptop className="h-4 w-4" />
             )}
             <span>{sourceMode === "remote" ? "手机库" : "本机库"}</span>
+          </button>
+        )}
+
+        {syncIndicator.status !== "off" && (
+          <button
+            type="button"
+            onClick={onOpenSyncSettings}
+            title={syncIndicator.label}
+            aria-label={syncIndicator.label}
+            className={`relative flex h-10 w-10 cursor-pointer items-center justify-center rounded-full transition-colors ${
+              syncIndicator.status === "syncing"
+                ? "bg-primary-container/50 text-primary hover:bg-primary-container/75"
+                : syncIndicator.status === "error"
+                  ? "text-error hover:bg-surface-container-high"
+                  : "text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+            }`}
+          >
+            <Cloud
+              className={`h-[18px] w-[18px] ${
+                syncIndicator.status === "syncing" ? "animate-pulse" : ""
+              }`}
+            />
+            {syncIndicator.status === "syncing" ? (
+              <span className="absolute top-2 right-2 flex h-2 w-2 items-center justify-center">
+                <span className="absolute h-2.5 w-2.5 animate-ping rounded-full bg-primary/70" />
+                <span className="relative h-1.5 w-1.5 rounded-full bg-primary" />
+              </span>
+            ) : syncIndicator.status === "error" ? (
+              <span className="absolute top-2 right-2 h-2 w-2 rounded-full bg-error" />
+            ) : syncIndicator.status === "pending" ? (
+              <span className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-secondary" />
+            ) : (
+              <span className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-tertiary" />
+            )}
           </button>
         )}
 

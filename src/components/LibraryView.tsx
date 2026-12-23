@@ -12,11 +12,11 @@ import {
   ChevronRight,
   Circle,
   Clock,
-  Cloud,
   Edit3,
   Flag,
   FolderOpen,
   FolderPlus,
+  FolderSync,
   Hash,
   Heart,
   History,
@@ -25,7 +25,6 @@ import {
   ListPlus,
   Play,
   Plus,
-  RefreshCw,
   Rows3,
   Search,
   Tag,
@@ -116,11 +115,6 @@ export interface ShelfFilterState {
   sortDir: SortDirection;
 }
 
-export interface SyncIndicatorState {
-  status: "off" | "active" | "syncing" | "pending" | "error";
-  label: string;
-}
-
 interface LibraryViewProps {
   roots: LibraryRootItem[];
   scanning: boolean;
@@ -128,8 +122,6 @@ interface LibraryViewProps {
   onChangeFilter: (
     updater: (prev: ShelfFilterState) => ShelfFilterState,
   ) => void;
-  syncIndicator: SyncIndicatorState;
-  onOpenSyncSettings: () => void;
   onScanAll: () => void;
   onOpenAddRoot: () => void;
   onOpenWork: (workId: number, markFilter?: MarkFilterMode) => void;
@@ -224,8 +216,6 @@ export function LibraryView({
   scanning,
   filter,
   onChangeFilter,
-  syncIndicator,
-  onOpenSyncSettings,
   onScanAll,
   onOpenAddRoot,
   onOpenWork,
@@ -1529,43 +1519,56 @@ export function LibraryView({
             )}
           </div>
 
-          {/* 右侧：双随机 + 单图标视图下拉 + 刷新 + 同步 */}
+          {/* 右侧：随机分组胶囊 | 视图布局下拉 + 扫描本地藏库 */}
           <div className="flex shrink-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => onRandomPick(currentFilteredRandomScope())}
-              title={`按当前筛选随机打开 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
-              className="flex h-8 cursor-pointer items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90"
-            >
-              <DiceIcon className="h-4 w-4" />
-              随机
-            </button>
+            {/* 合并的随机 Split Pill（左：按当前筛选随机 | 右：珍藏随机） */}
+            <div className="flex h-8 items-center rounded-full bg-primary text-on-primary">
+              <button
+                type="button"
+                onClick={() => onRandomPick(currentFilteredRandomScope())}
+                title={`按当前筛选随机打开 (${formatShortcutLabel(shortcuts.randomFiltered)})`}
+                className="flex h-full cursor-pointer items-center gap-1.5 rounded-l-full pr-2.5 pl-3.5 text-xs font-medium transition-colors hover:bg-on-primary/10"
+              >
+                <DiceIcon className="h-4 w-4" />
+                <span>随机</span>
+              </button>
+              <div className="h-3.5 w-px bg-on-primary/25" />
+              <button
+                type="button"
+                onClick={() => onRandomPick(currentGoodDoujinRandomScope())}
+                title={`从「珍藏」随机打开 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
+                aria-label="从珍藏随机打开"
+                className="flex h-full cursor-pointer items-center justify-center rounded-r-full pr-3 pl-2.5 transition-colors hover:bg-on-primary/10"
+              >
+                <DiceHeartIcon className="h-[17px] w-[17px]" />
+              </button>
+            </div>
 
-            <button
-              type="button"
-              onClick={() => onRandomPick(currentGoodDoujinRandomScope())}
-              title={`珍藏随机池 (${formatShortcutLabel(shortcuts.randomGoodDoujin)})`}
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-good-doujin transition-colors hover:bg-surface-container-highest"
-            >
-              <DiceHeartIcon className="h-[18px] w-[18px]" />
-            </button>
+            <div className="mx-0.5 h-4 w-px bg-outline-variant/50" />
 
-            {/* 单个视图模式下拉按钮（收起三连图标） */}
+            {/* 视图布局下拉胶囊（带下拉箭头提示菜单） */}
             <div ref={viewMenuRef} className="relative">
               <button
                 type="button"
                 onClick={() =>
                   setOpenMenu((m) => (m === "view" ? null : "view"))
                 }
-                title="切换视图布局"
+                title={`视图布局：${
+                  displayMode === "compact"
+                    ? "紧凑网格"
+                    : displayMode === "comfortable"
+                      ? "舒适网格"
+                      : "列表模式"
+                }（点击切换）`}
                 aria-label="切换视图布局"
-                className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors ${
+                className={`flex h-8 cursor-pointer items-center gap-1 rounded-full px-2.5 transition-colors ${
                   openMenu === "view"
                     ? "bg-secondary-container text-on-secondary-container"
                     : "bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
                 }`}
               >
                 <ActiveViewIcon className="h-3.5 w-3.5" />
+                <ChevronDown className="h-3 w-3 opacity-70" />
               </button>
               {openMenu === "view" && (
                 <div className="absolute top-10 right-0 z-40 w-max min-w-[126px] overflow-hidden rounded-2xl border border-outline-variant/60 bg-surface-container-high py-1 shadow-xl">
@@ -1611,53 +1614,22 @@ export function LibraryView({
               type="button"
               onClick={onScanAll}
               disabled={scanning}
-              title="刷新藏库"
-              aria-label="刷新藏库"
-              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface disabled:opacity-50"
+              title={
+                scanning
+                  ? "正在扫描本地藏库…"
+                  : "扫描本地藏库（检查新增或变动文件）"
+              }
+              aria-label="扫描本地藏库"
+              className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors disabled:opacity-70 ${
+                scanning
+                  ? "bg-primary-container/60 text-primary"
+                  : "bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+              }`}
             >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${scanning ? "animate-spin" : ""}`}
+              <FolderSync
+                className={`h-3.5 w-3.5 ${scanning ? "animate-pulse" : ""}`}
               />
             </button>
-
-            {syncIndicator.status !== "off" && (
-              <button
-                type="button"
-                onClick={onOpenSyncSettings}
-                title={syncIndicator.label}
-                aria-label={syncIndicator.label}
-                className="relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
-              >
-                {syncIndicator.status === "syncing" ? (
-                  <>
-                    <span className="absolute inset-0 animate-ping rounded-full bg-primary/25" />
-                    <RefreshCw className="relative h-3.5 w-3.5 animate-spin text-primary" />
-                  </>
-                ) : syncIndicator.status === "error" ? (
-                  <>
-                    <Cloud className="h-3.5 w-3.5 text-error" />
-                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
-                      <span className="relative h-1.5 w-1.5 rounded-full bg-error" />
-                    </span>
-                  </>
-                ) : syncIndicator.status === "pending" ? (
-                  <>
-                    <Cloud className="h-3.5 w-3.5 text-on-surface-variant" />
-                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
-                      <span className="relative h-1.5 w-1.5 rounded-full bg-secondary" />
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Cloud className="h-3.5 w-3.5 text-on-surface-variant" />
-                    <span className="absolute top-1 right-1 flex h-2 w-2 items-center justify-center">
-                      <span className="absolute h-2.5 w-2.5 animate-ping rounded-full bg-tertiary/65" />
-                      <span className="relative h-1.5 w-1.5 rounded-full bg-tertiary" />
-                    </span>
-                  </>
-                )}
-              </button>
-            )}
           </div>
         </div>
 
