@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { backdropCloseProps } from "../utils/backdropClose";
 import {
   AlertTriangle,
@@ -55,6 +55,53 @@ import {
 } from "../api/client";
 
 type SyncTab = "cloud" | "lan";
+
+interface LanSyncCache {
+  status: LanStatusResponse | null;
+  clients: SyncClientItem[];
+  relay: RelayConfig | null;
+  relayStatus: SyncStatusSnapshot | null;
+  activeTab: SyncTab | null;
+}
+
+const lanSyncCache: LanSyncCache = {
+  status: null,
+  clients: [],
+  relay: null,
+  relayStatus: null,
+  activeTab: null,
+};
+
+function resolveDefaultSyncTab(
+  lanEnabled: boolean,
+  relayMode: RelayMode | undefined,
+): SyncTab {
+  const lanHasActivity = lanEnabled || Boolean(loadPhonePeerConfig().baseUrl);
+  if (relayMode === "cloud" && !lanHasActivity) {
+    return "cloud";
+  }
+  return "lan";
+}
+
+/** 供 App 顶层轮询预热缓存，避免冷启动首次点进「多端同步」时先闪局域网再跳云同步 */
+export function primeLanSyncSnapshot(snapshot: {
+  lan?: LanStatusResponse | null;
+  relayStatus?: SyncStatusSnapshot | null;
+}) {
+  if (snapshot.lan) {
+    lanSyncCache.status = snapshot.lan;
+  }
+  if (snapshot.relayStatus) {
+    lanSyncCache.relayStatus = snapshot.relayStatus;
+  }
+  if (lanSyncCache.status && (lanSyncCache.relay || lanSyncCache.relayStatus)) {
+    const mode = lanSyncCache.relay?.mode ?? lanSyncCache.relayStatus?.mode;
+    lanSyncCache.activeTab = resolveDefaultSyncTab(
+      lanSyncCache.status.enabled,
+      mode,
+    );
+  }
+}
 
 interface LanSyncPanelProps {
   onBack?: () => void;
@@ -125,13 +172,21 @@ function formatSizeCompact(bytes: number): string {
 }
 
 export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
-  const [activeTab, setActiveTab] = useState<SyncTab>("lan");
-  const [tabInitialized, setTabInitialized] = useState(false);
+  const initialTab = lanSyncCache.activeTab;
+  const [activeTab, setActiveTab] = useState<SyncTab>(initialTab ?? "lan");
+  const [tabReady, setTabReady] = useState<boolean>(initialTab !== null);
+  const tabInitializedRef = useRef<boolean>(initialTab !== null);
 
-  const [status, setStatus] = useState<LanStatusResponse | null>(null);
-  const [clients, setClients] = useState<SyncClientItem[]>([]);
-  const [portDraft, setPortDraft] = useState("14280");
-  const [nameDraft, setNameDraft] = useState("");
+  const [status, setStatus] = useState<LanStatusResponse | null>(
+    lanSyncCache.status,
+  );
+  const [clients, setClients] = useState<SyncClientItem[]>(lanSyncCache.clients);
+  const [portDraft, setPortDraft] = useState(
+    lanSyncCache.status ? String(lanSyncCache.status.port) : "14280",
+  );
+  const [nameDraft, setNameDraft] = useState(
+    lanSyncCache.status?.device_name ?? "",
+  );
   const [showToken, setShowToken] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -160,17 +215,29 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
   const [phoneError, setPhoneError] = useState<string | null>(null);
 
   // 云同步与高级备用中转状态
-  const [relay, setRelay] = useState<RelayConfig | null>(null);
-  const [relayStatus, setRelayStatus] = useState<SyncStatusSnapshot | null>(null);
-  const [cloudUrl, setCloudUrl] = useState("");
-  const [cloudPassphrase, setCloudPassphrase] = useState("");
+  const [relay, setRelay] = useState<RelayConfig | null>(lanSyncCache.relay);
+  const [relayStatus, setRelayStatus] = useState<SyncStatusSnapshot | null>(
+    lanSyncCache.relayStatus,
+  );
+  const [cloudUrl, setCloudUrl] = useState(lanSyncCache.relay?.cloud_url ?? "");
+  const [cloudPassphrase, setCloudPassphrase] = useState(
+    lanSyncCache.relay?.cloud_passphrase ?? "",
+  );
   const [advancedRelayMode, setAdvancedRelayMode] = useState<
     "folder" | "webdav"
-  >("folder");
-  const [relayFolder, setRelayFolder] = useState("");
-  const [relayDavUrl, setRelayDavUrl] = useState("");
-  const [relayDavUser, setRelayDavUser] = useState("");
-  const [relayDavPass, setRelayDavPass] = useState("");
+  >(lanSyncCache.relay?.mode === "webdav" ? "webdav" : "folder");
+  const [relayFolder, setRelayFolder] = useState(
+    lanSyncCache.relay?.folder_path ?? "",
+  );
+  const [relayDavUrl, setRelayDavUrl] = useState(
+    lanSyncCache.relay?.webdav_url ?? "",
+  );
+  const [relayDavUser, setRelayDavUser] = useState(
+    lanSyncCache.relay?.webdav_username ?? "",
+  );
+  const [relayDavPass, setRelayDavPass] = useState(
+    lanSyncCache.relay?.webdav_password ?? "",
+  );
   const [relayBusy, setRelayBusy] = useState(false);
   const [bgRelaySyncing, setBgRelaySyncing] = useState(() =>
     isRelaySyncRunning(),
@@ -196,6 +263,13 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
         fetchRelayConfig(),
         fetchRelayStatus().catch(() => null),
       ]);
+      const nextDefaultTab = resolveDefaultSyncTab(lan.enabled, relayCfg.mode);
+      lanSyncCache.status = lan;
+      lanSyncCache.clients = syncList;
+      lanSyncCache.relay = relayCfg;
+      lanSyncCache.relayStatus = st;
+      lanSyncCache.activeTab = nextDefaultTab;
+
       setStatus(lan);
       setPortDraft(String(lan.port));
       setNameDraft(lan.device_name);
@@ -213,17 +287,19 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
       } else if (relayCfg.mode === "folder") {
         setAdvancedRelayMode("folder");
       }
-      if (!tabInitialized) {
-        const lanHasActivity = lan.enabled || Boolean(loadPhonePeerConfig().baseUrl);
-        if (relayCfg.mode === "cloud" && !lanHasActivity) {
-          setActiveTab("cloud");
-        }
-        setTabInitialized(true);
+      if (!tabInitializedRef.current) {
+        tabInitializedRef.current = true;
+        setActiveTab(nextDefaultTab);
+        setTabReady(true);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+      if (!tabInitializedRef.current) {
+        tabInitializedRef.current = true;
+        setTabReady(true);
+      }
     }
-  }, [tabInitialized]);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -237,8 +313,20 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
         fetchRelayConfig().catch(() => null),
         fetchRelayStatus().catch(() => null),
       ]).then(([cfg, st]) => {
-        if (cfg) setRelay(cfg);
-        if (st) setRelayStatus(st);
+        if (cfg) {
+          lanSyncCache.relay = cfg;
+          setRelay(cfg);
+          if (lanSyncCache.status) {
+            lanSyncCache.activeTab = resolveDefaultSyncTab(
+              lanSyncCache.status.enabled,
+              cfg.mode,
+            );
+          }
+        }
+        if (st) {
+          lanSyncCache.relayStatus = st;
+          setRelayStatus(st);
+        }
       });
     });
   }, []);
@@ -276,7 +364,8 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
   };
 
   const isPhoneLinked = Boolean(phoneUrl.trim() && phoneToken.trim());
-  const cloudEnabled = relay?.mode === "cloud";
+  const relayMode = relay?.mode ?? relayStatus?.mode;
+  const cloudEnabled = relayMode === "cloud";
   const cloudConfigured =
     cloudUrl.trim().length > 0 && cloudPassphrase.trim().length >= 4;
   const cloudShareUri = cloudConfigured
@@ -304,10 +393,17 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
     setErrorMsg(null);
     try {
       const next = await updateLanSettings(payload);
+      const nextClients = await fetchSyncClients();
+      lanSyncCache.status = next;
+      lanSyncCache.clients = nextClients;
+      lanSyncCache.activeTab = resolveDefaultSyncTab(
+        next.enabled,
+        lanSyncCache.relay?.mode ?? lanSyncCache.relayStatus?.mode,
+      );
       setStatus(next);
       setPortDraft(String(next.port));
       setNameDraft(next.device_name);
-      setClients(await fetchSyncClients());
+      setClients(nextClients);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
@@ -384,7 +480,15 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
       });
       const rep = await runRelaySync();
       setRelayReport(rep);
-      setRelay(await fetchRelayConfig());
+      const nextRelay = await fetchRelayConfig();
+      lanSyncCache.relay = nextRelay;
+      if (lanSyncCache.status) {
+        lanSyncCache.activeTab = resolveDefaultSyncTab(
+          lanSyncCache.status.enabled,
+          nextRelay.mode,
+        );
+      }
+      setRelay(nextRelay);
       onSynced?.();
     } catch (err) {
       setRelayError(err instanceof Error ? err.message : String(err));
@@ -397,7 +501,15 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
     setRelayBusy(true);
     setRelayError(null);
     try {
-      setRelay(await updateRelayConfig({ mode: "off" }));
+      const nextRelay = await updateRelayConfig({ mode: "off" });
+      lanSyncCache.relay = nextRelay;
+      if (lanSyncCache.status) {
+        lanSyncCache.activeTab = resolveDefaultSyncTab(
+          lanSyncCache.status.enabled,
+          nextRelay.mode,
+        );
+      }
+      setRelay(nextRelay);
     } catch (err) {
       setRelayError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -419,7 +531,15 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
       });
       const rep = await runRelaySync();
       setRelayReport(rep);
-      setRelay(await fetchRelayConfig());
+      const nextRelay = await fetchRelayConfig();
+      lanSyncCache.relay = nextRelay;
+      if (lanSyncCache.status) {
+        lanSyncCache.activeTab = resolveDefaultSyncTab(
+          lanSyncCache.status.enabled,
+          nextRelay.mode,
+        );
+      }
+      setRelay(nextRelay);
       onSynced?.();
     } catch (err) {
       setRelayError(err instanceof Error ? err.message : String(err));
@@ -472,6 +592,7 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
       </div>
 
       {/* 顶部双栏分段切换：局域网 | 云同步 */}
+      {tabReady && (
       <div className="grid grid-cols-2 gap-1 rounded-2xl bg-surface-container-high p-1">
         <button
           type="button"
@@ -504,9 +625,10 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
           )}
         </button>
       </div>
+      )}
 
       {/* Tab 1 · 云同步 */}
-      {activeTab === "cloud" && (
+      {tabReady && activeTab === "cloud" && (
         <div className="flex flex-col gap-4">
           {/* 动态运行状态卡 */}
           <section className="rounded-2xl bg-surface-container-low px-5 py-4">
@@ -696,7 +818,7 @@ export function LanSyncPanel({ onBack, onSynced }: LanSyncPanelProps) {
       )}
 
       {/* Tab 2 · 局域网 */}
-      {activeTab === "lan" && (
+      {tabReady && activeTab === "lan" && (
         <div className="flex flex-col gap-4">
           {/* 卡片 1：共享本机书库 */}
           <section className="flex flex-col gap-4 rounded-2xl bg-surface-container-low p-5">

@@ -18,6 +18,7 @@ import {
   fetchCollections,
   fetchDuplicates,
   fetchOpJournal,
+  getLibrarySourceMode,
   importTranslationsText,
   mergeDuplicates,
   openTextFileWithDialog,
@@ -25,6 +26,7 @@ import {
   saveTextWithDialog,
   type CollectionItem,
   type DuplicateGroup,
+  type LibrarySourceMode,
   type OpJournalEntry,
   type TranslationImportReport,
 } from "../api/client";
@@ -46,6 +48,31 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+const toolsCache: {
+  sourceMode: LibrarySourceMode;
+  duplicates: DuplicateGroup[] | null;
+  keepSelection: Record<string, number>;
+  collections: CollectionItem[] | null;
+  journal: OpJournalEntry[] | null;
+} = {
+  sourceMode: getLibrarySourceMode(),
+  duplicates: null,
+  keepSelection: {},
+  collections: null,
+  journal: null,
+};
+
+function ensureToolsCacheMode() {
+  const mode = getLibrarySourceMode();
+  if (toolsCache.sourceMode !== mode) {
+    toolsCache.sourceMode = mode;
+    toolsCache.duplicates = null;
+    toolsCache.keepSelection = {};
+    toolsCache.collections = null;
+    toolsCache.journal = null;
+  }
+}
+
 export function LibraryToolsView({
   onOpenImport,
   onDataChanged,
@@ -54,6 +81,7 @@ export function LibraryToolsView({
   allowedTabs,
   embedded = false,
 }: LibraryToolsViewProps) {
+  ensureToolsCacheMode();
   const visibleTabs = allowedTabs ?? [
     "translations",
     "duplicates",
@@ -77,24 +105,37 @@ export function LibraryToolsView({
   const [transDragActive, setTransDragActive] = useState(false);
 
   // 重复项状态
-  const [duplicates, setDuplicates] = useState<DuplicateGroup[]>([]);
-  const [keepSelection, setKeepSelection] = useState<Record<string, number>>({});
+  const [duplicates, setDuplicates] = useState<DuplicateGroup[]>(
+    () => toolsCache.duplicates ?? [],
+  );
+  const [keepSelection, setKeepSelection] = useState<Record<string, number>>(
+    () => toolsCache.keepSelection,
+  );
   const [dupLoading, setDupLoading] = useState(false);
 
   // 合集与日志
-  const [collections, setCollections] = useState<CollectionItem[]>([]);
+  const [collections, setCollections] = useState<CollectionItem[]>(
+    () => toolsCache.collections ?? [],
+  );
   const [newColName, setNewColName] = useState("");
-  const [journal, setJournal] = useState<OpJournalEntry[]>([]);
+  const [journal, setJournal] = useState<OpJournalEntry[]>(
+    () => toolsCache.journal ?? [],
+  );
 
   const loadDuplicates = useCallback(async () => {
-    setDupLoading(true);
+    ensureToolsCacheMode();
+    if (!toolsCache.duplicates) {
+      setDupLoading(true);
+    }
     try {
       const groups = await fetchDuplicates();
-      setDuplicates(groups);
       const defaults: Record<string, number> = {};
       for (const g of groups) {
         defaults[g.group_key] = g.items[0]?.chapter.id ?? 0;
       }
+      toolsCache.duplicates = groups;
+      toolsCache.keepSelection = defaults;
+      setDuplicates(groups);
       setKeepSelection(defaults);
     } finally {
       setDupLoading(false);
@@ -102,12 +143,16 @@ export function LibraryToolsView({
   }, []);
 
   const loadCollections = useCallback(async () => {
+    ensureToolsCacheMode();
     const list = await fetchCollections();
+    toolsCache.collections = list;
     setCollections(list);
   }, []);
 
   const loadJournal = useCallback(async () => {
+    ensureToolsCacheMode();
     const rows = await fetchOpJournal(60);
+    toolsCache.journal = rows;
     setJournal(rows);
   }, []);
 

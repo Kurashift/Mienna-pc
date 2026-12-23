@@ -27,12 +27,14 @@ import {
   deleteRoot,
   exportTachibkDownload,
   fetchSafetySnapshots,
+  getLibrarySourceMode,
   importTachibkFile,
   importTachibkFromPath,
   pickFolderDialog,
   restoreSafetySnapshot,
   triggerScan,
   type LibraryRootItem,
+  type LibrarySourceMode,
   type SafetySnapshotItem,
   type TachibkImportReport,
 } from "../api/client";
@@ -103,6 +105,29 @@ const SETTINGS_CATEGORIES: Array<{
   { id: "about", label: "关于", icon: Info },
 ];
 
+const safetySnapshotsCache: {
+  sourceMode: LibrarySourceMode;
+  items: SafetySnapshotItem[] | null;
+} = {
+  sourceMode: getLibrarySourceMode(),
+  items: null,
+};
+
+function readSafetySnapshotsCache(): SafetySnapshotItem[] {
+  const mode = getLibrarySourceMode();
+  if (safetySnapshotsCache.sourceMode !== mode) {
+    safetySnapshotsCache.sourceMode = mode;
+    safetySnapshotsCache.items = null;
+    return [];
+  }
+  return safetySnapshotsCache.items ?? [];
+}
+
+function writeSafetySnapshotsCache(items: SafetySnapshotItem[]) {
+  safetySnapshotsCache.sourceMode = getLibrarySourceMode();
+  safetySnapshotsCache.items = items;
+}
+
 export function SettingsView({
   roots,
   updater,
@@ -151,7 +176,7 @@ export function SettingsView({
     null,
   );
   const [safetySnapshots, setSafetySnapshots] = useState<SafetySnapshotItem[]>(
-    [],
+    readSafetySnapshotsCache,
   );
   const [restoringSnapshot, setRestoringSnapshot] = useState<string | null>(
     null,
@@ -159,8 +184,12 @@ export function SettingsView({
 
   useEffect(() => {
     if (category === "data" && dataSubPage === "backup") {
+      setSafetySnapshots(readSafetySnapshotsCache());
       void fetchSafetySnapshots()
-        .then((items) => setSafetySnapshots(items))
+        .then((items) => {
+          writeSafetySnapshotsCache(items);
+          setSafetySnapshots(items);
+        })
         .catch(() => {});
     }
   }, [category, dataSubPage]);

@@ -45,6 +45,7 @@ type HealthState =
   | { status: "error" };
 import { HistoryView } from "./components/HistoryView";
 import { ImportModal } from "./components/ImportModal";
+import { primeLanSyncSnapshot } from "./components/LanSyncPanel";
 import {
   LibraryView,
   type ShelfFilterState,
@@ -290,6 +291,7 @@ export function App() {
         fetchRelayStatus().catch(() => null),
         fetchLanStatus().catch(() => null),
       ]);
+      primeLanSyncSnapshot({ lan, relayStatus });
       const syncingNow = syncingClient || Boolean(relayStatus?.syncing);
       const relayConfigured = Boolean(
         relayStatus?.configured && relayStatus.mode !== "off",

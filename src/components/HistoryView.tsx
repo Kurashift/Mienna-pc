@@ -17,6 +17,7 @@ import {
   chapterCoverUrl,
   clearAllHistory,
   fetchUnifiedHistory,
+  getLibrarySourceMode,
   hideHistoryEntries,
   restoreChaptersSnapshot,
   setChapterFlag,
@@ -24,6 +25,7 @@ import {
   unhideHistoryEntries,
   updateChapterProgress,
   type HistoryGroupMode,
+  type LibrarySourceMode,
   type ReadingOverview,
   type UnifiedHistoryEntry,
 } from "../api/client";
@@ -95,6 +97,41 @@ function loadHistoryGroupMode(): HistoryGroupMode {
   }
 }
 
+interface HistoryCacheEntry {
+  items: UnifiedHistoryEntry[];
+  overview: ReadingOverview | null;
+}
+
+const historyCache: {
+  sourceMode: LibrarySourceMode;
+  byGroup: Partial<Record<HistoryGroupMode, HistoryCacheEntry>>;
+} = {
+  sourceMode: getLibrarySourceMode(),
+  byGroup: {},
+};
+
+function readHistoryCache(groupMode: HistoryGroupMode): HistoryCacheEntry | null {
+  const mode = getLibrarySourceMode();
+  if (historyCache.sourceMode !== mode) {
+    historyCache.sourceMode = mode;
+    historyCache.byGroup = {};
+    return null;
+  }
+  return historyCache.byGroup[groupMode] ?? null;
+}
+
+function writeHistoryCache(
+  groupMode: HistoryGroupMode,
+  entry: HistoryCacheEntry,
+) {
+  const mode = getLibrarySourceMode();
+  if (historyCache.sourceMode !== mode) {
+    historyCache.sourceMode = mode;
+    historyCache.byGroup = {};
+  }
+  historyCache.byGroup[groupMode] = entry;
+}
+
 export function HistoryView({
   onOpenReader,
   onOpenWork,
@@ -102,14 +139,19 @@ export function HistoryView({
   onShowUndo,
   refreshSignal,
 }: HistoryViewProps) {
-  const [items, setItems] = useState<UnifiedHistoryEntry[]>([]);
-  const [overview, setOverview] = useState<ReadingOverview | null>(null);
   const [groupMode, setGroupMode] = useState<HistoryGroupMode>(
     loadHistoryGroupMode,
   );
+  const initialCache = readHistoryCache(groupMode);
+  const [items, setItems] = useState<UnifiedHistoryEntry[]>(
+    initialCache?.items ?? [],
+  );
+  const [overview, setOverview] = useState<ReadingOverview | null>(
+    initialCache?.overview ?? null,
+  );
   const [queryText, setQueryText] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialCache);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [listPickerChapter, setListPickerChapter] = useState<{
     chapterId: number;
@@ -139,13 +181,26 @@ export function HistoryView({
   }, []);
 
   const load = useCallback(async () => {
-    setLoading(true);
+    const cached = !debouncedQuery ? readHistoryCache(groupMode) : null;
+    if (cached) {
+      setItems(cached.items);
+      setOverview(cached.overview);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
       const res = await fetchUnifiedHistory({
         q: debouncedQuery || undefined,
         limit: 200,
         groupBy: groupMode,
       });
+      if (!debouncedQuery) {
+        writeHistoryCache(groupMode, {
+          items: res.items,
+          overview: res.overview,
+        });
+      }
       setItems(res.items);
       setOverview(res.overview);
     } finally {

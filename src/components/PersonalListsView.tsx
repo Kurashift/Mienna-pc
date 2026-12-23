@@ -37,6 +37,7 @@ import {
   fetchPersonalLists,
   fetchReadReview,
   folderCoverUrl,
+  getLibrarySourceMode,
   movePersonalListItems,
   removePersonalListItems,
   reorderPersonalLists,
@@ -48,6 +49,7 @@ import {
   updatePersonalListItemNote,
   workCoverUrl,
   type ChapterItem,
+  type LibrarySourceMode,
   type PersonalListColorKey,
   type PersonalListEntry,
   type PersonalListIconKey,
@@ -250,6 +252,38 @@ function formatDateShort(ms: number | null): string {
   });
 }
 
+interface PersonalListsCache {
+  sourceMode: LibrarySourceMode;
+  lists: PersonalListSummary[] | null;
+  activeTab: ActiveTabMode | null;
+  listItemsByKey: Map<string, PersonalListEntry[]>;
+  chapterItemsByKey: Map<string, ChapterItem[]>;
+}
+
+const personalListsCache: PersonalListsCache = {
+  sourceMode: getLibrarySourceMode(),
+  lists: null,
+  activeTab: null,
+  listItemsByKey: new Map(),
+  chapterItemsByKey: new Map(),
+};
+
+function ensurePersonalListsCacheMode(): PersonalListsCache {
+  const mode = getLibrarySourceMode();
+  if (personalListsCache.sourceMode !== mode) {
+    personalListsCache.sourceMode = mode;
+    personalListsCache.lists = null;
+    personalListsCache.activeTab = null;
+    personalListsCache.listItemsByKey.clear();
+    personalListsCache.chapterItemsByKey.clear();
+  }
+  return personalListsCache;
+}
+
+function personalListTabCacheKey(tab: ActiveTabMode): string {
+  return tab.kind === "list" ? `list:${tab.listId}` : tab.kind;
+}
+
 export function PersonalListsView({
   onOpenReader,
   onOpenWork,
@@ -258,17 +292,47 @@ export function PersonalListsView({
   onShowUndo,
   refreshSignal,
 }: PersonalListsViewProps) {
-  const [lists, setLists] = useState<PersonalListSummary[]>([]);
-  const [activeTab, setActiveTab] = useState<ActiveTabMode>({
-    kind: "good_doujin",
-  });
-  const [tabInitialized, setTabInitialized] = useState(false);
+  const cache = ensurePersonalListsCacheMode();
+  const initialActiveTab: ActiveTabMode = (() => {
+    const cachedTab = cache.activeTab;
+    if (cachedTab) {
+      if (
+        cachedTab.kind !== "list" ||
+        cache.lists?.some((l) => l.id === cachedTab.listId)
+      ) {
+        return cachedTab;
+      }
+    }
+    if (cache.lists && cache.lists.length > 0) {
+      return { kind: "list", listId: cache.lists[0].id };
+    }
+    return { kind: "good_doujin" };
+  })();
+  const initialReady = cache.lists !== null;
+  const initialTabKey = personalListTabCacheKey(initialActiveTab);
+  const initialListItems =
+    initialActiveTab.kind === "list"
+      ? cache.listItemsByKey.get(initialTabKey)
+      : undefined;
+  const initialChapterItems =
+    initialActiveTab.kind !== "list"
+      ? cache.chapterItemsByKey.get(initialTabKey)
+      : undefined;
+  const hasInitialContent =
+    initialReady &&
+    (initialActiveTab.kind === "list"
+      ? initialListItems !== undefined
+      : initialChapterItems !== undefined);
+
+  const [lists, setLists] = useState<PersonalListSummary[]>(cache.lists ?? []);
+  const [activeTab, setActiveTab] = useState<ActiveTabMode>(initialActiveTab);
+  const [tabInitialized, setTabInitialized] = useState(initialReady);
 
   const [viewMode, setViewMode] = useState<ListsViewMode>(() =>
-    loadViewMode("good_doujin"),
+    loadViewMode(initialActiveTab.kind),
   );
   const [sortMode, setSortMode] = useState<ListsSortMode>(() =>
-    loadSortMode("good_doujin"),
+    loadSortMode(initialActiveTab.kind),
   );
 
   const [queryText, setQueryText] = useState("");
@@ -277,9 +341,13 @@ export function PersonalListsView({
     "all",
   );
 
-  const [listItems, setListItems] = useState<PersonalListEntry[]>([]);
-  const [chapterItems, setChapterItems] = useState<ChapterItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [listItems, setListItems] = useState<PersonalListEntry[]>(
+    initialListItems ?? [],
+  );
+  const [chapterItems, setChapterItems] = useState<ChapterItem[]>(
+    initialChapterItems ?? [],
+  );
+  const [loading, setLoading] = useState(!hasInitialContent);
 
   const [editor, setEditor] = useState<ListEditorState | null>(null);
   const [deletingList, setDeletingList] = useState<PersonalListSummary | null>(
@@ -414,30 +482,41 @@ export function PersonalListsView({
   const contentSeqRef = useRef(0);
   const activeTabRef = useRef<ActiveTabMode>(activeTab);
   activeTabRef.current = activeTab;
-  const tabInitializedRef = useRef(false);
+  const tabInitializedRef = useRef(initialReady);
+
+  useEffect(() => {
+    if (!tabInitialized) return;
+    ensurePersonalListsCacheMode().activeTab = activeTab;
+  }, [activeTab, tabInitialized]);
 
   const loadLists = useCallback(async () => {
     const seq = ++listsSeqRef.current;
     try {
       const data = await fetchPersonalLists();
       if (seq !== listsSeqRef.current) return;
+      const c = ensurePersonalListsCacheMode();
+      c.lists = data;
       setLists(data);
       const currentTab = activeTabRef.current;
       if (!tabInitializedRef.current) {
         tabInitializedRef.current = true;
-        if (data.length > 0) {
-          setActiveTab({ kind: "list", listId: data[0].id });
-        }
+        const nextTab: ActiveTabMode =
+          data.length > 0
+            ? { kind: "list", listId: data[0].id }
+            : { kind: "good_doujin" };
+        c.activeTab = nextTab;
+        setActiveTab(nextTab);
         setTabInitialized(true);
       } else if (
         currentTab.kind === "list" &&
         !data.some((l) => l.id === currentTab.listId)
       ) {
-        setActiveTab(
+        const nextTab: ActiveTabMode =
           data.length > 0
             ? { kind: "list", listId: data[0].id }
-            : { kind: "good_doujin" },
-        );
+            : { kind: "good_doujin" };
+        c.activeTab = nextTab;
+        setActiveTab(nextTab);
       }
     } catch {
       if (seq !== listsSeqRef.current) return;
@@ -455,9 +534,36 @@ export function PersonalListsView({
   const loadContent = useCallback(async () => {
     if (!tabInitialized) return;
     const seq = ++contentSeqRef.current;
-    setLoading(true);
+    const c = ensurePersonalListsCacheMode();
+    const key = personalListTabCacheKey(activeTab);
+    const q = debouncedQuery || undefined;
+
+    // 命中内存缓存时直接先呈旧数据并静默刷新，杜绝切回清单/切 Tab 时闪「加载中…」
+    if (!q) {
+      if (activeTab.kind === "list") {
+        const cached = c.listItemsByKey.get(key);
+        if (cached !== undefined) {
+          setListItems(cached);
+          setChapterItems([]);
+          setLoading(false);
+        } else {
+          setLoading(true);
+        }
+      } else {
+        const cached = c.chapterItemsByKey.get(key);
+        if (cached !== undefined) {
+          setChapterItems(cached);
+          setListItems([]);
+          setLoading(false);
+        } else {
+          setLoading(true);
+        }
+      }
+    } else {
+      setLoading(true);
+    }
+
     try {
-      const q = debouncedQuery || undefined;
       if (activeTab.kind === "list") {
         const items = await fetchPersonalListItems({
           list_id: activeTab.listId,
@@ -465,16 +571,19 @@ export function PersonalListsView({
           granularity: "all",
         });
         if (seq !== contentSeqRef.current) return;
+        if (!q) c.listItemsByKey.set(key, items);
         setListItems(items);
         setChapterItems([]);
       } else if (activeTab.kind === "good_doujin") {
         const items = await fetchGoodDoujins(q);
         if (seq !== contentSeqRef.current) return;
+        if (!q) c.chapterItemsByKey.set(key, items);
         setChapterItems(items);
         setListItems([]);
       } else {
         const items = await fetchReadReview(q, 300);
         if (seq !== contentSeqRef.current) return;
+        if (!q) c.chapterItemsByKey.set(key, items);
         setChapterItems(items);
         setListItems([]);
       }
@@ -1943,7 +2052,7 @@ export function PersonalListsView({
             type="button"
             onClick={() => setActiveTab({ kind: "good_doujin" })}
             className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 rounded-t-lg px-3 pt-1.5 pb-2.5 text-xs font-medium transition-colors ${
-              activeTab.kind === "good_doujin"
+              tabInitialized && activeTab.kind === "good_doujin"
                 ? "text-on-surface"
                 : "text-on-surface-variant hover:text-on-surface"
             }`}
@@ -1953,7 +2062,7 @@ export function PersonalListsView({
               fill="currentColor"
             />
             <span>珍藏</span>
-            {activeTab.kind === "good_doujin" && (
+            {tabInitialized && activeTab.kind === "good_doujin" && (
               <span className="pointer-events-none absolute right-2.5 bottom-0 left-2.5 h-0.5 rounded-full bg-primary" />
             )}
           </button>
@@ -1962,14 +2071,14 @@ export function PersonalListsView({
             type="button"
             onClick={() => setActiveTab({ kind: "read_review" })}
             className={`relative flex shrink-0 cursor-pointer items-center gap-1.5 rounded-t-lg px-3 pt-1.5 pb-2.5 text-xs font-medium transition-colors ${
-              activeTab.kind === "read_review"
+              tabInitialized && activeTab.kind === "read_review"
                 ? "text-on-surface"
                 : "text-on-surface-variant hover:text-on-surface"
             }`}
           >
             <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />
             <span>已读完</span>
-            {activeTab.kind === "read_review" && (
+            {tabInitialized && activeTab.kind === "read_review" && (
               <span className="pointer-events-none absolute right-2.5 bottom-0 left-2.5 h-0.5 rounded-full bg-primary" />
             )}
           </button>
@@ -2016,7 +2125,7 @@ export function PersonalListsView({
             </div>
 
             {/* 粒度筛选下拉胶囊（与藏库页「全部/剩余」下拉胶囊视觉 1:1 对称） */}
-            {activeTab.kind === "list" && (
+            {tabInitialized && activeTab.kind === "list" && (
               <div ref={granularityMenuRef} className="relative">
                 <button
                   type="button"
@@ -2069,7 +2178,7 @@ export function PersonalListsView({
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
-            {activeTab.kind === "good_doujin" && onRandomPick && (
+            {tabInitialized && activeTab.kind === "good_doujin" && onRandomPick && (
               <button
                 type="button"
                 onClick={() => onRandomPick({ pool: "good_doujin" })}

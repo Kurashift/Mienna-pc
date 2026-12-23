@@ -39,6 +39,7 @@ import {
   fetchPersonalLists,
   fetchWorkDetail,
   fetchWorks,
+  getLibrarySourceMode,
   restoreChaptersSnapshot,
   revealInExplorer,
   setWorkReadState,
@@ -49,6 +50,7 @@ import {
   type CollectionItem,
   type FilterCounts,
   type LibraryRootItem,
+  type LibrarySourceMode,
   type MarkFilterMode,
   type PersonalListSummary,
   type RandomPickRequest,
@@ -211,6 +213,60 @@ function joinWinPath(rootPath: string, relPath: string): string {
   return `${cleanRoot}\\${cleanRel}`;
 }
 
+interface WorksCacheEntry {
+  items: WorkSummary[];
+  counts: FilterCounts;
+  loadedSort: WorkSort;
+  latestOpenedWorkId: number | null;
+}
+
+const libraryViewCache: {
+  sourceMode: LibrarySourceMode;
+  categories: CollectionItem[] | null;
+  personalLists: PersonalListSummary[] | null;
+  worksByKey: Map<string, WorksCacheEntry>;
+} = {
+  sourceMode: getLibrarySourceMode(),
+  categories: null,
+  personalLists: null,
+  worksByKey: new Map(),
+};
+
+function ensureLibraryCacheMode() {
+  const mode = getLibrarySourceMode();
+  if (libraryViewCache.sourceMode !== mode) {
+    libraryViewCache.sourceMode = mode;
+    libraryViewCache.categories = null;
+    libraryViewCache.personalLists = null;
+    libraryViewCache.worksByKey.clear();
+  }
+  return libraryViewCache;
+}
+
+function buildWorksCacheKey(params: {
+  q?: string;
+  status: ReadStatusFilter;
+  markMode: MarkFilterMode;
+  rootId?: number;
+  categoryId?: number;
+  personalListId?: number;
+  tagId?: number;
+  sort: WorkSort;
+  sortDir: SortDirection;
+}): string {
+  return JSON.stringify([
+    params.q ?? "",
+    params.status,
+    params.markMode,
+    params.rootId ?? null,
+    params.categoryId ?? null,
+    params.personalListId ?? null,
+    params.tagId ?? null,
+    params.sort,
+    params.sortDir,
+  ]);
+}
+
 export function LibraryView({
   roots,
   scanning,
@@ -355,13 +411,37 @@ export function LibraryView({
     };
   }, [openMenu]);
 
-  const [categories, setCategories] = useState<CollectionItem[]>([]);
-  const [personalLists, setPersonalLists] = useState<PersonalListSummary[]>([]);
-  const [works, setWorks] = useState<WorkSummary[]>([]);
-  const [loadedSort, setLoadedSort] = useState<WorkSort>(sort);
-  const [counts, setCounts] = useState<FilterCounts>(EMPTY_COUNTS);
+  const initialCache = ensureLibraryCacheMode();
+  const initialWorksKey = buildWorksCacheKey({
+    q: debouncedQuery || undefined,
+    status: statusFilter,
+    markMode,
+    rootId: selectedRootId,
+    categoryId: selectedCategoryId,
+    personalListId: selectedPersonalListId,
+    tagId: activeTagFilter?.id,
+    sort,
+    sortDir,
+  });
+  const initialWorksEntry = initialCache.worksByKey.get(initialWorksKey);
+
+  const [categories, setCategories] = useState<CollectionItem[]>(
+    initialCache.categories ?? [],
+  );
+  const [personalLists, setPersonalLists] = useState<PersonalListSummary[]>(
+    initialCache.personalLists ?? [],
+  );
+  const [works, setWorks] = useState<WorkSummary[]>(
+    initialWorksEntry?.items ?? [],
+  );
+  const [loadedSort, setLoadedSort] = useState<WorkSort>(
+    initialWorksEntry?.loadedSort ?? sort,
+  );
+  const [counts, setCounts] = useState<FilterCounts>(
+    initialWorksEntry?.counts ?? EMPTY_COUNTS,
+  );
   const [latestOpenedWorkId, setLatestOpenedWorkId] = useState<number | null>(
-    null,
+    initialWorksEntry?.latestOpenedWorkId ?? null,
   );
   const [locateHighlight, setLocateHighlight] = useState<{
     workId: number;
@@ -631,6 +711,9 @@ export function LibraryView({
         fetchCollections(),
         fetchPersonalLists().catch(() => [] as PersonalListSummary[]),
       ]);
+      const c = ensureLibraryCacheMode();
+      c.categories = list;
+      c.personalLists = pls;
       setCategories(list);
       setPersonalLists(pls);
       onChangeFilter((curr) => {
@@ -803,7 +886,28 @@ export function LibraryView({
       return;
     }
 
-    setLoading(true);
+    const c = ensureLibraryCacheMode();
+    const cacheKey = buildWorksCacheKey({
+      q: debouncedQuery || undefined,
+      status: statusFilter,
+      markMode,
+      rootId: selectedRootId,
+      categoryId: selectedCategoryId,
+      personalListId: selectedPersonalListId,
+      tagId: activeTagFilter?.id,
+      sort,
+      sortDir,
+    });
+    const cached = c.worksByKey.get(cacheKey);
+    if (cached) {
+      setWorks(cached.items);
+      setLoadedSort(cached.loadedSort);
+      setCounts(cached.counts);
+      setLatestOpenedWorkId(cached.latestOpenedWorkId);
+      setLoading(false);
+    } else {
+      setLoading(true);
+    }
     try {
       const res = await fetchWorks({
         q: debouncedQuery || undefined,
@@ -818,6 +922,12 @@ export function LibraryView({
         limit: 2000,
       });
       if (seq !== fetchSeqRef.current) return;
+      c.worksByKey.set(cacheKey, {
+        items: res.items,
+        counts: res.counts,
+        loadedSort: sort,
+        latestOpenedWorkId: res.latest_opened_work_id,
+      });
       setWorks(res.items);
       setLoadedSort(sort);
       setCounts(res.counts);
