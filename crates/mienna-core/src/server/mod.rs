@@ -331,14 +331,20 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
         )
         .route(
             "/translations/import",
-            post(organize::import_translations_handler),
+            post(organize::import_translations_handler)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route("/lan/pair/verify", post(lan::verify_pair_handler))
         .route("/sync/changes", get(sync::get_sync_changes_handler))
-        .route("/sync/merge", post(sync::merge_sync_handler))
+        .route(
+            "/sync/merge",
+            post(sync::merge_sync_handler).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route(
             "/sync/covers/{hash}",
-            get(sync::get_sync_cover_handler).put(sync::put_sync_cover_handler),
+            get(sync::get_sync_cover_handler)
+                .put(sync::put_sync_cover_handler)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
 }
 
@@ -1358,5 +1364,35 @@ mod tests {
             )
             .unwrap();
         assert_ne!(new_hash.as_deref(), Some(hash.as_str()));
+    }
+
+    #[tokio::test]
+    async fn sync_merge_accepts_payload_larger_than_axum_default_2mb() {
+        let dir = tempdir().unwrap();
+        let state = make_test_state(dir.path());
+        let lan_app = build_lan_router(Arc::clone(&state));
+        let token = state.lan.current_token();
+
+        // 构造大于 Axum 默认 2MB 限制的合法 /sync/merge 请求体（约 2.4MB）
+        let pad = "a".repeat(2_400_000);
+        let body = format!(
+            r#"{{"client_id":"test-large","device_name":"{}","works":[],"chapters":[],"marks":[],"durations":[]}}"#,
+            pad
+        );
+        assert!(body.len() > 2 * 1024 * 1024);
+
+        let resp = lan_app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/sync/merge")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
     }
 }
