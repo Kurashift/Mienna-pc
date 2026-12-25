@@ -22,6 +22,7 @@ export const CoverImage = memo(function CoverImage({
 
   return (
     <div
+      data-cover-anchor="true"
       className={`relative overflow-hidden bg-surface-container-highest select-none ${className}`}
     >
       {!failed ? (

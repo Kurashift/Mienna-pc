@@ -155,9 +155,49 @@ interface WorkDetailViewProps {
   onFocusRail?: () => void;
   enterFocusSignal?: number;
   clearFocusSignal?: number;
+  /** 进场共享封面飞入期间隐藏真实主封面（保留占位），避免双影 */
+  hideCoverForMorph?: boolean;
 }
 
 const CHAPTER_VIEW_KEY = "mienna.detail.chapterView";
+const WORK_DETAIL_CACHE_MAX = 24;
+const workDetailCache = {
+  sourceMode: "" as string,
+  entries: new Map<number, WorkDetailResponse>(),
+  personalLists: null as PersonalListSummary[] | null,
+};
+
+function getCachedWorkDetail(workId: number): WorkDetailResponse | null {
+  const mode = getLibrarySourceMode();
+  if (workDetailCache.sourceMode !== mode) {
+    workDetailCache.sourceMode = mode;
+    workDetailCache.entries.clear();
+    workDetailCache.personalLists = null;
+    return null;
+  }
+  const hit = workDetailCache.entries.get(workId);
+  if (!hit) return null;
+  // LRU refresh
+  workDetailCache.entries.delete(workId);
+  workDetailCache.entries.set(workId, hit);
+  return hit;
+}
+
+function putCachedWorkDetail(data: WorkDetailResponse) {
+  const mode = getLibrarySourceMode();
+  if (workDetailCache.sourceMode !== mode) {
+    workDetailCache.sourceMode = mode;
+    workDetailCache.entries.clear();
+    workDetailCache.personalLists = null;
+  }
+  workDetailCache.entries.delete(data.work.id);
+  workDetailCache.entries.set(data.work.id, data);
+  while (workDetailCache.entries.size > WORK_DETAIL_CACHE_MAX) {
+    const oldestKey = workDetailCache.entries.keys().next().value;
+    if (oldestKey === undefined) break;
+    workDetailCache.entries.delete(oldestKey);
+  }
+}
 
 const DISPLAY_MODE_OPTIONS: Array<{ id: ChapterDisplayMode; label: string }> = [
   { id: "translated_only", label: "仅译名" },
@@ -216,15 +256,35 @@ export function WorkDetailView({
   onFocusRail,
   enterFocusSignal = 0,
   clearFocusSignal = 0,
+  hideCoverForMorph = false,
 }: WorkDetailViewProps) {
   const { shortcuts } = useShortcuts();
-  const [detail, setDetail] = useState<WorkDetailResponse | null>(null);
+  const initialCachedDetail = getCachedWorkDetail(workId);
+  const [detail, setDetail] = useState<WorkDetailResponse | null>(
+    initialCachedDetail,
+  );
   const [transferBusy, setTransferBusy] = useState(false);
   const [allPersonalLists, setAllPersonalLists] = useState<
     PersonalListSummary[]
-  >([]);
-  const [loading, setLoading] = useState(true);
+  >(() => workDetailCache.personalLists ?? []);
+  const [loading, setLoading] = useState(!initialCachedDetail);
+  const [showLoadingHint, setShowLoadingHint] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (detail) {
+      putCachedWorkDetail(detail);
+    }
+  }, [detail]);
+
+  useEffect(() => {
+    if (!loading || detail) {
+      setShowLoadingHint(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowLoadingHint(true), 180);
+    return () => window.clearTimeout(timer);
+  }, [loading, detail]);
 
   const [chapterView, setChapterView] =
     useState<ChapterViewMode>(loadChapterView);
@@ -391,13 +451,18 @@ export function WorkDetailView({
   };
 
   const load = useCallback(async () => {
-    setLoading(true);
+    const cached = getCachedWorkDetail(workId);
+    if (!cached) {
+      setLoading(true);
+    }
     setError(null);
     try {
       const [data, pls] = await Promise.all([
         fetchWorkDetail(workId),
         fetchPersonalLists().catch(() => [] as PersonalListSummary[]),
       ]);
+      workDetailCache.personalLists = pls;
+      putCachedWorkDetail(data);
       setDetail(data);
       setAllPersonalLists(pls);
     } catch (err) {
@@ -1388,7 +1453,7 @@ export function WorkDetailView({
   if (loading && !detail) {
     return (
       <div className="flex flex-1 items-center justify-center text-xs text-on-surface-variant">
-        加载中…
+        {showLoadingHint ? "加载中…" : null}
       </div>
     );
   }
@@ -3110,6 +3175,8 @@ export function WorkDetailView({
               {/* 主封面（支持悬停更换/还原 + 拖入本地图片或直接拖拽右侧篇目卡片到此平替主封面） */}
               <div
                 data-cover-drop-work={work.id}
+                data-detail-cover-anchor={work.id}
+                style={hideCoverForMorph ? { visibility: "hidden" } : undefined}
                 onDragOver={(e) => {
                   e.preventDefault();
                   setCoverHoverTarget({ kind: "work", id: work.id });

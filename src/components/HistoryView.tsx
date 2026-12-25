@@ -302,7 +302,8 @@ export function HistoryView({
   const scrollScopeKey = `history:${getLibrarySourceMode()}:${groupMode}:${debouncedQuery}`;
   useScrollPersistence(scrollRef, scrollScopeKey, flatEntries.length > 0);
 
-  const returnHighlight = useReturnAnchor({
+  useReturnAnchor({
+    tab: "history",
     containerRef: scrollRef,
     signal: returnAnchor,
     ready: flatEntries.length > 0,
@@ -318,7 +319,6 @@ export function HistoryView({
       }
       if (!matched) return null;
       return {
-        highlightKey: matched.entry_key,
         selector: `[data-history-key="${CSS.escape(matched.entry_key)}"]`,
         navIndex: entryIndexMap.get(matched.entry_key),
       };
@@ -657,10 +657,6 @@ export function HistoryView({
                     const navIdx = entryIndexMap.get(entry.entry_key) ?? -1;
                     const isKbFocused =
                       navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
-                    const returnSeq =
-                      returnHighlight?.key === entry.entry_key
-                        ? returnHighlight.seq
-                        : null;
                     const prog = ch
                       ? computeChapterProgressUi(
                           ch.read_page,
@@ -698,13 +694,6 @@ export function HistoryView({
                             : "cursor-default hover:bg-surface-container/70"
                         }`}
                       >
-                        {returnSeq !== null && (
-                          <span
-                            key={`ret-${returnSeq}`}
-                            aria-hidden="true"
-                            className="animate-return-pulse pointer-events-none absolute inset-0 z-20 rounded"
-                          />
-                        )}
                         {ch ? (
                           <CoverImage
                             src={chapterCoverUrl(ch.id, ch.cover_version)}

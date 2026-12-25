@@ -75,10 +75,21 @@ import {
 } from "./components/SettingsView";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal } from "./components/UpdateModal";
+import {
+  CoverMorphOverlay,
+  type CoverMorphBounds,
+  type CoverMorphSession,
+} from "./components/CoverMorphOverlay";
 import { WorkDetailView } from "./components/WorkDetailView";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 import { usePageDeletionQueue } from "./hooks/usePageDeletionQueue";
-import type { ReturnAnchorSignal } from "./hooks/useReturnAnchor";
+import {
+  captureListCoverSnapshot,
+  extractCoverSnapshot,
+  prepareReturnAnchor,
+  type ReturnAnchorSignal,
+  type ReturnAnchorTab,
+} from "./hooks/useReturnAnchor";
 import { useUndoPill } from "./hooks/useUndoPill";
 
 interface ReaderSession {
@@ -208,10 +219,24 @@ export function App() {
   const [returnAnchor, setReturnAnchor] = useState<
     (ReturnAnchorSignal & { tab: NavTab }) | null
   >(null);
-  const [viewTransitionDir, setViewTransitionDir] = useState<
-    "forward" | "back" | null
-  >(null);
+  const mainContentRef = useRef<HTMLDivElement>(null);
+  const morphSeqRef = useRef(0);
+  const [coverMorph, setCoverMorph] = useState<CoverMorphSession | null>(null);
+  const [detailEnterFade, setDetailEnterFade] = useState(false);
   const [resumeInDetailSignal, setResumeInDetailSignal] = useState(0);
+
+  const measureContentBounds = useCallback((): CoverMorphBounds | null => {
+    const el = mainContentRef.current;
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  }, []);
+
+  const handleFinishCoverMorph = useCallback((id: number) => {
+    setCoverMorph((curr) => (curr?.id === id ? null : curr));
+  }, []);
+
   const rememberVisitedWork = useCallback((workId: number) => {
     setLastVisitedWorkId(workId);
     try {
@@ -229,15 +254,39 @@ export function App() {
 
   const openWorkDetail = useCallback(
     (workId: number, markFilter?: MarkFilterMode) => {
+      const originTab = resolveOriginTab();
+      const anchorTab: ReturnAnchorTab =
+        originTab === "lists" || originTab === "history"
+          ? originTab
+          : "library";
+      if (selectedWork === null) {
+        const snap = captureListCoverSnapshot(anchorTab, workId);
+        if (snap) {
+          const id = ++morphSeqRef.current;
+          setCoverMorph({
+            id,
+            direction: "enter",
+            workId,
+            src: snap.src,
+            from: snap.rect,
+            bounds: measureContentBounds(),
+          });
+        } else {
+          setCoverMorph(null);
+        }
+        setDetailEnterFade(true);
+      } else {
+        setCoverMorph(null);
+        setDetailEnterFade(false);
+      }
       rememberVisitedWork(workId);
-      setViewTransitionDir("forward");
       setSelectedWork({
         workId,
         markFilter,
-        returnTab: resolveOriginTab(),
+        returnTab: originTab,
       });
     },
-    [rememberVisitedWork, resolveOriginTab],
+    [measureContentBounds, rememberVisitedWork, resolveOriginTab, selectedWork],
   );
   const [readerSession, setReaderSession] = useState<ReaderSession | null>(
     null,
@@ -1227,14 +1276,16 @@ export function App() {
       setReaderSession(null);
       // 保留 randomStack：误退回主页后再按 C 秒回时，仍可继续回退本轮上一本
       if (shouldReturnToWork && targetWorkId) {
-        setViewTransitionDir(null);
+        setCoverMorph(null);
+        setDetailEnterFade(false);
         setSelectedWork((prev) =>
           prev?.workId === targetWorkId
             ? { ...prev, returnTab: prev.returnTab ?? originTab }
             : { workId: targetWorkId, returnTab: originTab },
         );
       } else {
-        setViewTransitionDir(null);
+        setCoverMorph(null);
+        setDetailEnterFade(false);
         setSelectedWork(null);
         setActiveTab(originTab);
         if (targetWorkId || targetChapterId) {
@@ -1263,7 +1314,8 @@ export function App() {
         lastReadingPosStaleRef.current = false;
       }
       setReaderSession(null);
-      setViewTransitionDir(null);
+      setCoverMorph(null);
+      setDetailEnterFade(false);
       rememberVisitedWork(workId);
       setSelectedWork({ workId, returnTab: originTab });
       bumpRefresh({ preserveLastReadingPos: true });
@@ -1275,7 +1327,8 @@ export function App() {
   );
 
   const handleGoHome = useCallback(() => {
-    setViewTransitionDir(null);
+    setCoverMorph(null);
+    setDetailEnterFade(false);
     setSelectedWork(null);
     setActiveTab("library");
     setActiveTagFilter(null);
@@ -1296,11 +1349,13 @@ export function App() {
         setLocateWorkSignal({ workId: lastVisitedWorkId, token: Date.now() });
         return;
       }
-      setViewTransitionDir(null);
+      setCoverMorph(null);
+      setDetailEnterFade(false);
       setActiveTab("library");
       return;
     }
-    setViewTransitionDir(null);
+    setCoverMorph(null);
+    setDetailEnterFade(false);
     setSelectedWork(null);
     setActiveTab(tab);
   };
@@ -1363,7 +1418,8 @@ export function App() {
         if (targetTab) {
           e.preventDefault();
           setRailFocused(false);
-          setViewTransitionDir(null);
+          setCoverMorph(null);
+          setDetailEnterFade(false);
           setSelectedWork(null);
           setActiveTab(targetTab);
           return;
@@ -1380,7 +1436,8 @@ export function App() {
         const nextIdx = (railFocusIndex + delta + RAIL_TABS.length) % RAIL_TABS.length;
         const nextTab = RAIL_TABS[nextIdx];
         setRailFocusIndex(nextIdx);
-        setViewTransitionDir(null);
+        setCoverMorph(null);
+        setDetailEnterFade(false);
         setSelectedWork(null);
         setActiveTab(nextTab);
         return;
@@ -1414,6 +1471,8 @@ export function App() {
   ]);
 
   const handleOpenSyncSettings = useCallback(() => {
+    setCoverMorph(null);
+    setDetailEnterFade(false);
     setSelectedWork(null);
     setSettingsNav({
       category: "data",
@@ -1445,66 +1504,18 @@ export function App() {
         hasUpdate={updater.hasUnignoredUpdate}
       />
 
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {selectedWork !== null ? (
-          <div
-            key={`work-detail-${selectedWork.workId}`}
-            className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
-              viewTransitionDir === "forward" ? "animate-view-enter-forward" : ""
-            }`}
-          >
-            <WorkDetailView
-              workId={selectedWork.workId}
-              initialMarkFilter={selectedWork.markFilter}
-              suspended={
-                railFocused ||
-                Boolean(readerSession) ||
-                importModalPaths !== null ||
-                closeModalOpen
-              }
-              onFocusRail={handleFocusRail}
-              enterFocusSignal={contentEnterFocusSignal}
-              clearFocusSignal={contentClearFocusSignal}
-              onBack={() => {
-                const leavingWorkId = selectedWork.workId;
-                const targetTab = selectedWork.returnTab ?? "library";
-                const matchedChapterId =
-                  lastReadingPosRef.current?.workId === leavingWorkId
-                    ? lastReadingPosRef.current.chapterId
-                    : null;
-                setViewTransitionDir("back");
-                setReturnAnchor({
-                  tab: targetTab,
-                  workId: leavingWorkId,
-                  chapterId: matchedChapterId,
-                  token: Date.now(),
-                });
-                setSelectedWork(null);
-                setActiveTab(targetTab);
-                void loadRoots();
-                bumpRefresh();
-              }}
-              onOpenReader={handleOpenReader}
-              onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
-              onFilterByTag={(tag) => {
-                setViewTransitionDir(null);
-                setActiveTagFilter(tag);
-                setSelectedWork(null);
-                setActiveTab("library");
-              }}
-              onNotify={showNotice}
-              onShowUndo={undoPill.show}
-              refreshSignal={refreshSignal}
-              resumeSignal={resumeInDetailSignal}
-            />
-          </div>
-        ) : activeTab === "library" ? (
-          <div
-            key="tab-library"
-            className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
-              viewTransitionDir === "back" ? "animate-view-enter-back" : ""
-            }`}
-          >
+      <div
+        ref={mainContentRef}
+        className="relative flex min-w-0 flex-1 flex-col overflow-hidden"
+      >
+        {/* 底层主视图保活：打开详情页时不卸载，退回时 0ms 原位呈现且零卡片重建 */}
+        <div
+          aria-hidden={selectedWork !== null}
+          className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
+            selectedWork !== null ? "pointer-events-none" : ""
+          }`}
+        >
+          {activeTab === "library" ? (
             <LibraryView
               roots={roots}
               scanning={scanning}
@@ -1529,6 +1540,7 @@ export function App() {
                 returnAnchor?.tab === "library" ? returnAnchor : null
               }
               suspended={
+                selectedWork !== null ||
                 railFocused ||
                 Boolean(readerSession) ||
                 importModalPaths !== null ||
@@ -1549,14 +1561,7 @@ export function App() {
                 );
               }}
             />
-          </div>
-        ) : activeTab === "lists" ? (
-          <div
-            key="tab-lists"
-            className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
-              viewTransitionDir === "back" ? "animate-view-enter-back" : ""
-            }`}
-          >
+          ) : activeTab === "lists" ? (
             <PersonalListsView
               onOpenReader={(chapterId, page) =>
                 handleOpenReader(chapterId, page)
@@ -1570,6 +1575,7 @@ export function App() {
                 returnAnchor?.tab === "lists" ? returnAnchor : null
               }
               suspended={
+                selectedWork !== null ||
                 railFocused ||
                 Boolean(readerSession) ||
                 importModalPaths !== null ||
@@ -1579,18 +1585,11 @@ export function App() {
               enterFocusSignal={contentEnterFocusSignal}
               clearFocusSignal={contentClearFocusSignal}
               onBackToLibrary={() => {
-                setViewTransitionDir(null);
+                setCoverMorph(null);
                 setActiveTab("library");
               }}
             />
-          </div>
-        ) : activeTab === "history" ? (
-          <div
-            key="tab-history"
-            className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
-              viewTransitionDir === "back" ? "animate-view-enter-back" : ""
-            }`}
-          >
+          ) : activeTab === "history" ? (
             <HistoryView
               onOpenReader={(chapterId, page) =>
                 handleOpenReader(chapterId, page)
@@ -1603,6 +1602,7 @@ export function App() {
                 returnAnchor?.tab === "history" ? returnAnchor : null
               }
               suspended={
+                selectedWork !== null ||
                 railFocused ||
                 Boolean(readerSession) ||
                 importModalPaths !== null ||
@@ -1612,28 +1612,121 @@ export function App() {
               enterFocusSignal={contentEnterFocusSignal}
               clearFocusSignal={contentClearFocusSignal}
               onBackToLibrary={() => {
-                setViewTransitionDir(null);
+                setCoverMorph(null);
                 setActiveTab("library");
               }}
             />
+          ) : (
+            <SettingsView
+              roots={roots}
+              updater={updater}
+              appearance={appearance}
+              onRootsChanged={() => {
+                void loadRoots();
+                bumpRefresh();
+              }}
+              onOpenImport={handleOpenImport}
+              onOpenLibrary={() => setActiveTab("library")}
+              onNotify={showNotice}
+              refreshSignal={refreshSignal}
+              initialNavigation={settingsNav}
+            />
+          )}
+        </div>
+
+        {/* 漫画详情覆盖层：覆盖在保活列表之上，退回时共享封面无缝缩回卡位 */}
+        {selectedWork !== null && (
+          <div
+            key={`work-detail-${selectedWork.workId}`}
+            className={`absolute inset-0 z-20 flex min-h-0 flex-col overflow-hidden bg-background ${
+              detailEnterFade ? "animate-detail-enter" : ""
+            }`}
+          >
+            <WorkDetailView
+              workId={selectedWork.workId}
+              initialMarkFilter={selectedWork.markFilter}
+              hideCoverForMorph={
+                coverMorph?.direction === "enter" &&
+                coverMorph.workId === selectedWork.workId
+              }
+              suspended={
+                railFocused ||
+                Boolean(readerSession) ||
+                importModalPaths !== null ||
+                closeModalOpen
+              }
+              onFocusRail={handleFocusRail}
+              enterFocusSignal={contentEnterFocusSignal}
+              clearFocusSignal={contentClearFocusSignal}
+              onBack={() => {
+                const leavingWorkId = selectedWork.workId;
+                const targetTab: ReturnAnchorTab =
+                  selectedWork.returnTab === "lists" ||
+                  selectedWork.returnTab === "history"
+                    ? selectedWork.returnTab
+                    : "library";
+                const matchedChapterId =
+                  lastReadingPosRef.current?.workId === leavingWorkId
+                    ? lastReadingPosRef.current.chapterId
+                    : null;
+                const detailAnchorEl = document.querySelector<HTMLElement>(
+                  `[data-detail-cover-anchor="${leavingWorkId}"]`,
+                );
+                const fromSnap = extractCoverSnapshot(detailAnchorEl);
+                const signal: ReturnAnchorSignal = {
+                  workId: leavingWorkId,
+                  chapterId: matchedChapterId,
+                  token: Date.now(),
+                };
+                const toSnap = prepareReturnAnchor(targetTab, signal);
+                if (fromSnap) {
+                  const id = ++morphSeqRef.current;
+                  setCoverMorph({
+                    id,
+                    direction: "exit",
+                    workId: leavingWorkId,
+                    src: fromSnap.src,
+                    from: fromSnap.rect,
+                    to: toSnap?.rect ?? null,
+                    targetCoverEl: toSnap?.coverEl ?? null,
+                    scrollContainer: toSnap?.scrollContainer ?? null,
+                    bounds: measureContentBounds(),
+                  });
+                } else {
+                  setCoverMorph(null);
+                }
+                setDetailEnterFade(false);
+                setReturnAnchor({
+                  ...signal,
+                  tab: targetTab,
+                });
+                setSelectedWork(null);
+                setActiveTab(targetTab);
+                void loadRoots();
+                bumpRefresh();
+              }}
+              onOpenReader={handleOpenReader}
+              onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
+              onFilterByTag={(tag) => {
+                setCoverMorph(null);
+                setDetailEnterFade(false);
+                setActiveTagFilter(tag);
+                setSelectedWork(null);
+                setActiveTab("library");
+              }}
+              onNotify={showNotice}
+              onShowUndo={undoPill.show}
+              refreshSignal={refreshSignal}
+              resumeSignal={resumeInDetailSignal}
+            />
           </div>
-        ) : (
-          <SettingsView
-            roots={roots}
-            updater={updater}
-            appearance={appearance}
-            onRootsChanged={() => {
-              void loadRoots();
-              bumpRefresh();
-            }}
-            onOpenImport={handleOpenImport}
-            onOpenLibrary={() => setActiveTab("library")}
-            onNotify={showNotice}
-            refreshSignal={refreshSignal}
-            initialNavigation={settingsNav}
-          />
         )}
       </div>
+
+      <CoverMorphOverlay
+        session={coverMorph}
+        onFinish={handleFinishCoverMorph}
+      />
 
       {/* 原生文件拖放浮层 */}
       {dragHovering && (

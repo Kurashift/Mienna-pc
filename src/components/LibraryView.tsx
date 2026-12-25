@@ -473,7 +473,6 @@ export function LibraryView({
     seq: number;
   } | null>(null);
   const highlightTimerRef = useRef<number | null>(null);
-  const locateScrollRafRef = useRef<number | null>(null);
   const lastHandledLocateTokenRef = useRef<number>(0);
   const lastLocatedRef = useRef<{ workId: number; at: number } | null>(null);
   const locateSeqRef = useRef<number>(0);
@@ -482,9 +481,6 @@ export function LibraryView({
     return () => {
       if (highlightTimerRef.current !== null) {
         window.clearTimeout(highlightTimerRef.current);
-      }
-      if (locateScrollRafRef.current !== null) {
-        window.cancelAnimationFrame(locateScrollRafRef.current);
       }
     };
   }, []);
@@ -525,13 +521,15 @@ export function LibraryView({
     const targetEl = container?.querySelector<HTMLElement>(
       `[data-selectable-id="${preferredId}"]`,
     );
-    let didGlide = false;
+    let didSmoothScroll = false;
 
     if (container && targetEl) {
       const cRect = container.getBoundingClientRect();
       const tRect = targetEl.getBoundingClientRect();
+      const visibleTop = Math.max(cRect.top, tRect.top);
+      const visibleBottom = Math.min(cRect.bottom, tRect.bottom);
       const inView =
-        tRect.top >= cRect.top - 24 && tRect.bottom <= cRect.bottom + 24;
+        tRect.height > 0 && Math.max(0, visibleBottom - visibleTop) >= tRect.height * 0.5;
 
       // 两段式联动：第 1 下定位高亮，若目标已在视口内且刚定位过（5 秒内），第 2 下直接打开该作品
       const prevLoc = lastLocatedRef.current;
@@ -557,41 +555,19 @@ export function LibraryView({
         0,
         Math.min(maxScrollTop, targetCenterInContent - container.clientHeight / 2),
       );
-      const rawDelta = desiredTop - container.scrollTop;
-      const absDelta = Math.abs(rawDelta);
-
-      if (locateScrollRafRef.current !== null) {
-        window.cancelAnimationFrame(locateScrollRafRef.current);
-        locateScrollRafRef.current = null;
-      }
+      const absDelta = Math.abs(desiredTop - container.scrollTop);
 
       if (absDelta > 2) {
-        didGlide = true;
-        // 保留明确上下方向感的同时限制最大滑行跨度（约 0.85 屏），既不眼花缭乱也不突兀瞬移
-        const maxGlide = Math.max(360, Math.min(container.clientHeight * 0.85, 680));
-        const startTop =
-          absDelta > maxGlide
-            ? desiredTop - Math.sign(rawDelta) * maxGlide
-            : container.scrollTop;
-        if (absDelta > maxGlide) {
-          container.scrollTop = startTop;
+        const reducedMotion =
+          typeof window !== "undefined" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (!reducedMotion && absDelta <= container.clientHeight) {
+          didSmoothScroll = true;
+          container.scrollTo({ top: desiredTop, behavior: "smooth" });
+        } else {
+          // 跨度超过一屏直接瞬时落位居中，杜绝长距离滚动残影与卡顿
+          container.scrollTop = desiredTop;
         }
-        const glideDelta = desiredTop - startTop;
-        const duration = Math.round(
-          240 + Math.min(1, Math.abs(glideDelta) / maxGlide) * 140,
-        );
-        const startTime = performance.now();
-        const step = (now: number) => {
-          const t = Math.min(1, (now - startTime) / duration);
-          const eased = 1 - Math.pow(1 - t, 3);
-          container.scrollTop = startTop + glideDelta * eased;
-          if (t < 1) {
-            locateScrollRafRef.current = window.requestAnimationFrame(step);
-          } else {
-            locateScrollRafRef.current = null;
-          }
-        };
-        locateScrollRafRef.current = window.requestAnimationFrame(step);
       }
     }
 
@@ -605,10 +581,10 @@ export function LibraryView({
       highlightTimerRef.current = window.setTimeout(() => {
         setLocateHighlight((curr) => (curr?.seq === nextSeq ? null : curr));
         highlightTimerRef.current = null;
-      }, 1650);
+      }, 950);
     };
-    if (didGlide) {
-      highlightTimerRef.current = window.setTimeout(triggerHighlight, 180);
+    if (didSmoothScroll) {
+      highlightTimerRef.current = window.setTimeout(triggerHighlight, 140);
     } else {
       triggerHighlight();
     }
@@ -851,7 +827,8 @@ export function LibraryView({
   const scrollScopeKey = `library:${sourceMode}:${initialWorksKey}`;
   useScrollPersistence(galleryScrollRef, scrollScopeKey, works.length > 0);
 
-  const returnHighlight = useReturnAnchor({
+  useReturnAnchor({
+    tab: "library",
     containerRef: galleryScrollRef,
     signal: returnAnchor,
     ready: works.length > 0,
@@ -859,7 +836,6 @@ export function LibraryView({
       if (sig.workId === null) return null;
       if (!works.some((w) => w.id === sig.workId)) return null;
       return {
-        highlightKey: String(sig.workId),
         selector: `[data-selectable-id="${sig.workId}"]`,
         navIndex: navIndexMap.get(sig.workId),
       };
@@ -1931,11 +1907,6 @@ export function LibraryView({
                     locateHighlight?.workId === work.id
                       ? locateHighlight.seq
                       : null;
-                  const returnSeq =
-                    locatedSeq === null &&
-                    returnHighlight?.key === String(work.id)
-                      ? returnHighlight.seq
-                      : null;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
                   const navIdx = navIndexMap.get(work.id) ?? idx;
@@ -1972,14 +1943,7 @@ export function LibraryView({
                         <span
                           key={locatedSeq}
                           aria-hidden="true"
-                          className="animate-locate-pulse pointer-events-none absolute inset-0 z-20 rounded"
-                        />
-                      )}
-                      {returnSeq !== null && (
-                        <span
-                          key={`ret-${returnSeq}`}
-                          aria-hidden="true"
-                          className="animate-return-pulse pointer-events-none absolute inset-0 z-20 rounded"
+                          className="animate-locate-focus pointer-events-none absolute inset-0 z-20 rounded"
                         />
                       )}
                       {marquee.selectionMode && (
@@ -2104,11 +2068,6 @@ export function LibraryView({
                     locateHighlight?.workId === work.id
                       ? locateHighlight.seq
                       : null;
-                  const returnSeq =
-                    locatedSeq === null &&
-                    returnHighlight?.key === String(work.id)
-                      ? returnHighlight.seq
-                      : null;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
                   const navIdx = navIndexMap.get(work.id) ?? idx;
@@ -2133,20 +2092,13 @@ export function LibraryView({
                           : isKbFocused
                             ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
                             : ""
-                      } ${locatedSeq !== null ? "z-10 scale-[1.025]" : ""}`}
+                      } ${locatedSeq !== null ? "z-10 scale-[1.018]" : ""}`}
                     >
                       {locatedSeq !== null && (
                         <span
                           key={locatedSeq}
                           aria-hidden="true"
-                          className="animate-locate-pulse pointer-events-none absolute -inset-1 z-20 rounded-md"
-                        />
-                      )}
-                      {returnSeq !== null && (
-                        <span
-                          key={`ret-${returnSeq}`}
-                          aria-hidden="true"
-                          className="animate-return-pulse pointer-events-none absolute -inset-1 z-20 rounded-md"
+                          className="animate-locate-focus pointer-events-none absolute -inset-1 z-20 rounded-md"
                         />
                       )}
                       <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
