@@ -25,6 +25,8 @@ import {
   ListPlus,
   Maximize2,
   Minimize2,
+  Pause,
+  Play,
   RotateCcw,
   SlidersHorizontal,
   Trash2,
@@ -71,6 +73,7 @@ import {
   type ReadingDirection,
   type ReadingMode,
 } from "../reader/smartSpread";
+import { ContextMenu, type ContextMenuEntry } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
 import { DiceHeartIcon, DiceIcon } from "./MihonIcons";
 import { PersonalListPickerModal } from "./PersonalListPickerModal";
@@ -78,6 +81,7 @@ import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
 import {
   formatShortcutLabel,
   isEditableElement,
+  matchesContextMenuShortcut,
   matchesShortcut,
   resolveNavDirection,
   useShortcuts,
@@ -142,6 +146,9 @@ const BRIGHTNESS_STORAGE_KEY = "mienna.reader.brightness";
 const WARMTH_STORAGE_KEY = "mienna.reader.warmth";
 const BASE_SCALE_STORAGE_KEY = "mienna.reader.baseScale";
 const WEBTOON_WIDTH_PCT_STORAGE_KEY = "mienna.reader.webtoonWidthPct";
+const AUTO_PAGE_TENTHS_STORAGE_KEY = "mienna.reader.autoPageTenths";
+const AUTO_SCROLL_LEVEL_STORAGE_KEY = "mienna.reader.autoScrollLevel";
+const AUTO_SCROLL_PX_PER_SEC = [32, 48, 66, 88, 114, 146, 184, 228, 280, 340];
 
 function loadSingleFit(): SingleFitMode {
   try {
@@ -363,6 +370,17 @@ export function ReaderView({
   const [warmth, setWarmth] = useState<number>(() =>
     loadClampedIntPref(WARMTH_STORAGE_KEY, 0, 0, 45),
   );
+  // 自动阅读：翻页间隔（十分之一秒，15..150 => 1.5s..15.0s）与条漫速度（1..10 档）各自独立记忆
+  const [autoPageTenths, setAutoPageTenths] = useState<number>(() =>
+    loadClampedIntPref(AUTO_PAGE_TENTHS_STORAGE_KEY, 40, 15, 150),
+  );
+  const [autoScrollLevel, setAutoScrollLevel] = useState<number>(() =>
+    loadClampedIntPref(AUTO_SCROLL_LEVEL_STORAGE_KEY, 4, 1, 10),
+  );
+  const [autoReadActive, setAutoReadActive] = useState(false);
+  const autoReadActiveRef = useRef(false);
+  autoReadActiveRef.current = autoReadActive;
+  const autoPageBarRef = useRef<HTMLDivElement>(null);
   const [pageVisuals, setPageVisuals] = useState<
     Record<number, PageVisualAnalysis>
   >({});
@@ -483,6 +501,65 @@ export function ReaderView({
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 1600);
   }, []);
+
+  const stopAutoRead = useCallback(
+    (silent = false) => {
+      if (!autoReadActiveRef.current) return;
+      autoReadActiveRef.current = false;
+      setAutoReadActive(false);
+      if (autoPageBarRef.current) {
+        autoPageBarRef.current.style.transform = "scaleX(0)";
+      }
+      if (!silent) {
+        showToast("已停止自动阅读");
+      }
+    },
+    [showToast],
+  );
+
+  const updateAutoPageTenths = useCallback((nextRaw: number) => {
+    const snapped = Math.round(nextRaw / 5) * 5;
+    const clamped = Math.max(15, Math.min(150, snapped));
+    setAutoPageTenths(clamped);
+    try {
+      localStorage.setItem(AUTO_PAGE_TENTHS_STORAGE_KEY, String(clamped));
+    } catch {
+      // 忽略
+    }
+    return clamped;
+  }, []);
+
+  const updateAutoScrollLevel = useCallback((nextRaw: number) => {
+    const clamped = Math.max(1, Math.min(10, Math.round(nextRaw)));
+    setAutoScrollLevel(clamped);
+    try {
+      localStorage.setItem(AUTO_SCROLL_LEVEL_STORAGE_KEY, String(clamped));
+    } catch {
+      // 忽略
+    }
+    return clamped;
+  }, []);
+
+  const adjustAutoReadSpeed = useCallback(
+    (delta: -1 | 1) => {
+      if (mode === "webtoon") {
+        const next = updateAutoScrollLevel(autoScrollLevel + delta);
+        showToast(`自动滚动 · ${next} 档`);
+      } else {
+        // delta > 0 为加快（缩短间隔），delta < 0 为减慢（拉长间隔）
+        const next = updateAutoPageTenths(autoPageTenths - delta * 5);
+        showToast(`自动翻页 · ${(next / 10).toFixed(1)} 秒`);
+      }
+    },
+    [
+      mode,
+      autoScrollLevel,
+      autoPageTenths,
+      updateAutoScrollLevel,
+      updateAutoPageTenths,
+      showToast,
+    ],
+  );
 
   const showZoomBadge = useCallback((label: string) => {
     setZoomBadge(label);
@@ -1777,8 +1854,240 @@ export function ReaderView({
     ],
   );
 
+  const toggleAutoRead = useCallback(() => {
+    if (autoReadActiveRef.current) {
+      stopAutoRead(false);
+      return;
+    }
+    if (!payload || pages.length === 0) return;
+    setHudVisible(false);
+    setSettingsOpen(false);
+    setEpisodesOpen(false);
+    setOverviewOpen(false);
+    setContextMenu(null);
+    if (zoomRef.current > 1.01) {
+      restoreToBaseScale();
+    }
+    autoReadActiveRef.current = true;
+    setAutoReadActive(true);
+    if (mode === "webtoon") {
+      showToast(`自动滚动 · ${autoScrollLevel} 档（Shift+Q/E 调速）`);
+    } else {
+      showToast(
+        `自动翻页 · ${(autoPageTenths / 10).toFixed(1)} 秒（Shift+Q/E 调速）`,
+      );
+    }
+  }, [
+    payload,
+    pages.length,
+    mode,
+    autoScrollLevel,
+    autoPageTenths,
+    restoreToBaseScale,
+    stopAutoRead,
+    showToast,
+  ]);
+
+  const advanceAutoPage = useCallback(() => {
+    if (pages.length === 0) return;
+    if (mode === "smart_spread") {
+      if (currentSpreadIndex >= spreads.length - 1) {
+        if (nextEpisode) {
+          const resumePage = resolveResumePageIndex(nextEpisode);
+          showToast(`下一篇：${nextEpisode.display_title}`);
+          handleSwitchEpisode(nextEpisode, "forward", resumePage);
+        } else {
+          stopAutoRead(true);
+          showToast("已读完本作品");
+        }
+        return;
+      }
+      if (payload) recordChapterOpenedOnce(payload.chapter.id);
+      const targetSpread = spreads[currentSpreadIndex + 1];
+      if (targetSpread) {
+        const nextPage = targetSpread.pages[0];
+        const progressPage = progressPageForSpread(targetSpread);
+        readingSessionRef.current?.markUserInteraction(progressPage);
+        setCurrentPage(nextPage);
+      }
+      return;
+    }
+
+    if (currentPage >= pages.length - 1) {
+      if (nextEpisode) {
+        const resumePage = resolveResumePageIndex(nextEpisode);
+        showToast(`下一篇：${nextEpisode.display_title}`);
+        handleSwitchEpisode(nextEpisode, "forward", resumePage);
+      } else {
+        stopAutoRead(true);
+        showToast("已读完本作品");
+      }
+      return;
+    }
+    if (payload) recordChapterOpenedOnce(payload.chapter.id);
+    const nextPage = currentPage + 1;
+    readingSessionRef.current?.markUserInteraction(nextPage);
+    setCurrentPage(nextPage);
+  }, [
+    pages.length,
+    mode,
+    currentSpreadIndex,
+    spreads,
+    currentPage,
+    nextEpisode,
+    payload,
+    recordChapterOpenedOnce,
+    handleSwitchEpisode,
+    stopAutoRead,
+    showToast,
+  ]);
+
+  // 自动阅读安全围栏：切后台 / 失焦 / 打开浮层或放大图片时立即「一碰即停」
+  useEffect(() => {
+    if (!autoReadActive) return;
+    if (
+      overviewOpen ||
+      episodesOpen ||
+      settingsOpen ||
+      listPickerOpen ||
+      contextMenu !== null ||
+      zoom > 1.01
+    ) {
+      stopAutoRead(true);
+    }
+  }, [
+    autoReadActive,
+    overviewOpen,
+    episodesOpen,
+    settingsOpen,
+    listPickerOpen,
+    contextMenu,
+    zoom,
+    stopAutoRead,
+  ]);
+
+  useEffect(() => {
+    if (!autoReadActive) return;
+    const onHide = () => {
+      if (document.visibilityState === "hidden") stopAutoRead(true);
+    };
+    const onBlur = () => stopAutoRead(true);
+    document.addEventListener("visibilitychange", onHide);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      document.removeEventListener("visibilitychange", onHide);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [autoReadActive, stopAutoRead]);
+
+  // 自动阅读主驱动引擎：翻页模式 rAF 驱动顶边 2px 倒计时丝线；条漫模式 rAF 亚像素匀速滚动
+  useEffect(() => {
+    if (!autoReadActive || loading || !payload || pages.length === 0) {
+      if (autoPageBarRef.current) {
+        autoPageBarRef.current.style.transform = "scaleX(0)";
+      }
+      return;
+    }
+
+    if (mode === "webtoon") {
+      let rafId = 0;
+      let lastTs = performance.now();
+      let subpixel = 0;
+      let bottomHoldStart: number | null = null;
+      const pxPerSec =
+        AUTO_SCROLL_PX_PER_SEC[
+          Math.max(0, Math.min(AUTO_SCROLL_PX_PER_SEC.length - 1, autoScrollLevel - 1))
+        ];
+
+      const tick = (now: number) => {
+        if (!autoReadActiveRef.current) return;
+        const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+        lastTs = now;
+        const el = webtoonContainerRef.current;
+        if (el) {
+          webtoonSuppressObserverRef.current = false;
+          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          if (el.scrollTop >= maxTop - 2) {
+            if (bottomHoldStart === null) {
+              bottomHoldStart = now;
+            } else if (now - bottomHoldStart >= 650) {
+              if (nextEpisode) {
+                const resumePage = resolveResumePageIndex(nextEpisode);
+                showToast(`下一篇：${nextEpisode.display_title}`);
+                handleSwitchEpisode(nextEpisode, "forward", resumePage);
+              } else {
+                stopAutoRead(true);
+                showToast("已读完本作品");
+              }
+              return;
+            }
+          } else {
+            bottomHoldStart = null;
+            subpixel += pxPerSec * dt;
+            const stepPx = Math.floor(subpixel);
+            if (stepPx >= 1) {
+              subpixel -= stepPx;
+              el.scrollTop = Math.min(maxTop, el.scrollTop + stepPx);
+            }
+          }
+        }
+        rafId = window.requestAnimationFrame(tick);
+      };
+
+      rafId = window.requestAnimationFrame(tick);
+      return () => {
+        window.cancelAnimationFrame(rafId);
+      };
+    }
+
+    // 单页 / 智能双页模式：rAF 丝滑推进顶边 2px 倒计时丝线（零 React 重渲染）
+    let rafId = 0;
+    const durationMs = autoPageTenths * 100;
+    const startTs = performance.now();
+
+    const tick = (now: number) => {
+      if (!autoReadActiveRef.current) return;
+      const ratio = Math.min(1, Math.max(0, (now - startTs) / durationMs));
+      if (autoPageBarRef.current) {
+        autoPageBarRef.current.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      }
+      if (ratio >= 1) {
+        if (autoPageBarRef.current) {
+          autoPageBarRef.current.style.transform = "scaleX(0)";
+        }
+        advanceAutoPage();
+        return;
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      if (autoPageBarRef.current) {
+        autoPageBarRef.current.style.transform = "scaleX(0)";
+      }
+    };
+  }, [
+    autoReadActive,
+    loading,
+    payload,
+    pages.length,
+    mode,
+    autoScrollLevel,
+    autoPageTenths,
+    currentPage,
+    currentSpreadIndex,
+    nextEpisode,
+    advanceAutoPage,
+    handleSwitchEpisode,
+    stopAutoRead,
+    showToast,
+  ]);
+
   const handleTriggerRandom = useCallback(
     (pool: RandomPoolKind) => {
+      stopAutoRead(true);
       if (!payload) return;
       const wid = payload.chapter.work_id;
       const cid = payload.chapter.id;
@@ -1787,7 +2096,7 @@ export function ReaderView({
         onRandomNext(pool, wid, cid, page);
       });
     },
-    [payload, flushExitProgress, onRandomNext],
+    [payload, flushExitProgress, onRandomNext, stopAutoRead],
   );
 
   const handleTriggerRandomBack = useCallback(() => {
@@ -2287,11 +2596,13 @@ export function ReaderView({
       // 2. 全模式稳定肩键：上一集 / 下一集（Q/E、[/]、Num7/Num9）
       if (matchesShortcut(e, shortcuts.prevEpisode)) {
         e.preventDefault();
+        stopAutoRead(false);
         handleGoPrevEpisode();
         return;
       }
       if (matchesShortcut(e, shortcuts.nextEpisode)) {
         e.preventDefault();
+        stopAutoRead(false);
         handleGoNextEpisode();
         return;
       }
@@ -2326,6 +2637,45 @@ export function ReaderView({
       }
 
       // 5. 收藏、清单与阅读工具快捷键
+      if (matchesShortcut(e, shortcuts.toggleAutoRead)) {
+        e.preventDefault();
+        if (e.repeat) return;
+        toggleAutoRead();
+        return;
+      }
+      // 自动阅读期间支持 Shift+Q 减慢 / Shift+E 加快（不触发一碰即停）
+      if (
+        autoReadActiveRef.current &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        (e.code === "KeyQ" || e.code === "KeyE")
+      ) {
+        e.preventDefault();
+        adjustAutoReadSpeed(e.code === "KeyE" ? 1 : -1);
+        return;
+      }
+      if (
+        !overviewOpen &&
+        !episodesOpen &&
+        !settingsOpen &&
+        matchesContextMenuShortcut(e, shortcuts)
+      ) {
+        const targetPage = pages[currentPage];
+        if (targetPage) {
+          e.preventDefault();
+          stopAutoRead(true);
+          setContextMenu({
+            x: Math.round(window.innerWidth * 0.54),
+            y: Math.round(window.innerHeight * 0.36),
+            visibleIndex: targetPage.index,
+            backendIndex: targetPage.backendIndex,
+            entryName: targetPage.entry_name,
+          });
+        }
+        return;
+      }
       if (matchesShortcut(e, shortcuts.toggleGoodDoujin)) {
         e.preventDefault();
         void handleToggleGoodDoujin();
@@ -2378,6 +2728,7 @@ export function ReaderView({
       const navDir = resolveNavDirection(e);
       if (!navDir) return;
       e.preventDefault();
+      stopAutoRead(false);
 
       if (mode === "webtoon") {
         const el = webtoonContainerRef.current;
@@ -2502,6 +2853,11 @@ export function ReaderView({
     handleCloseSafely,
     handleTriggerRandom,
     handleTriggerRandomBack,
+    toggleAutoRead,
+    adjustAutoReadSpeed,
+    stopAutoRead,
+    pages,
+    currentPage,
   ]);
 
   // 阅读器全局鼠标侧键（上一集/下一集）、中键（选集）与左右键抬起清理
@@ -2588,6 +2944,7 @@ export function ReaderView({
 
   const handleWheel = (e: React.WheelEvent) => {
     if (listPickerOpen) return;
+    stopAutoRead(false);
 
     // 1. 按住右键 + 滚轮上/下 = 普通随机 / 珍藏随机（复刻手机端双向随机手势）
     if (rightHoldRef.current.down || (e.buttons & 2) !== 0) {
@@ -3389,6 +3746,38 @@ export function ReaderView({
             />
           </div>
 
+          <div>
+            <div className="mb-1 flex justify-between text-on-surface-variant">
+              <span>{mode === "webtoon" ? "自动滚动速度" : "自动翻页间隔"}</span>
+              <span className="font-mono text-on-surface">
+                {mode === "webtoon"
+                  ? `${autoScrollLevel} 档`
+                  : `${(autoPageTenths / 10).toFixed(1)} 秒`}
+              </span>
+            </div>
+            {mode === "webtoon" ? (
+              <input
+                type="range"
+                min={1}
+                max={10}
+                step={1}
+                value={autoScrollLevel}
+                onChange={(e) => updateAutoScrollLevel(Number(e.target.value))}
+                className="w-full accent-primary"
+              />
+            ) : (
+              <input
+                type="range"
+                min={15}
+                max={150}
+                step={5}
+                value={autoPageTenths}
+                onChange={(e) => updateAutoPageTenths(Number(e.target.value))}
+                className="w-full accent-primary"
+              />
+            )}
+          </div>
+
           <div className="border-t border-outline-variant/40 pt-3">
             <button
               type="button"
@@ -3799,10 +4188,13 @@ export function ReaderView({
             const ratio = (e.clientX - rect.left) / rect.width;
             // 点击翻页与阅读拼版顺序解耦：左侧上一页，右侧下一页
             if (ratio < 0.3) {
+              stopAutoRead(false);
               stepPage(-1);
             } else if (ratio > 0.7) {
+              stopAutoRead(false);
               stepPage(1);
             } else {
+              stopAutoRead(false);
               setHudVisible((v) => !v);
             }
           }}
@@ -3923,7 +4315,10 @@ export function ReaderView({
           ref={webtoonContainerRef}
           className="flex-1 overflow-y-auto px-4 py-14"
           onDoubleClick={() => void handleToggleFullscreen()}
-          onClick={() => setHudVisible((v) => !v)}
+          onClick={() => {
+            stopAutoRead(false);
+            setHudVisible((v) => !v);
+          }}
         >
           <div
             className="mx-auto flex flex-col items-center"
@@ -3972,6 +4367,25 @@ export function ReaderView({
         </div>
       )}
 
+      {/* 自动阅读翻页模式：屏幕最顶边 2px 极细倒计时丝线（完全不挡画，不与底边章节进度线冲突） */}
+      {autoReadActive &&
+        mode !== "webtoon" &&
+        !loading &&
+        !error &&
+        payload &&
+        pages.length > 0 && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none fixed inset-x-0 top-0 z-20 h-[2px] bg-surface-container-highest/25"
+          >
+            <div
+              ref={autoPageBarRef}
+              className="h-full w-full origin-left bg-primary/85"
+              style={{ transform: "scaleX(0)" }}
+            />
+          </div>
+        )}
+
       {/* HUD 隐藏时的 Mihon 同款右下角常驻页码 + 底部 2px 进度细线（自然落位横屏边缘，不遮图） */}
       {!loading &&
         !error &&
@@ -3985,14 +4399,27 @@ export function ReaderView({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
+                stopAutoRead(false);
                 setHudVisible(true);
               }}
-              title="点击唤出阅读控制栏"
-              className="fixed right-4 bottom-3 z-20 cursor-pointer rounded-md px-1.5 py-0.5 font-mono text-xs font-bold tracking-wider text-cover-badge-fg/85 transition-opacity hover:text-cover-badge-fg [text-shadow:0_1px_3px_var(--color-reader-black),0_0_2px_var(--color-reader-black)]"
+              title={
+                autoReadActive
+                  ? "自动阅读中（点击停止并唤出控制栏）"
+                  : "点击唤出阅读控制栏"
+              }
+              className="fixed right-4 bottom-3 z-20 inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 font-mono text-xs font-bold tracking-wider text-cover-badge-fg/85 transition-opacity hover:text-cover-badge-fg [text-shadow:0_1px_3px_var(--color-reader-black),0_0_2px_var(--color-reader-black)]"
             >
-              {mode === "smart_spread" && activeSpread
-                ? `${formatSpreadLabel(activeSpread)} / ${pages.length}`
-                : `${currentPage + 1} / ${pages.length}`}
+              {autoReadActive && (
+                <span
+                  aria-label="自动阅读中"
+                  className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse shadow-[0_0_6px_var(--md-primary)]"
+                />
+              )}
+              <span>
+                {mode === "smart_spread" && activeSpread
+                  ? `${formatSpreadLabel(activeSpread)} / ${pages.length}`
+                  : `${currentPage + 1} / ${pages.length}`}
+              </span>
             </button>
 
             <div
@@ -4036,6 +4463,27 @@ export function ReaderView({
             <Grid2x2 className="h-4 w-4" />
           </button>
 
+          <button
+            type="button"
+            onClick={toggleAutoRead}
+            title={
+              autoReadActive
+                ? `停止自动阅读 (${formatShortcutLabel(shortcuts.toggleAutoRead)})`
+                : `自动阅读 (${formatShortcutLabel(shortcuts.toggleAutoRead)})`
+            }
+            className={`flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full transition-colors ${
+              autoReadActive
+                ? "bg-primary/15 text-primary hover:bg-primary/25"
+                : "text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface"
+            }`}
+          >
+            {autoReadActive ? (
+              <Pause className="h-4 w-4" />
+            ) : (
+              <Play className="h-4 w-4" />
+            )}
+          </button>
+
           <input
             type="range"
             min={0}
@@ -4046,6 +4494,7 @@ export function ReaderView({
             }
             value={mode === "smart_spread" ? currentSpreadIndex : currentPage}
             onChange={(e) => {
+              stopAutoRead(false);
               const v = Number(e.target.value);
               if (mode === "smart_spread") {
                 const target = spreads[v];
@@ -4065,72 +4514,73 @@ export function ReaderView({
         </footer>
       )}
 
-      {/* 单页右键工具菜单（对齐手机端长按菜单：设封面 / 复制 / 导出 / 删除此页） */}
+      {/* 单页右键工具菜单（复用统一 ContextMenu，支持鼠标与全键盘 W/S/↑↓ + Space/Enter 选取） */}
       {contextMenu && (
-        <div
-          onClick={(e) => e.stopPropagation()}
-          style={{ left: contextMenu.x, top: contextMenu.y }}
-          className="fixed z-50 flex w-44 flex-col overflow-hidden rounded-xl border border-outline-variant/60 bg-surface-container-high p-1.5 text-xs shadow-2xl"
-        >
-          <div className="px-2.5 py-1 text-[11px] text-on-surface-variant">
-            第 {contextMenu.visibleIndex + 1} 页
-          </div>
-          <button
-            type="button"
-            onClick={() => void handleSetCover("work")}
-            className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-on-surface hover:bg-surface-container-highest"
-          >
-            <ImageIcon className="h-3.5 w-3.5 text-primary" />
-            设为作者封面
-          </button>
-          {payload?.chapter.folder_id && (
-            <button
-              type="button"
-              onClick={() => void handleSetCover("folder")}
-              className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-on-surface hover:bg-surface-container-highest"
-            >
-              <FolderOpen className="h-3.5 w-3.5 text-primary" />
-              设为作品文件夹封面
-            </button>
-          )}
-          <button
-            type="button"
-            onClick={() => void handleSetCover("chapter")}
-            className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-on-surface hover:bg-surface-container-highest"
-          >
-            <ImageIcon className="h-3.5 w-3.5 text-on-surface-variant" />
-            设为本篇封面
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleCopyPage()}
-            className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-on-surface hover:bg-surface-container-highest"
-          >
-            <Copy className="h-3.5 w-3.5 text-on-surface-variant" />
-            复制图片
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleExportPage()}
-            className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left text-on-surface hover:bg-surface-container-highest"
-          >
-            <Download className="h-3.5 w-3.5 text-on-surface-variant" />
-            导出原图
-          </button>
-          {canDeleteCurrentChapterPages && pages.length > 1 && (
-            <>
-              <div className="my-1 h-px bg-outline-variant/45" />
-              <button
-                type="button"
-                onClick={handleDeleteSinglePage}
-                className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-left font-medium text-error hover:bg-error-container hover:text-on-error-container"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                删除此页
-              </button>
-            </>
-          )}
-        </div>
+        <ContextMenu
+          x={contextMenu.x}
+          y={contextMenu.y}
+          header={`第 ${contextMenu.visibleIndex + 1} 页`}
+          onClose={() => setContextMenu(null)}
+          entries={(() => {
+            const items: ContextMenuEntry[] = [
+              {
+                type: "item",
+                id: "cover-work",
+                label: "设为作者封面",
+                icon: ImageIcon,
+                iconClassName: "text-primary",
+                onSelect: () => void handleSetCover("work"),
+              },
+            ];
+            if (payload?.chapter.folder_id) {
+              items.push({
+                type: "item",
+                id: "cover-folder",
+                label: "设为作品文件夹封面",
+                icon: FolderOpen,
+                iconClassName: "text-primary",
+                onSelect: () => void handleSetCover("folder"),
+              });
+            }
+            items.push(
+              {
+                type: "item",
+                id: "cover-chapter",
+                label: "设为本篇封面",
+                icon: ImageIcon,
+                onSelect: () => void handleSetCover("chapter"),
+              },
+              {
+                type: "item",
+                id: "copy-page",
+                label: "复制图片",
+                icon: Copy,
+                onSelect: () => void handleCopyPage(),
+              },
+              {
+                type: "item",
+                id: "export-page",
+                label: "导出原图",
+                icon: Download,
+                onSelect: () => void handleExportPage(),
+              },
+            );
+            if (canDeleteCurrentChapterPages && pages.length > 1) {
+              items.push(
+                { type: "divider", id: "div-delete" },
+                {
+                  type: "item",
+                  id: "delete-page",
+                  label: "删除此页",
+                  icon: Trash2,
+                  danger: true,
+                  onSelect: handleDeleteSinglePage,
+                },
+              );
+            }
+            return items;
+          })()}
+        />
       )}
 
       {/* 加入个人清单弹窗 */}

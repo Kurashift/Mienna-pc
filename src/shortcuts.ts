@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 export type ShortcutAction =
   | "goBack"
   | "confirm"
+  | "openContextMenu"
   | "prevEpisode"
   | "nextEpisode"
   | "toggleFullscreen"
@@ -16,7 +17,8 @@ export type ShortcutAction =
   | "toggleOverview"
   | "toggleHud"
   | "cycleMode"
-  | "toggleOffset";
+  | "toggleOffset"
+  | "toggleAutoRead";
 
 export type ShortcutScope = "global" | "shelf" | "reader";
 export type ShortcutGroup = "navigation" | "random" | "reader";
@@ -57,6 +59,14 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
     scope: "global",
     group: "navigation",
     defaultKeys: ["Space", "Enter", "Numpad5"],
+  },
+  {
+    action: "openContextMenu",
+    label: "右键菜单",
+    hint: "在当前焦点卡片或阅读正文弹出右键菜单（同步兼容硬件 Menu 键）",
+    scope: "global",
+    group: "navigation",
+    defaultKeys: ["B", "=", "NumpadAdd"],
   },
   {
     action: "prevEpisode",
@@ -163,6 +173,14 @@ export const SHORTCUT_DEFS: ShortcutDef[] = [
     scope: "reader",
     group: "reader",
     defaultKeys: ["O"],
+  },
+  {
+    action: "toggleAutoRead",
+    label: "自动阅读",
+    hint: "翻页模式定时自动翻页 / 条漫模式匀速滚动（Shift+Q / Shift+E 调速）",
+    scope: "reader",
+    group: "reader",
+    defaultKeys: ["T"],
   },
 ];
 
@@ -294,6 +312,8 @@ export function resolvePhysicalKeyToken(e: KeyboardEvent): string {
       return "NumpadMultiply";
     case "NumpadDivide":
       return "NumpadDivide";
+    case "ContextMenu":
+      return "ContextMenu";
     default:
       break;
   }
@@ -376,6 +396,23 @@ export function matchesShortcut(
   return matchesSingleBinding(e, bindings);
 }
 
+/** 判断当前按键事件是否命中右键菜单快捷键（含硬件 Menu 键兜底）。 */
+export function matchesContextMenuShortcut(
+  e: KeyboardEvent,
+  shortcuts: ShortcutMap,
+): boolean {
+  if (
+    e.code === "ContextMenu" &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    !e.metaKey &&
+    !e.shiftKey
+  ) {
+    return true;
+  }
+  return matchesShortcut(e, shortcuts.openContextMenu);
+}
+
 /** 判断当前按键事件是否命中 `Shift + 指定无修饰绑定`（例如 `Shift+Space` / `Shift+Enter`）。 */
 export function matchesShortcutWithShift(
   e: KeyboardEvent,
@@ -411,6 +448,7 @@ function formatSingleBinding(binding: string): string {
     .replace(/\bArrowLeft\b/g, "←")
     .replace(/\bArrowRight\b/g, "→")
     .replace(/\bArrowUp\b/g, "↑")
+    .replace(/\bContextMenu\b/g, "Menu")
     .replace(/\bArrowDown\b/g, "↓");
 }
 

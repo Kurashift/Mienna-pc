@@ -87,6 +87,7 @@ import { CategoryPickerModal } from "./CategoryPickerModal";
 import {
   ConfirmDialog,
   ContextMenu,
+  getCardContextMenuAnchor,
   PromptDialog,
   type ContextMenuEntry,
 } from "./ContextMenu";
@@ -107,6 +108,7 @@ import { getPersonalListColor, getPersonalListIcon } from "./personalListTheme";
 import {
   formatShortcutLabel,
   isEditableElement,
+  matchesContextMenuShortcut,
   matchesShortcut,
   useShortcuts,
 } from "../shortcuts";
@@ -895,6 +897,21 @@ export function LibraryView({
         }
       }
       if (hasModalOpen) return;
+      if (
+        matchesContextMenuShortcut(e, shortcuts) &&
+        kbNav.activeFocusIndex !== null
+      ) {
+        const work = navOrderedWorks[kbNav.activeFocusIndex];
+        if (work) {
+          e.preventDefault();
+          const anchor = getCardContextMenuAnchor(
+            galleryScrollRef.current,
+            kbNav.activeFocusIndex,
+          );
+          setContextMenu({ x: anchor.x, y: anchor.y, work });
+        }
+        return;
+      }
       if (matchesShortcut(e, shortcuts.focusSearch)) {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -914,6 +931,7 @@ export function LibraryView({
     shortcuts,
     marquee,
     kbNav,
+    navOrderedWorks,
     queryText,
     setQueryText,
     onRandomPick,

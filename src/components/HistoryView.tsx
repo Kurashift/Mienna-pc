@@ -40,12 +40,14 @@ import { computeChapterProgressUi } from "../reader/readingSession";
 import {
   formatShortcutLabel,
   isEditableElement,
+  matchesContextMenuShortcut,
   matchesShortcut,
   useShortcuts,
 } from "../shortcuts";
 import {
   ConfirmDialog,
   ContextMenu,
+  getCardContextMenuAnchor,
   type ContextMenuEntry,
 } from "./ContextMenu";
 import { CoverImage } from "./CoverImage";
@@ -365,6 +367,22 @@ export function HistoryView({
       }
       if (hasOverlayOpen) return;
 
+      if (
+        matchesContextMenuShortcut(e, shortcuts) &&
+        kbNav.activeFocusIndex !== null
+      ) {
+        const entry = flatEntries[kbNav.activeFocusIndex];
+        if (entry) {
+          e.preventDefault();
+          const anchor = getCardContextMenuAnchor(
+            scrollRef.current,
+            kbNav.activeFocusIndex,
+          );
+          setMenuState({ x: anchor.x, y: anchor.y, entry });
+        }
+        return;
+      }
+
       if (matchesShortcut(e, shortcuts.focusSearch)) {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -385,10 +403,9 @@ export function HistoryView({
     listPickerChapter,
     confirmClearOpen,
     groupMode,
-    shortcuts.goBack,
-    shortcuts.focusSearch,
-    shortcuts.prevEpisode,
-    shortcuts.nextEpisode,
+    shortcuts,
+    kbNav.activeFocusIndex,
+    flatEntries,
     updateGroupMode,
     onBackToLibrary,
   ]);

@@ -68,12 +68,14 @@ import { computeChapterProgressUi } from "../reader/readingSession";
 import {
   formatShortcutLabel,
   isEditableElement,
+  matchesContextMenuShortcut,
   matchesShortcut,
   useShortcuts,
 } from "../shortcuts";
 import {
   ConfirmDialog,
   ContextMenu,
+  getCardContextMenuAnchor,
   PromptDialog,
   type ContextMenuEntry,
 } from "./ContextMenu";
@@ -970,6 +972,50 @@ export function PersonalListsView({
 
       if (hasListOverlayOpen || marquee.selectionMode) return;
 
+      if (
+        matchesContextMenuShortcut(e, shortcuts) &&
+        kbNav.activeFocusIndex !== null
+      ) {
+        const idx = kbNav.activeFocusIndex;
+        const anchor = getCardContextMenuAnchor(scrollRef.current, idx);
+        if (activeTab.kind === "list") {
+          const node = visibleListNodesFlat[idx];
+          if (node) {
+            e.preventDefault();
+            if (node.kind === "entry") {
+              setEntryMenu({ x: anchor.x, y: anchor.y, entry: node.entry });
+            } else {
+              setFolderNodeMenu({
+                kind: "list_folder",
+                x: anchor.x,
+                y: anchor.y,
+                node,
+              });
+            }
+          }
+        } else {
+          const node = visibleChapterNodesFlat[idx];
+          if (node) {
+            e.preventDefault();
+            if (node.kind === "chapter") {
+              setChapterMenu({
+                x: anchor.x,
+                y: anchor.y,
+                chapter: node.chapter,
+              });
+            } else {
+              setFolderNodeMenu({
+                kind: "chapter_folder",
+                x: anchor.x,
+                y: anchor.y,
+                node,
+              });
+            }
+          }
+        }
+        return;
+      }
+
       if (matchesShortcut(e, shortcuts.focusSearch)) {
         e.preventDefault();
         searchInputRef.current?.focus();
@@ -1031,6 +1077,10 @@ export function PersonalListsView({
     editor,
     lists,
     activeTab,
+    shortcuts,
+    kbNav.activeFocusIndex,
+    visibleListNodesFlat,
+    visibleChapterNodesFlat,
     shortcuts.goBack,
     shortcuts.focusSearch,
     shortcuts.prevEpisode,

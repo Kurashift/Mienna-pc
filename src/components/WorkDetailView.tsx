@@ -100,6 +100,7 @@ import { useKeyboardReorder } from "../hooks/useKeyboardReorder";
 import type { ShowUndoFn } from "../hooks/useUndoPill";
 import {
   isEditableElement,
+  matchesContextMenuShortcut,
   matchesShortcut,
   useShortcuts,
 } from "../shortcuts";
@@ -108,6 +109,7 @@ import { CategoryPickerModal } from "./CategoryPickerModal";
 import {
   ConfirmDialog,
   ContextMenu,
+  getCardContextMenuAnchor,
   PromptDialog,
   type ContextMenuEntry,
 } from "./ContextMenu";
@@ -1052,6 +1054,58 @@ export function WorkDetailView({
       }
     }
   };
+
+  // 键盘三手右键菜单：焦点落在篇目或文件夹卡片上时按 B / = / Num+（或 Menu 键）弹出操作菜单
+  useEffect(() => {
+    if (
+      suspended ||
+      hasDetailModalOpen ||
+      marquee.selectionMode ||
+      kbReorder.isGrabbing
+    ) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditableElement(e.target)) return;
+      if (!matchesContextMenuShortcut(e, shortcuts)) return;
+      const idx = detailKbNav.activeFocusIndex;
+      if (idx === null) return;
+      const anchor = getCardContextMenuAnchor(chapterScrollRef.current, idx);
+      if (activeFolder) {
+        const ch = renderedChapters[idx];
+        if (ch) {
+          e.preventDefault();
+          setChapterMenu({ x: anchor.x, y: anchor.y, chapter: ch });
+        }
+      } else {
+        const entry = renderedTopEntries[idx];
+        if (!entry) return;
+        e.preventDefault();
+        if (entry.kind === "folder") {
+          setFolderMenu({
+            x: anchor.x,
+            y: anchor.y,
+            folder: entry.folder,
+            chapters: folderChaptersMap.get(entry.folder.rel_path) ?? [],
+          });
+        } else {
+          setChapterMenu({ x: anchor.x, y: anchor.y, chapter: entry.chapter });
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    suspended,
+    hasDetailModalOpen,
+    marquee.selectionMode,
+    kbReorder.isGrabbing,
+    shortcuts,
+    detailKbNav.activeFocusIndex,
+    activeFolder,
+    renderedChapters,
+    renderedTopEntries,
+  ]);
 
   const renderedOrderSig = useMemo(
     () =>
