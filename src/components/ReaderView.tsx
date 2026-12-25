@@ -2544,7 +2544,7 @@ export function ReaderView({
   }, [workChapters.length]);
 
   // 选集抽屉单手键盘导航（WASD / 方向键 / Num8426 + Space/Enter/Num5 确认切集）
-  const episodesNav = useKeyboardGridNav({
+  useKeyboardGridNav({
     containerRef: episodesScrollRef,
     itemCount: drawerChapters.length,
     shortcuts,
@@ -2565,7 +2565,7 @@ export function ReaderView({
   });
 
   // 缩略页总览单手键盘导航（WASD / 方向键 / Num8426 + Space/Enter/Num5 跳页或勾选）
-  const overviewNav = useKeyboardGridNav({
+  useKeyboardGridNav({
     containerRef: overviewScrollRef,
     itemCount: pages.length,
     shortcuts,
@@ -4181,7 +4181,6 @@ export function ReaderView({
                 {drawerChapters.map((ch, idx) => {
                   const fullIdx = workChapters.findIndex((item) => item.id === ch.id);
                   const active = ch.id === chapterId;
-                  const kbFocused = episodesNav.activeFocusIndex === idx;
                   const prevFolder =
                     idx > 0 ? drawerChapters[idx - 1]?.folder_rel_path ?? null : null;
                   const curFolder = ch.folder_rel_path ?? null;
@@ -4217,11 +4216,9 @@ export function ReaderView({
                         className={`flex w-full cursor-pointer items-center gap-3 rounded-xl p-2 text-left transition-colors ${
                           curFolder ? "pl-3" : ""
                         } ${
-                          kbFocused
-                            ? "bg-secondary-container/90 ring-2 ring-primary"
-                            : active
-                              ? "bg-secondary-container/80 ring-1 ring-primary"
-                              : "bg-surface-container-low hover:bg-surface-container-high"
+                          active
+                            ? "bg-secondary-container/80 ring-1 ring-primary"
+                            : "bg-surface-container-low hover:bg-surface-container-high"
                         }`}
                       >
                         <div className="relative h-15 w-10 shrink-0 overflow-hidden rounded">
@@ -4349,7 +4346,6 @@ export function ReaderView({
                     ? activeSpread.pages.includes(p.index)
                     : p.index === currentPage;
                 const isSelected = overviewSelectedEntries.has(p.entry_name);
-                const isKbFocused = overviewNav.activeFocusIndex === p.index;
                 return (
                   <button
                     key={p.entry_name}
@@ -4363,14 +4359,10 @@ export function ReaderView({
                     }
                     className={`group relative flex cursor-pointer flex-col overflow-hidden rounded-lg bg-surface-container p-1 transition-all ${
                       overviewSelectMode && isSelected
-                        ? isKbFocused
-                          ? "ring-2 ring-error ring-offset-2 ring-offset-background"
-                          : "ring-2 ring-error"
-                        : isKbFocused
-                          ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                          : isActive
-                            ? "ring-2 ring-primary/70"
-                            : "hover:bg-surface-container-high"
+                        ? "ring-2 ring-error"
+                        : isActive
+                          ? "ring-2 ring-primary/70"
+                          : "hover:bg-surface-container-high"
                     }`}
                   >
                     <div className="relative flex aspect-[2/3] w-full items-center justify-center overflow-hidden rounded bg-surface-container-lowest">

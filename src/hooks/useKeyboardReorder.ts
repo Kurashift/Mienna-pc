@@ -20,8 +20,8 @@ interface UseKeyboardReorderOptions {
   containerRef: RefObject<HTMLElement | null>;
   /** 当前展示的有序 gestureId 列表（篇目正 ID / 文件夹负 ID） */
   orderedIds: number[];
-  /** 当前处于激活态的键盘焦点下标（null 表示未处于键盘导航态） */
-  activeFocusIndex: number | null;
+  /** 读取当前处于激活态的键盘焦点下标（null 表示未处于键盘导航态） */
+  getActiveFocusIndex: () => number | null;
   layout: "grid" | "list";
   shortcuts: ShortcutMap;
   /** 外部禁用（弹窗/多选/阅读器/条目不足 2 个等） */
@@ -134,7 +134,7 @@ const HOLD_ARM_MS = 220;
 export function useKeyboardReorder({
   containerRef,
   orderedIds,
-  activeFocusIndex,
+  getActiveFocusIndex,
   layout,
   shortcuts,
   disabled = false,
@@ -157,8 +157,8 @@ export function useKeyboardReorder({
 
   const orderedIdsRef = useRef(orderedIds);
   orderedIdsRef.current = orderedIds;
-  const activeFocusRef = useRef(activeFocusIndex);
-  activeFocusRef.current = activeFocusIndex;
+  const getActiveFocusRef = useRef(getActiveFocusIndex);
+  getActiveFocusRef.current = getActiveFocusIndex;
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
   const shortcutsRef = useRef(shortcuts);
@@ -319,7 +319,7 @@ export function useKeyboardReorder({
         !e.metaKey &&
         !e.shiftKey
       ) {
-        const focusIdx = activeFocusRef.current;
+        const focusIdx = getActiveFocusRef.current();
         const ids = orderedIdsRef.current;
         if (focusIdx === null || focusIdx < 0 || focusIdx >= ids.length) {
           return;

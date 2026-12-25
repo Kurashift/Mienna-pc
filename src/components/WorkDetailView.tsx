@@ -1090,7 +1090,7 @@ export function WorkDetailView({
   const kbReorder = useKeyboardReorder({
     containerRef: chapterScrollRef,
     orderedIds: visibleGestureIds,
-    activeFocusIndex: detailKbNav.activeFocusIndex,
+    getActiveFocusIndex: detailKbNav.getActiveFocusIndex,
     layout: chapterView === "list" ? "list" : "grid",
     shortcuts,
     disabled:
@@ -1169,7 +1169,7 @@ export function WorkDetailView({
     const onKeyDown = (e: KeyboardEvent) => {
       if (isEditableElement(e.target)) return;
       if (!matchesContextMenuShortcut(e, shortcuts)) return;
-      const idx = detailKbNav.activeFocusIndex;
+      const idx = detailKbNav.getActiveFocusIndex();
       if (idx === null) return;
       const anchor = getCardContextMenuAnchor(chapterScrollRef.current, idx);
       if (activeFolder) {
@@ -1202,7 +1202,7 @@ export function WorkDetailView({
     marquee.selectionMode,
     kbReorder.isGrabbing,
     shortcuts,
-    detailKbNav.activeFocusIndex,
+    detailKbNav,
     activeFolder,
     renderedChapters,
     renderedTopEntries,
@@ -2011,7 +2011,6 @@ export function WorkDetailView({
         showFallbackFlag);
 
     const isSelected = marquee.selectedIds.has(ch.id);
-    const isKbFocused = detailKbNav.activeFocusIndex === idx;
     const swipe =
       gestures.swipeState?.id === ch.id ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === ch.id;
@@ -2062,11 +2061,9 @@ export function WorkDetailView({
               ? "z-20 scale-[1.035] rounded-lg ring-2 ring-primary ring-offset-2 ring-offset-background shadow-[0_12px_28px_rgba(0,0,0,0.48)]"
               : isSelected
                 ? SELECTED_GRID_CARD_CLASS
-                : isKbFocused
-                  ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                  : isChCoverHover
-                    ? "ring-2 ring-primary"
-                    : ""
+                : isChCoverHover
+                  ? "ring-2 ring-primary"
+                  : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -2218,7 +2215,6 @@ export function WorkDetailView({
     const swipe = gestures.swipeState?.id === gid ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === gid;
     const isKbGrabbed = kbReorder.reorderState?.grabbedId === gid;
-    const isKbFocused = detailKbNav.activeFocusIndex === idx;
     const isCoverHover =
       coverHoverTarget?.kind === "folder" && coverHoverTarget.id === folder.id;
 
@@ -2264,7 +2260,7 @@ export function WorkDetailView({
               ? "z-20 scale-[1.035] rounded-lg ring-2 ring-primary ring-offset-2 ring-offset-background shadow-[0_12px_28px_rgba(0,0,0,0.48)]"
               : isSelected
                 ? SELECTED_GRID_CARD_CLASS
-                : isCoverHover || isKbFocused
+                : isCoverHover
                   ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
                   : ""
         }`}
@@ -2395,8 +2391,6 @@ export function WorkDetailView({
     const isDragged = gestures.reorderState?.draggedId === ch.id;
     const isKbGrabbed = kbReorder.reorderState?.grabbedId === ch.id;
 
-    const isKbFocused = detailKbNav.activeFocusIndex === idx;
-
     return (
       <div
         key={`ch-${ch.id}`}
@@ -2438,9 +2432,7 @@ export function WorkDetailView({
             ? "border-y border-dashed border-primary/60 bg-primary/10 opacity-40"
             : isKbGrabbed
               ? "z-20 bg-primary/15 ring-2 ring-inset ring-primary shadow-md"
-              : isKbFocused
-                ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
-                : ""
+              : ""
         }`}
       >
         {swipe && swipe.dx !== 0 && (
@@ -2622,8 +2614,6 @@ export function WorkDetailView({
     const isDragged = gestures.reorderState?.draggedId === gid;
     const isKbGrabbed = kbReorder.reorderState?.grabbedId === gid;
 
-    const isKbFocused = detailKbNav.activeFocusIndex === idx;
-
     return (
       <div
         key={`fld-${folder.id}`}
@@ -2664,9 +2654,7 @@ export function WorkDetailView({
             ? "border-y border-dashed border-primary/60 bg-primary/10 opacity-40"
             : isKbGrabbed
               ? "z-20 bg-primary/15 ring-2 ring-inset ring-primary shadow-md"
-              : isKbFocused
-                ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
-                : ""
+              : ""
         }`}
       >
         {swipe && swipe.dx !== 0 && (

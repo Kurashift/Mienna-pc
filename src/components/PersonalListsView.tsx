@@ -975,48 +975,47 @@ export function PersonalListsView({
 
       if (hasListOverlayOpen || marquee.selectionMode) return;
 
-      if (
-        matchesContextMenuShortcut(e, shortcuts) &&
-        kbNav.activeFocusIndex !== null
-      ) {
-        const idx = kbNav.activeFocusIndex;
-        const anchor = getCardContextMenuAnchor(scrollRef.current, idx);
-        if (activeTab.kind === "list") {
-          const node = visibleListNodesFlat[idx];
-          if (node) {
-            e.preventDefault();
-            if (node.kind === "entry") {
-              setEntryMenu({ x: anchor.x, y: anchor.y, entry: node.entry });
-            } else {
-              setFolderNodeMenu({
-                kind: "list_folder",
-                x: anchor.x,
-                y: anchor.y,
-                node,
-              });
+      if (matchesContextMenuShortcut(e, shortcuts)) {
+        const idx = kbNav.getActiveFocusIndex();
+        if (idx !== null) {
+          const anchor = getCardContextMenuAnchor(scrollRef.current, idx);
+          if (activeTab.kind === "list") {
+            const node = visibleListNodesFlat[idx];
+            if (node) {
+              e.preventDefault();
+              if (node.kind === "entry") {
+                setEntryMenu({ x: anchor.x, y: anchor.y, entry: node.entry });
+              } else {
+                setFolderNodeMenu({
+                  kind: "list_folder",
+                  x: anchor.x,
+                  y: anchor.y,
+                  node,
+                });
+              }
+            }
+          } else {
+            const node = visibleChapterNodesFlat[idx];
+            if (node) {
+              e.preventDefault();
+              if (node.kind === "chapter") {
+                setChapterMenu({
+                  x: anchor.x,
+                  y: anchor.y,
+                  chapter: node.chapter,
+                });
+              } else {
+                setFolderNodeMenu({
+                  kind: "chapter_folder",
+                  x: anchor.x,
+                  y: anchor.y,
+                  node,
+                });
+              }
             }
           }
-        } else {
-          const node = visibleChapterNodesFlat[idx];
-          if (node) {
-            e.preventDefault();
-            if (node.kind === "chapter") {
-              setChapterMenu({
-                x: anchor.x,
-                y: anchor.y,
-                chapter: node.chapter,
-              });
-            } else {
-              setFolderNodeMenu({
-                kind: "chapter_folder",
-                x: anchor.x,
-                y: anchor.y,
-                node,
-              });
-            }
-          }
+          return;
         }
-        return;
       }
 
       if (matchesShortcut(e, shortcuts.focusSearch)) {
@@ -1081,7 +1080,7 @@ export function PersonalListsView({
     lists,
     activeTab,
     shortcuts,
-    kbNav.activeFocusIndex,
+    kbNav,
     visibleListNodesFlat,
     visibleChapterNodesFlat,
     shortcuts.goBack,
@@ -1566,7 +1565,6 @@ export function PersonalListsView({
       : entry.work_title;
     const selKey = `e:${entry.id}`;
     const navIdx = navIndexByKey.get(selKey) ?? -1;
-    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(selKey);
     const prog =
       isChapter && entry.chapter_page_count
@@ -1597,11 +1595,7 @@ export function PersonalListsView({
           setEntryMenu({ x: e.clientX, y: e.clientY, entry });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected
-            ? SELECTED_GRID_CARD_CLASS
-            : isKbFocused
-              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-              : ""
+          isSelected ? SELECTED_GRID_CARD_CLASS : ""
         }`}
       >
         <div
@@ -1701,7 +1695,6 @@ export function PersonalListsView({
       : entry.work_title;
     const selKey = `e:${entry.id}`;
     const navIdx = navIndexByKey.get(selKey) ?? -1;
-    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(selKey);
 
     return (
@@ -1725,9 +1718,7 @@ export function PersonalListsView({
         className={`group relative flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
-            : isKbFocused
-              ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
-              : "hover:bg-surface-container-high"
+            : "hover:bg-surface-container-high"
         }`}
       >
         {marquee.selectionMode && (
@@ -1786,7 +1777,6 @@ export function PersonalListsView({
         : (ch.marked_read_at ?? ch.last_read_at);
     const selKey = `c:${ch.id}`;
     const navIdx = navIndexByKey.get(selKey) ?? -1;
-    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(selKey);
 
     return (
@@ -1804,11 +1794,7 @@ export function PersonalListsView({
           setChapterMenu({ x: e.clientX, y: e.clientY, chapter: ch });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected
-            ? SELECTED_GRID_CARD_CLASS
-            : isKbFocused
-              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-              : ""
+          isSelected ? SELECTED_GRID_CARD_CLASS : ""
         }`}
       >
         <div
@@ -1912,7 +1898,6 @@ export function PersonalListsView({
         : (ch.marked_read_at ?? ch.last_read_at);
     const selKey = `c:${ch.id}`;
     const navIdx = navIndexByKey.get(selKey) ?? -1;
-    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(selKey);
 
     return (
@@ -1932,9 +1917,7 @@ export function PersonalListsView({
         className={`relative flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
-            : isKbFocused
-              ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
-              : "hover:bg-surface-container-high"
+            : "hover:bg-surface-container-high"
         }`}
       >
         {marquee.selectionMode && (
@@ -1999,7 +1982,6 @@ export function PersonalListsView({
         ? `${node.entries.length}/${node.episodeTotal} 话`
         : `${node.entries.length} 话`;
     const navIdx = navIndexByKey.get(node.key) ?? -1;
-    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(node.key);
     return (
       <article
@@ -2028,11 +2010,7 @@ export function PersonalListsView({
           });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected
-            ? SELECTED_GRID_CARD_CLASS
-            : isKbFocused
-              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-              : ""
+          isSelected ? SELECTED_GRID_CARD_CLASS : ""
         }`}
       >
         <div
@@ -2090,7 +2068,6 @@ export function PersonalListsView({
         ? `${node.entries.length}/${node.episodeTotal} 话`
         : `${node.entries.length} 话`;
     const navIdx = navIndexByKey.get(node.key) ?? -1;
-    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(node.key);
     return (
       <div
@@ -2121,9 +2098,7 @@ export function PersonalListsView({
         className={`group relative flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
-            : isKbFocused
-              ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
-              : "hover:bg-surface-container-high"
+            : "hover:bg-surface-container-high"
         }`}
       >
         {marquee.selectionMode && (
@@ -2168,7 +2143,6 @@ export function PersonalListsView({
       ? folderCoverUrl(node.folderId)
       : chapterCoverUrl(first.id, first.cover_version);
     const navIdx = navIndexByKey.get(node.key) ?? -1;
-    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(node.key);
     return (
       <article
@@ -2196,11 +2170,7 @@ export function PersonalListsView({
           });
         }}
         className={`group relative flex cursor-pointer flex-col rounded transition-shadow select-none ${
-          isSelected
-            ? SELECTED_GRID_CARD_CLASS
-            : isKbFocused
-              ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-              : ""
+          isSelected ? SELECTED_GRID_CARD_CLASS : ""
         }`}
       >
         <div
@@ -2258,7 +2228,6 @@ export function PersonalListsView({
       ? folderCoverUrl(node.folderId)
       : chapterCoverUrl(first.id, first.cover_version);
     const navIdx = navIndexByKey.get(node.key) ?? -1;
-    const isKbFocused = navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
     const isSelected = marquee.selectedIds.has(node.key);
     return (
       <div
@@ -2288,9 +2257,7 @@ export function PersonalListsView({
         className={`relative flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
-            : isKbFocused
-              ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
-              : "hover:bg-surface-container-high"
+            : "hover:bg-surface-container-high"
         }`}
       >
         {marquee.selectionMode && (

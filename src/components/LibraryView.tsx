@@ -904,7 +904,7 @@ export function LibraryView({
           marquee.clearSelection();
           return;
         }
-        if (kbNav.keyboardActive) {
+        if (kbNav.isKeyboardActive()) {
           kbNav.setKeyboardActive(false);
           return;
         }
@@ -916,20 +916,20 @@ export function LibraryView({
         return;
       }
       if (hasModalOpen) return;
-      if (
-        matchesContextMenuShortcut(e, shortcuts) &&
-        kbNav.activeFocusIndex !== null
-      ) {
-        const work = navOrderedWorks[kbNav.activeFocusIndex];
-        if (work) {
-          e.preventDefault();
-          const anchor = getCardContextMenuAnchor(
-            galleryScrollRef.current,
-            kbNav.activeFocusIndex,
-          );
-          setContextMenu({ x: anchor.x, y: anchor.y, work });
+      if (matchesContextMenuShortcut(e, shortcuts)) {
+        const activeIdx = kbNav.getActiveFocusIndex();
+        if (activeIdx !== null) {
+          const work = navOrderedWorks[activeIdx];
+          if (work) {
+            e.preventDefault();
+            const anchor = getCardContextMenuAnchor(
+              galleryScrollRef.current,
+              activeIdx,
+            );
+            setContextMenu({ x: anchor.x, y: anchor.y, work });
+          }
+          return;
         }
-        return;
       }
       if (matchesShortcut(e, shortcuts.focusSearch)) {
         e.preventDefault();
@@ -1972,7 +1972,6 @@ export function LibraryView({
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
                   const navIdx = navIndexMap.get(work.id) ?? idx;
-                  const isKbFocused = kbNav.activeFocusIndex === navIdx;
                   const pct =
                     work.chapter_count > 0
                       ? Math.round(
@@ -1996,9 +1995,7 @@ export function LibraryView({
                       className={`group relative flex min-h-[68px] shrink-0 cursor-pointer items-center gap-3.5 px-4 py-2 transition-colors select-none ${
                         isSelected
                           ? SELECTED_LIST_ROW_CLASS
-                          : isKbFocused
-                            ? "bg-secondary-container/50 ring-2 ring-inset ring-primary/85"
-                            : "hover:bg-surface-container-high"
+                          : "hover:bg-surface-container-high"
                       }`}
                     >
                       {locatedSeq !== null && (
@@ -2133,7 +2130,6 @@ export function LibraryView({
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
                   const navIdx = navIndexMap.get(work.id) ?? idx;
-                  const isKbFocused = kbNav.activeFocusIndex === navIdx;
                   return (
                     <article
                       key={work.id}
@@ -2149,11 +2145,7 @@ export function LibraryView({
                         setContextMenu({ x: e.clientX, y: e.clientY, work });
                       }}
                       className={`group relative flex cursor-pointer flex-col rounded transition-transform duration-200 select-none ${
-                        isSelected
-                          ? SELECTED_GRID_CARD_CLASS
-                          : isKbFocused
-                            ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                            : ""
+                        isSelected ? SELECTED_GRID_CARD_CLASS : ""
                       } ${locatedSeq !== null ? "z-10 scale-[1.018]" : ""}`}
                     >
                       {locatedSeq !== null && (

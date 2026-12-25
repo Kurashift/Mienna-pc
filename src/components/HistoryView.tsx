@@ -355,20 +355,20 @@ export function HistoryView({
       }
       if (hasOverlayOpen) return;
 
-      if (
-        matchesContextMenuShortcut(e, shortcuts) &&
-        kbNav.activeFocusIndex !== null
-      ) {
-        const entry = flatEntries[kbNav.activeFocusIndex];
-        if (entry) {
-          e.preventDefault();
-          const anchor = getCardContextMenuAnchor(
-            scrollRef.current,
-            kbNav.activeFocusIndex,
-          );
-          setMenuState({ x: anchor.x, y: anchor.y, entry });
+      if (matchesContextMenuShortcut(e, shortcuts)) {
+        const activeIdx = kbNav.getActiveFocusIndex();
+        if (activeIdx !== null) {
+          const entry = flatEntries[activeIdx];
+          if (entry) {
+            e.preventDefault();
+            const anchor = getCardContextMenuAnchor(
+              scrollRef.current,
+              activeIdx,
+            );
+            setMenuState({ x: anchor.x, y: anchor.y, entry });
+          }
+          return;
         }
-        return;
       }
 
       if (matchesShortcut(e, shortcuts.focusSearch)) {
@@ -392,7 +392,7 @@ export function HistoryView({
     confirmClearOpen,
     groupMode,
     shortcuts,
-    kbNav.activeFocusIndex,
+    kbNav,
     flatEntries,
     updateGroupMode,
     onBackToLibrary,
@@ -658,8 +658,6 @@ export function HistoryView({
                   {group.entries.map((entry) => {
                     const ch = entry.chapter;
                     const navIdx = entryIndexMap.get(entry.entry_key) ?? -1;
-                    const isKbFocused =
-                      navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
                     const prog = ch
                       ? computeChapterProgressUi(
                           ch.read_page,
@@ -688,10 +686,6 @@ export function HistoryView({
                           });
                         }}
                         className={`group relative flex shrink-0 items-center gap-4 px-4 py-3 transition-colors ${
-                          isKbFocused
-                            ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
-                            : ""
-                        } ${
                           ch
                             ? "cursor-pointer hover:bg-surface-container-high"
                             : "cursor-default hover:bg-surface-container/70"

@@ -117,3 +117,32 @@ div[data-selectable-card="true"][data-marquee-selected="true"] {
   outline-offset: -1.5px;
   background-color: color-mix(in srgb, var(--md-secondary) 16%, transparent);
 }
+
+/* 键盘导航纯 DOM 增量焦点高亮（零 React 重渲染，稳住 500+ 卡片 120fps 丝滑滚动） */
+article[data-kb-nav-index][data-kb-focused="true"],
+button[data-kb-nav-index][data-kb-focused="true"] {
+  outline: 2px solid var(--md-primary);
+  outline-offset: 2px;
+  position: relative;
+  z-index: 10;
+}
+
+div[data-kb-nav-index][data-kb-focused="true"] {
+  background-color: color-mix(
+    in srgb,
+    var(--md-secondary-container) 52%,
+    transparent
+  );
+  outline: 2px solid color-mix(in srgb, var(--md-primary) 85%, transparent);
+  outline-offset: -2px;
+}
+
+/* 键盘导航滚动期间抑制静止鼠标下方经过的卡片反复触发缩放动画，且完全保留鼠标点击 */
+[data-kb-nav-active="true"] {
+  overflow-anchor: none;
+}
+
+[data-kb-nav-active="true"] [data-kb-nav-index] img {
+  transform: none !important;
+  transition: none !important;
+}
