@@ -411,21 +411,91 @@ fn ends_with_roman_word(body: &str) -> bool {
     saw_roman
 }
 
-fn unnumbered_title_key(title: &str) -> String {
-    let Some(suffix_start) = find_trailing_metadata_start(title) else {
-        return title.to_string();
+fn last_alphanumeric_char(s: &str) -> Option<char> {
+    s.chars().rev().find(|c| c.is_alphanumeric())
+}
+
+/// 在括号外的标题主体中寻找首个明确的副标题起手分隔符字节位置：
+/// - 全角波浪号 `～`/`〜`、直角引号 `「`/`『`
+/// - 半角波浪号 `~`（前接空白或非数字，避开 `1~7` 范围）
+/// - 空白后紧跟破折号/连字符 ` -`/` －`/` —`/` –`（绝不误伤 `CL-orz` 等词内连字符）
+fn find_subtitle_delimiter(body: &str) -> Option<usize> {
+    let mut open_round = 0i32;
+    let mut open_full_round = 0i32;
+    let mut open_square = 0i32;
+    let mut open_corner = 0i32;
+    let mut prev: Option<char> = None;
+
+    for (bi, ch) in body.char_indices() {
+        match ch {
+            '(' => open_round += 1,
+            ')' => open_round -= 1,
+            '（' => open_full_round += 1,
+            '）' => open_full_round -= 1,
+            '[' => open_square += 1,
+            ']' => open_square -= 1,
+            '【' => open_corner += 1,
+            '】' => open_corner -= 1,
+            _ => {}
+        }
+        let in_brackets =
+            open_round > 0 || open_full_round > 0 || open_square > 0 || open_corner > 0;
+        if !in_brackets && bi > 0 {
+            if matches!(ch, '～' | '〜' | '「' | '『') {
+                return Some(bi);
+            }
+            if ch == '~' && prev.is_some_and(|p| p.is_whitespace() || !p.is_ascii_digit()) {
+                return Some(bi);
+            }
+            if matches!(ch, '-' | '－' | '—' | '–') && prev.is_some_and(char::is_whitespace) {
+                return Some(bi);
+            }
+        }
+        prev = Some(ch);
+    }
+    None
+}
+
+/// 为无编号但带副标题的标题主体在首个副标题分隔符前插入虚拟序号 `0.5`，
+/// 保证排序阶：`纯本篇 (0) < 无编号带副标题首部 (0.5) < 第 1 部 (1) < 第 2 部 (2) < ...`。
+fn insert_subtitle_zero_half(raw_body: &str) -> String {
+    let Some(sub_idx) = find_subtitle_delimiter(raw_body) else {
+        return raw_body.to_string();
     };
-    if suffix_start == 0 {
-        return title.to_string();
+    let head = raw_body[..sub_idx].trim_end();
+    let last_alnum = last_alphanumeric_char(head);
+    if !head.is_empty()
+        && last_alnum.is_some_and(|c| !c.is_ascii_digit())
+        && !ends_with_roman_word(head)
+    {
+        format!("{head} 0.5 {}", &raw_body[sub_idx..])
+    } else {
+        raw_body.to_string()
     }
-    let title_body = title[..suffix_start].trim_end();
-    if title_body.is_empty() || title_body.chars().next_back().is_some_and(|c| c.is_ascii_digit()) {
-        return title.to_string();
+}
+
+fn unnumbered_title_key(title: &str) -> String {
+    let suffix_start = find_trailing_metadata_start(title).filter(|&pos| pos > 0);
+    let body_end = suffix_start.unwrap_or(title.len());
+    let raw_body = &title[..body_end];
+    let tail = &title[body_end..];
+
+    let body = insert_subtitle_zero_half(raw_body);
+
+    if !tail.is_empty() {
+        let body_trimmed = body.trim_end();
+        if !body_trimmed.is_empty()
+            && !body_trimmed
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_digit())
+            && !ends_with_roman_word(body_trimmed)
+        {
+            return format!("{body_trimmed}0{tail}");
+        }
     }
-    if ends_with_roman_word(title_body) {
-        return title.to_string();
-    }
-    format!("{title_body}0{}", &title[suffix_start..])
+
+    format!("{body}{tail}")
 }
 
 fn parse_chinese_number(s: &str) -> Option<u128> {
@@ -872,7 +942,8 @@ pub fn chapter_title_sort_key(title: &str) -> String {
             prefix = &prefix[..prefix.len() - open.len_utf8()];
         }
     }
-    format!("{prefix}{}", marker.sort_token)
+    let normalized_prefix = insert_subtitle_zero_half(prefix);
+    format!("{normalized_prefix}{}", marker.sort_token)
 }
 
 #[cfg(test)]
@@ -944,5 +1015,86 @@ mod tests {
             compare_title_natural(&chapter_title_sort_key(x), &chapter_title_sort_key(y))
         });
         assert_eq!(e, vec!["秘密花园II", "秘密花园X", "秘密花园12"]);
+    }
+
+    #[test]
+    fn subtitle_series_places_unnumbered_first_before_numbered_sequels() {
+        let sort_titles = |items: &mut Vec<&str>| {
+            items.sort_by(|x, y| {
+                compare_title_natural(&chapter_title_sort_key(x), &chapter_title_sort_key(y))
+                    .then_with(|| compare_title_natural(x, y))
+            });
+        };
+
+        // 真实案例：《魔王城的魅魔》三部曲
+        let mut succubus = vec![
+            "魔王城的魅魔 2 ～VS.圣骑士～ [无修]",
+            "魔王城的魅魔 3 ～VS.恩恩爱爱催眠术师～",
+            "魔王城的魅魔 ～VS.淫纹术师～ [无修]",
+        ];
+        sort_titles(&mut succubus);
+        assert_eq!(
+            succubus,
+            vec![
+                "魔王城的魅魔 ～VS.淫纹术师～ [无修]",
+                "魔王城的魅魔 2 ～VS.圣骑士～ [无修]",
+                "魔王城的魅魔 3 ～VS.恩恩爱爱催眠术师～",
+            ]
+        );
+
+        // 纯本篇 (0) < 无编号副标题 (0.5) < 续集 (2, 3)
+        let mut tiny = vec![
+            "Tiny Evil 2 [无修]",
+            "Tiny Evil - 天然抖S雌小鬼",
+            "Tiny Evil [无修]",
+            "Tiny Evil 3 [无修]",
+        ];
+        sort_titles(&mut tiny);
+        assert_eq!(
+            tiny,
+            vec![
+                "Tiny Evil [无修]",
+                "Tiny Evil - 天然抖S雌小鬼",
+                "Tiny Evil 2 [无修]",
+                "Tiny Evil 3 [无修]",
+            ]
+        );
+
+        // 纯本篇 + 多篇副标题不倒挂
+        let mut illya = vec![
+            "笼中的伊莉雅酱 ～体操服～ (魔法少女☆伊莉雅)",
+            "笼中的伊莉雅酱 (魔法少女☆伊莉雅)",
+            "笼中的伊莉雅酱 ～婚纱～ (魔法少女☆伊莉雅)",
+        ];
+        sort_titles(&mut illya);
+        assert_eq!(
+            illya,
+            vec![
+                "笼中的伊莉雅酱 (魔法少女☆伊莉雅)",
+                "笼中的伊莉雅酱 ～体操服～ (魔法少女☆伊莉雅)",
+                "笼中的伊莉雅酱 ～婚纱～ (魔法少女☆伊莉雅)",
+            ]
+        );
+
+        // 破折号与直角引号副标题 + 词内连字符不误伤 + 标点前数字不误插 0.5
+        let mut dash = vec![
+            "浊音 2 (五等分的新娘)",
+            "浊音 -咒术催眠- (咒术回战)",
+            "浊音 4 (偶像大师)",
+        ];
+        sort_titles(&mut dash);
+        assert_eq!(
+            dash,
+            vec![
+                "浊音 -咒术催眠- (咒术回战)",
+                "浊音 2 (五等分的新娘)",
+                "浊音 4 (偶像大师)",
+            ]
+        );
+
+        assert_eq!(
+            chapter_title_sort_key("括号21！～From Remilia～"),
+            "括号21！～From Remilia～0".trim_end_matches('0')
+        );
     }
 }

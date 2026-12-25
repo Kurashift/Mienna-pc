@@ -1141,7 +1141,6 @@ export function App() {
         return;
       }
       const ch = latestLocal.chapter;
-      const resumePage = ch.is_read ? 0 : ch.read_page;
       const scope = buildActiveShelfRandomScope(ch.work_id);
       setRailFocused(false);
       rememberVisitedWork(ch.work_id);
@@ -1149,12 +1148,12 @@ export function App() {
       lastReadingPosRef.current = {
         workId: ch.work_id,
         chapterId: ch.id,
-        pageIndex: resumePage,
+        pageIndex: ch.is_read ? 0 : ch.read_page,
       };
       setReaderSession({
         chapterId: ch.id,
         workId: ch.work_id,
-        initialPage: resumePage,
+        initialPage: undefined,
         entryDirection: "direct",
         randomScope: scope,
         returnToWorkDetail: shouldReturnDetail,

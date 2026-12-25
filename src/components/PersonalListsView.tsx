@@ -798,10 +798,7 @@ export function PersonalListsView({
         if (node.kind === "entry") {
           const entry = node.entry;
           if (entry.chapter_id !== null) {
-            onOpenReader(
-              entry.chapter_id,
-              entry.chapter_is_read ? 0 : (entry.chapter_read_page ?? 0),
-            );
+            onOpenReader(entry.chapter_id, undefined);
           } else {
             onOpenWork(entry.work_id);
           }
@@ -820,7 +817,7 @@ export function PersonalListsView({
         if (!node) return;
         if (node.kind === "chapter") {
           const ch = node.chapter;
-          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
+          onOpenReader(ch.id, undefined);
         } else {
           setOpenedFolderModal({
             kind: "chapters",
@@ -1273,10 +1270,7 @@ export function PersonalListsView({
         icon: isChapter ? Play : BookOpen,
         onSelect: () => {
           if (entry.chapter_id !== null) {
-            onOpenReader(
-              entry.chapter_id,
-              entry.chapter_is_read ? 0 : (entry.chapter_read_page ?? 0),
-            );
+            onOpenReader(entry.chapter_id, undefined);
           } else {
             onOpenWork(entry.work_id);
           }
@@ -1341,7 +1335,7 @@ export function PersonalListsView({
       id: "read",
       label: "打开阅读",
       icon: Play,
-      onSelect: () => onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page),
+      onSelect: () => onOpenReader(ch.id, undefined),
     },
     {
       type: "item",
@@ -1587,10 +1581,7 @@ export function PersonalListsView({
         onClick={(e) => {
           if (marquee.handleItemClick(e, selKey)) return;
           if (entry.chapter_id !== null) {
-            onOpenReader(
-              entry.chapter_id,
-              entry.chapter_is_read ? 0 : (entry.chapter_read_page ?? 0),
-            );
+            onOpenReader(entry.chapter_id, undefined);
           } else {
             onOpenWork(entry.work_id);
           }
@@ -1720,10 +1711,7 @@ export function PersonalListsView({
         onClick={(e) => {
           if (marquee.handleItemClick(e, selKey)) return;
           if (entry.chapter_id !== null) {
-            onOpenReader(
-              entry.chapter_id,
-              entry.chapter_is_read ? 0 : (entry.chapter_read_page ?? 0),
-            );
+            onOpenReader(entry.chapter_id, undefined);
           } else {
             onOpenWork(entry.work_id);
           }
@@ -1814,7 +1802,7 @@ export function PersonalListsView({
         data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
         onClick={(e) => {
           if (marquee.handleItemClick(e, selKey)) return;
-          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
+          onOpenReader(ch.id, undefined);
         }}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -1944,7 +1932,7 @@ export function PersonalListsView({
         data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
         onClick={(e) => {
           if (marquee.handleItemClick(e, selKey)) return;
-          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
+          onOpenReader(ch.id, undefined);
         }}
         onContextMenu={(e) => {
           e.preventDefault();
@@ -3025,12 +3013,7 @@ export function PersonalListsView({
                       onClick={() => {
                         setOpenedFolderModal(null);
                         if (entry.chapter_id !== null) {
-                          onOpenReader(
-                            entry.chapter_id,
-                            entry.chapter_is_read
-                              ? 0
-                              : (entry.chapter_read_page ?? 0),
-                          );
+                          onOpenReader(entry.chapter_id, undefined);
                         }
                       }}
                       className="flex cursor-pointer items-center gap-3 px-5 py-2.5 transition-colors hover:bg-surface-container-highest/70"
@@ -3094,7 +3077,7 @@ export function PersonalListsView({
                       key={ch.id}
                       onClick={() => {
                         setOpenedFolderModal(null);
-                        onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
+                        onOpenReader(ch.id, undefined);
                       }}
                       className="flex cursor-pointer items-center gap-3 px-5 py-2.5 transition-colors hover:bg-surface-container-highest/70"
                     >

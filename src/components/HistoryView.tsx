@@ -282,10 +282,7 @@ export function HistoryView({
       const entry = flatEntries[idx];
       if (!entry) return;
       if (entry.chapter) {
-        onOpenReader(
-          entry.chapter.id,
-          entry.chapter.is_read ? 0 : entry.chapter.read_page,
-        );
+        onOpenReader(entry.chapter.id, undefined);
       } else {
         onNotify("该记录来自手机，本机暂无对应文件");
       }
@@ -465,7 +462,7 @@ export function HistoryView({
         id: "resume",
         label: "继续阅读",
         icon: Play,
-        onSelect: () => onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page),
+        onSelect: () => onOpenReader(ch.id, undefined),
       },
       {
         type: "item",
@@ -680,7 +677,7 @@ export function HistoryView({
                         data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
                         onClick={() => {
                           if (ch) {
-                            onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page);
+                            onOpenReader(ch.id, undefined);
                           }
                         }}
                         onContextMenu={(e) => {

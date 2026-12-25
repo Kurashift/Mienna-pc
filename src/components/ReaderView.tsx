@@ -205,6 +205,54 @@ function takePreloadedChapter(chapterId: number): ChapterPagesResponse | null {
   return hit;
 }
 
+function clearPreloadedChapters() {
+  CHAPTER_PRELOAD_CACHE.clear();
+}
+
+function patchPreloadedChapterMeta(updated: ChapterItem) {
+  for (const [cachedId, res] of CHAPTER_PRELOAD_CACHE.entries()) {
+    if (res.chapter.work_id !== updated.work_id) continue;
+    const nextChapter = res.chapter.id === updated.id ? updated : res.chapter;
+    const nextWorkChapters = res.work_chapters.map((c) =>
+      c.id === updated.id ? updated : c,
+    );
+    CHAPTER_PRELOAD_CACHE.set(cachedId, {
+      ...res,
+      chapter: nextChapter,
+      work_chapters: nextWorkChapters,
+    });
+  }
+}
+
+/**
+ * 合并同一作品下「当前内存 workChapters」与「预加载快照 work_chapters」：
+ * 绝不允许较旧的预加载快照把本会话已推进的阅读状态（如刚看完标已读的上一篇）时光倒流覆盖。
+ */
+function mergeWorkChaptersFromPreload(
+  currentList: ChapterItem[],
+  cachedList: ChapterItem[],
+  targetWorkId: number,
+): ChapterItem[] {
+  if (
+    currentList.length === 0 ||
+    currentList[0]?.work_id !== targetWorkId
+  ) {
+    return cachedList;
+  }
+  const currentById = new Map(currentList.map((c) => [c.id, c]));
+  return cachedList.map((cached) => {
+    const cur = currentById.get(cached.id);
+    if (!cur) return cached;
+    const curUpdated = cur.updated_at ?? 0;
+    const cachedUpdated = cached.updated_at ?? 0;
+    const base = curUpdated >= cachedUpdated ? cur : cached;
+    return {
+      ...base,
+      page_count: Math.max(cur.page_count, cached.page_count),
+    };
+  });
+}
+
 function loadBoolPref(key: string, defaultValue: boolean): boolean {
   try {
     const raw = localStorage.getItem(key);
@@ -293,6 +341,15 @@ export function ReaderView({
   const [isGoodDoujin, setIsGoodDoujin] = useState(false);
   const [inPersonalLists, setInPersonalLists] = useState(false);
   const [workChapters, setWorkChapters] = useState<ChapterItem[]>([]);
+  const workChaptersRef = useRef<ChapterItem[]>([]);
+  workChaptersRef.current = workChapters;
+  const episodeSwitchingRef = useRef<boolean>(false);
+  const loadingRef = useRef<boolean>(true);
+  const pendingEpisodeToastRef = useRef<{
+    chapterId: number;
+    prefixParts: string[];
+    fallbackLabel?: string;
+  } | null>(null);
   const [skipRead, setSkipRead] = useState<boolean>(() =>
     loadBoolPref(SKIP_READ_STORAGE_KEY, true),
   );
@@ -644,6 +701,7 @@ export function ReaderView({
   }, [commitBaseScale]);
 
   const inspectRemoteChapterProgress = useCallback((remote: ChapterItem) => {
+    patchPreloadedChapterMeta(remote);
     setWorkChapters((prev) =>
       prev.map((c) => (c.id === remote.id ? remote : c)),
     );
@@ -703,6 +761,7 @@ export function ReaderView({
             ...guardOpts,
           });
           CHAPTER_PRELOAD_CACHE.delete(cid);
+          patchPreloadedChapterMeta(updated);
           setWorkChapters((prev) =>
             prev.map((c) => (c.id === updated.id ? updated : c)),
           );
@@ -776,8 +835,10 @@ export function ReaderView({
 
   useEffect(() => {
     let cancelled = false;
+    episodeSwitchingRef.current = false;
     const preloaded = takePreloadedChapter(chapterId);
     if (!preloaded) {
+      loadingRef.current = true;
       setLoading(true);
     }
     setError(null);
@@ -797,24 +858,55 @@ export function ReaderView({
     webtoonSuppressObserverRef.current = true;
     webtoonHudScrollOriginRef.current = null;
 
-    const applyLoaded = (res: ChapterPagesResponse) => {
+    const flushEpisodeToast = (resolvedPage: number, isAutoResume: boolean) => {
+      const pending = pendingEpisodeToastRef.current;
+      if (!pending || pending.chapterId !== chapterId) return;
+      pendingEpisodeToastRef.current = null;
+      const parts = [...pending.prefixParts];
+      if (isAutoResume && resolvedPage > 0) {
+        parts.push(`续读第 ${resolvedPage + 1} 页`);
+      } else if (pending.fallbackLabel) {
+        parts.push(pending.fallbackLabel);
+      }
+      if (parts.length > 0) {
+        showToast(parts.join(" · "));
+      }
+    };
+
+    const applyLoaded = (res: ChapterPagesResponse, fromPreload: boolean) => {
       if (cancelled) return;
-      setPayload(res);
+      const mergedWorkChapters = fromPreload
+        ? mergeWorkChaptersFromPreload(
+            workChaptersRef.current,
+            res.work_chapters,
+            res.chapter.work_id,
+          )
+        : res.work_chapters;
+      const effectiveChapter =
+        mergedWorkChapters.find((c) => c.id === res.chapter.id) ?? res.chapter;
+      const effectivePayload: ChapterPagesResponse = {
+        ...res,
+        chapter: effectiveChapter,
+        work_chapters: mergedWorkChapters,
+      };
+
+      setPayload(effectivePayload);
       setMode(res.work_reading_mode || "smart_spread");
       setSpreadOffset(res.work_spread_offset);
-      setIsGoodDoujin(res.chapter.is_good_doujin);
+      setIsGoodDoujin(effectiveChapter.is_good_doujin);
       setInPersonalLists(Boolean(res.in_personal_lists));
-      setWorkChapters(res.work_chapters);
+      workChaptersRef.current = mergedWorkChapters;
+      setWorkChapters(mergedWorkChapters);
       serverBaselineRef.current = {
-        chapterId: res.chapter.id,
-        readPage: res.chapter.read_page,
-        isRead: res.chapter.is_read,
+        chapterId: effectiveChapter.id,
+        readPage: effectiveChapter.read_page,
+        isRead: effectiveChapter.is_read,
       };
 
       const startPage =
         initialPage !== undefined
           ? initialPage
-          : resolveResumePageIndex(res.chapter);
+          : resolveResumePageIndex(effectiveChapter, res.pages.length);
       const clamped = Math.max(
         0,
         Math.min(startPage, Math.max(0, res.pages.length - 1)),
@@ -823,25 +915,79 @@ export function ReaderView({
       latestReportedPageRef.current = clamped;
       readingSessionRef.current = new ChapterReadingSession(
         res.pages.length,
-        res.chapter.is_read,
+        effectiveChapter.is_read,
         entryDirection,
-        res.chapter.read_page,
+        effectiveChapter.read_page,
       );
       pendingDurationMsRef.current = 0;
       activeSinceRef.current =
         document.visibilityState === "visible" && document.hasFocus()
           ? Date.now()
           : null;
+      loadingRef.current = false;
       setLoading(false);
+      flushEpisodeToast(clamped, initialPage === undefined);
+
+      // 命中跨篇预加载时，后台静默核对一次数据库最新进度（单行 SQL < 1ms），防止预加载后跨端同步或延迟落盘导致的进度偏差
+      if (fromPreload) {
+        void fetchChapter(effectiveChapter.id)
+          .then((latest) => {
+            if (cancelled || activeChapterIdRef.current !== latest.id) return;
+            patchPreloadedChapterMeta(latest);
+            setWorkChapters((prev) =>
+              prev.map((c) => (c.id === latest.id ? latest : c)),
+            );
+            const changed =
+              latest.is_read !== effectiveChapter.is_read ||
+              latest.read_page !== effectiveChapter.read_page;
+            if (!changed) return;
+
+            const session = readingSessionRef.current;
+            if (initialPage === undefined && (!session || !session.hasInteracted())) {
+              const latestStart = resolveResumePageIndex(latest, res.pages.length);
+              const latestClamped = Math.max(
+                0,
+                Math.min(latestStart, Math.max(0, res.pages.length - 1)),
+              );
+              serverBaselineRef.current = {
+                chapterId: latest.id,
+                readPage: latest.read_page,
+                isRead: latest.is_read,
+              };
+              setPayload((prev) =>
+                prev && prev.chapter.id === latest.id
+                  ? { ...prev, chapter: latest }
+                  : prev,
+              );
+              readingSessionRef.current = new ChapterReadingSession(
+                res.pages.length,
+                latest.is_read,
+                entryDirection,
+                latest.read_page,
+              );
+              if (latestClamped !== latestReportedPageRef.current) {
+                setCurrentPage(latestClamped);
+                latestReportedPageRef.current = latestClamped;
+                if (latestClamped > 0) {
+                  showToast(`续读第 ${latestClamped + 1} 页`);
+                }
+              }
+            } else {
+              inspectRemoteChapterProgress(latest);
+            }
+          })
+          .catch(() => {});
+      }
     };
 
     if (preloaded) {
-      applyLoaded(preloaded);
+      applyLoaded(preloaded, true);
     } else {
       void fetchChapterPages(chapterId)
-        .then(applyLoaded)
+        .then((res) => applyLoaded(res, false))
         .catch((err) => {
           if (!cancelled) {
+            loadingRef.current = false;
             setError(err instanceof Error ? err.message : String(err));
             setLoading(false);
           }
@@ -863,8 +1009,10 @@ export function ReaderView({
     chapterId,
     initialPage,
     entryDirection,
+    inspectRemoteChapterProgress,
     recordChapterOpenedOnce,
     restoreToBaseScale,
+    showToast,
     stopWebtoonMotion,
   ]);
 
@@ -889,6 +1037,7 @@ export function ReaderView({
         );
       }
       stopWebtoonMotion(true);
+      clearPreloadedChapters();
       void flushExitProgress();
     };
   }, [flushExitProgress, stopWebtoonMotion]);
@@ -1261,7 +1410,7 @@ export function ReaderView({
       .then((res) => {
         if (cancelled) return;
         putPreloadedChapter(res);
-        const startIdx = resolveResumePageIndex(res.chapter);
+        const startIdx = resolveResumePageIndex(res.chapter, res.pages.length);
         const version = res.chapter.file_mtime ?? 0;
         for (let offset = 0; offset <= 2; offset++) {
           const p = res.pages[startIdx + offset];
@@ -1293,7 +1442,7 @@ export function ReaderView({
       .then((res) => {
         if (cancelled) return;
         putPreloadedChapter(res);
-        const startIdx = resolveResumePageIndex(res.chapter);
+        const startIdx = resolveResumePageIndex(res.chapter, res.pages.length);
         const version = res.chapter.file_mtime ?? 0;
         for (let offset = 0; offset <= 2; offset++) {
           const p = res.pages[startIdx + offset];
@@ -1597,7 +1746,7 @@ export function ReaderView({
     setClosing(true);
     const wid = payload?.chapter.work_id;
     const lastPos: RandomHistoryEntry | undefined =
-      wid !== undefined
+      wid !== undefined && !loadingRef.current && payload?.chapter.id === chapterId
         ? {
             workId: wid,
             chapterId,
@@ -1623,11 +1772,14 @@ export function ReaderView({
     closingRef.current = true;
     setClosing(true);
     const wid = payload.chapter.work_id;
-    const lastPos: RandomHistoryEntry = {
-      workId: wid,
-      chapterId,
-      pageIndex: latestReportedPageRef.current,
-    };
+    const lastPos: RandomHistoryEntry | undefined =
+      !loadingRef.current && payload.chapter.id === chapterId
+        ? {
+            workId: wid,
+            chapterId,
+            pageIndex: latestReportedPageRef.current,
+          }
+        : undefined;
     const fadeDelay = window.matchMedia("(prefers-reduced-motion: reduce)")
       .matches
       ? 0
@@ -1652,20 +1804,24 @@ export function ReaderView({
         setEpisodesOpen(false);
         return;
       }
-      const nextInitialPage =
-        overrideInitialPage !== undefined
-          ? overrideInitialPage
-          : resolveResumePageIndex(target);
-      const departingPos: RandomHistoryEntry | undefined = payload
-        ? {
-            workId: payload.chapter.work_id,
-            chapterId,
-            pageIndex: latestReportedPageRef.current,
-          }
-        : undefined;
+      if (episodeSwitchingRef.current) return;
+      episodeSwitchingRef.current = true;
+      const departingPos: RandomHistoryEntry | undefined =
+        payload && !loadingRef.current && payload.chapter.id === chapterId
+          ? {
+              workId: payload.chapter.work_id,
+              chapterId,
+              pageIndex: latestReportedPageRef.current,
+            }
+          : undefined;
       setEpisodesOpen(false);
       void flushExitProgress().finally(() => {
-        onSelectChapter(target.id, nextInitialPage, entryDir, departingPos);
+        onSelectChapter(
+          target.id,
+          overrideInitialPage,
+          entryDir,
+          departingPos,
+        );
       });
     },
     [chapterId, flushExitProgress, onSelectChapter, payload],
@@ -1679,31 +1835,30 @@ export function ReaderView({
           nextEpisode.id,
           "forward",
         );
-        const resumePage = resolveResumePageIndex(nextEpisode);
-        const parts: string[] = [];
-        if (skipped > 0) parts.push(`已跳过 ${skipped} 篇已读`);
-        if (resumePage > 0) {
-          parts.push(`续读第 ${resumePage + 1} 页`);
-        } else if (fromBoundary) {
-          parts.push(`下一篇：${nextEpisode.display_title}`);
-        }
-        if (parts.length > 0) showToast(parts.join(" · "));
-        handleSwitchEpisode(nextEpisode, fromBoundary ? "forward" : "direct", resumePage);
+        const prefixParts: string[] = [];
+        if (skipped > 0) prefixParts.push(`已跳过 ${skipped} 篇已读`);
+        pendingEpisodeToastRef.current = {
+          chapterId: nextEpisode.id,
+          prefixParts,
+          fallbackLabel: fromBoundary
+            ? `下一篇：${nextEpisode.display_title}`
+            : undefined,
+        };
+        handleSwitchEpisode(
+          nextEpisode,
+          fromBoundary ? "forward" : "direct",
+        );
         return;
       }
       // 对齐 Mihon #137：本地多篇合集最后一篇向后默认回环至首篇（遵循跳过已读）
       if (navigableChapters.length > 1) {
         const first = navigableChapters[0];
         if (first && first.id !== chapterId) {
-          const resumePage = resolveResumePageIndex(first);
-          showToast(
-            resumePage > 0
-              ? `已循环至首篇未读 · 续读第 ${resumePage + 1} 页`
-              : skipRead
-                ? "已循环至首篇未读"
-                : "已循环至首篇",
-          );
-          handleSwitchEpisode(first, fromBoundary ? "forward" : "direct", resumePage);
+          pendingEpisodeToastRef.current = {
+            chapterId: first.id,
+            prefixParts: [skipRead ? "已循环至首篇未读" : "已循环至首篇"],
+          };
+          handleSwitchEpisode(first, fromBoundary ? "forward" : "direct");
           return;
         }
       }
@@ -1735,31 +1890,27 @@ export function ReaderView({
           prevEpisode.id,
           "backward",
         );
-        const resumePage = resolveResumePageIndex(prevEpisode);
-        const parts: string[] = [];
-        if (skipped > 0) parts.push(`已跳过 ${skipped} 篇已读`);
-        if (resumePage > 0) {
-          parts.push(`续读第 ${resumePage + 1} 页`);
-        } else if (fromBoundary) {
-          parts.push(`上一篇：${prevEpisode.display_title}`);
-        }
-        if (parts.length > 0) showToast(parts.join(" · "));
-        // 统一衔尾蛇跨篇手感：向前跨篇一律落到第 1 页（有中途进度则续读），不落末页避免剧透
-        handleSwitchEpisode(prevEpisode, "direct", resumePage);
+        const prefixParts: string[] = [];
+        if (skipped > 0) prefixParts.push(`已跳过 ${skipped} 篇已读`);
+        pendingEpisodeToastRef.current = {
+          chapterId: prevEpisode.id,
+          prefixParts,
+          fallbackLabel: fromBoundary
+            ? `上一篇：${prevEpisode.display_title}`
+            : undefined,
+        };
+        // 统一衔尾蛇跨篇手感：向前跨篇一律落到第 1 页（有中途进度则由加载后的最新状态续读），不落末页避免剧透
+        handleSwitchEpisode(prevEpisode, "direct");
         return;
       }
       if (navigableChapters.length > 1) {
         const last = navigableChapters[navigableChapters.length - 1];
         if (last && last.id !== chapterId) {
-          const resumePage = resolveResumePageIndex(last);
-          showToast(
-            resumePage > 0
-              ? `已循环至末篇未读 · 续读第 ${resumePage + 1} 页`
-              : skipRead
-                ? "已循环至末篇未读"
-                : "已循环至末篇",
-          );
-          handleSwitchEpisode(last, "direct", resumePage);
+          pendingEpisodeToastRef.current = {
+            chapterId: last.id,
+            prefixParts: [skipRead ? "已循环至末篇未读" : "已循环至末篇"],
+          };
+          handleSwitchEpisode(last, "direct");
           return;
         }
       }
@@ -1893,9 +2044,12 @@ export function ReaderView({
     if (mode === "smart_spread") {
       if (currentSpreadIndex >= spreads.length - 1) {
         if (nextEpisode) {
-          const resumePage = resolveResumePageIndex(nextEpisode);
-          showToast(`下一篇：${nextEpisode.display_title}`);
-          handleSwitchEpisode(nextEpisode, "forward", resumePage);
+          pendingEpisodeToastRef.current = {
+            chapterId: nextEpisode.id,
+            prefixParts: [],
+            fallbackLabel: `下一篇：${nextEpisode.display_title}`,
+          };
+          handleSwitchEpisode(nextEpisode, "forward");
         } else {
           stopAutoRead(true);
           showToast("已读完本作品");
@@ -1915,9 +2069,12 @@ export function ReaderView({
 
     if (currentPage >= pages.length - 1) {
       if (nextEpisode) {
-        const resumePage = resolveResumePageIndex(nextEpisode);
-        showToast(`下一篇：${nextEpisode.display_title}`);
-        handleSwitchEpisode(nextEpisode, "forward", resumePage);
+        pendingEpisodeToastRef.current = {
+          chapterId: nextEpisode.id,
+          prefixParts: [],
+          fallbackLabel: `下一篇：${nextEpisode.display_title}`,
+        };
+        handleSwitchEpisode(nextEpisode, "forward");
       } else {
         stopAutoRead(true);
         showToast("已读完本作品");
@@ -2012,9 +2169,12 @@ export function ReaderView({
               bottomHoldStart = now;
             } else if (now - bottomHoldStart >= 650) {
               if (nextEpisode) {
-                const resumePage = resolveResumePageIndex(nextEpisode);
-                showToast(`下一篇：${nextEpisode.display_title}`);
-                handleSwitchEpisode(nextEpisode, "forward", resumePage);
+                pendingEpisodeToastRef.current = {
+                  chapterId: nextEpisode.id,
+                  prefixParts: [],
+                  fallbackLabel: `下一篇：${nextEpisode.display_title}`,
+                };
+                handleSwitchEpisode(nextEpisode, "forward");
               } else {
                 stopAutoRead(true);
                 showToast("已读完本作品");
@@ -2266,6 +2426,7 @@ export function ReaderView({
     setIsGoodDoujin(next);
     try {
       const updated = await setChapterGoodDoujin(payload.chapter.id, next);
+      patchPreloadedChapterMeta(updated);
       setWorkChapters((prev) =>
         prev.map((c) => (c.id === updated.id ? updated : c)),
       );

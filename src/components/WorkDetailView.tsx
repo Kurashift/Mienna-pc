@@ -433,9 +433,7 @@ export function WorkDetailView({
     }
 
     if (latestChapter) {
-      const maxPage = Math.max(0, latestChapter.page_count - 1);
-      const targetPage = Math.max(0, Math.min(latestChapter.read_page, maxPage));
-      onOpenReader(latestChapter.id, targetPage, {
+      onOpenReader(latestChapter.id, undefined, {
         anchor_work_id: currentWork.id,
       });
       return;
@@ -443,11 +441,9 @@ export function WorkDetailView({
 
     const fallbackId = currentWork.resume_chapter_id || allChapters[0].id;
     const fallbackCh = allChapters.find((c) => c.id === fallbackId) ?? allChapters[0];
-    onOpenReader(
-      fallbackCh.id,
-      fallbackCh.is_read ? 0 : fallbackCh.read_page,
-      { anchor_work_id: currentWork.id },
-    );
+    onOpenReader(fallbackCh.id, undefined, {
+      anchor_work_id: currentWork.id,
+    });
   }, [resumeSignal, detail, onOpenReader]);
 
   // 监听来自 App.tsx 的 Tauri 原生文件拖放换封面事件
@@ -1037,7 +1033,7 @@ export function WorkDetailView({
     if (activeFolder) {
       const ch = renderedChapters[idx];
       if (ch) {
-        onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
+        onOpenReader(ch.id, undefined, {
           anchor_work_id: detail.work.id,
         });
       }
@@ -1048,7 +1044,7 @@ export function WorkDetailView({
         openFolder(entry.folder.rel_path);
       } else {
         const ch = entry.chapter;
-        onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
+        onOpenReader(ch.id, undefined, {
           anchor_work_id: detail.work.id,
         });
       }
@@ -1942,7 +1938,7 @@ export function WorkDetailView({
         onClick={(e) => {
           if (gestures.shouldSuppressClick()) return;
           if (marquee.handleItemClick(e, ch.id)) return;
-          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
+          onOpenReader(ch.id, undefined, {
             anchor_work_id: work.id,
           });
         }}
@@ -2320,7 +2316,7 @@ export function WorkDetailView({
         onClick={(e) => {
           if (gestures.shouldSuppressClick()) return;
           if (marquee.handleItemClick(e, ch.id)) return;
-          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
+          onOpenReader(ch.id, undefined, {
             anchor_work_id: work.id,
           });
         }}
@@ -3239,12 +3235,9 @@ export function WorkDetailView({
                     type="button"
                     onClick={() => {
                       if (activeFolder) {
-                        const target = chapterMap.get(
-                          activeFolder.resume_chapter_id,
-                        );
                         onOpenReader(
                           activeFolder.resume_chapter_id,
-                          target && !target.is_read ? target.read_page : 0,
+                          undefined,
                           { anchor_work_id: work.id },
                         );
                         return;

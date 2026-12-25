@@ -38,13 +38,16 @@ export function tailCompletionStartIndex(totalPages: number): number {
  * - 未读篇目若有中途进度且未越界至末页，精准落回该中途页；
  * - 防止旧数据中「未读但 read_page >= page_count - 1」导致一打开就落在末页误判完结。
  */
-export function resolveResumePageIndex(chapter: {
-  is_read: boolean;
-  read_page: number;
-  page_count: number;
-}): number {
+export function resolveResumePageIndex(
+  chapter: {
+    is_read: boolean;
+    read_page: number;
+    page_count: number;
+  },
+  actualPageCount?: number,
+): number {
   if (chapter.is_read) return 0;
-  const total = Math.max(0, chapter.page_count);
+  const total = Math.max(0, actualPageCount ?? chapter.page_count);
   const saved = Math.max(0, chapter.read_page);
   if (total <= 1) return 0;
   if (saved > 0 && saved < total - 1) return saved;
