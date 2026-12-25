@@ -38,7 +38,7 @@ function formatDate(iso: string | null): string | null {
 
 export function AboutPanel({ updater, onNotify }: AboutPanelProps) {
   const { snapshot, checking, error } = updater;
-  const currentVersion = snapshot?.current_version ?? "0.1.5";
+  const currentVersion = snapshot?.current_version ?? "0.1.6";
   const release = snapshot?.latest_release ?? null;
   const download = snapshot?.download ?? { status: "idle" as const };
   const updateAvailable = Boolean(snapshot?.update_available && release);
