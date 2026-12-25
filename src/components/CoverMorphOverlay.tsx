@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   measureCoverRect,
   type CoverRect,
@@ -11,30 +11,25 @@ export interface CoverMorphBounds {
   height: number;
 }
 
-export interface CoverMorphSession {
-  id: number;
+export interface CoverMorphRequest {
   direction: "enter" | "exit";
   workId: number;
   src: string;
   from: CoverRect;
-  /** Exit 方向：已在返回瞬间同步测量好的落点矩形；若缺失则仅执行柔和幕布淡出 */
+  /** Exit 方向：已在返回瞬间同步测量好的落点矩形 */
   to?: CoverRect | null;
-  /** Exit 方向：飞行期间临时隐藏列表卡片封面，落地或打断时立刻恢复 */
-  targetCoverEl?: HTMLElement | null;
-  /** Exit 方向：底层滚动容器，用于在飞行中被用户手动滚动时立即让位 */
+  /** Exit 方向：底层滚动容器，仅在用户主动滚轮时立即让位 */
   scrollContainer?: HTMLElement | null;
   /** 内容区边界（排除左侧 NavigationRail），避免飞越导航栏 */
   bounds?: CoverMorphBounds | null;
 }
 
-interface CoverMorphOverlayProps {
-  session: CoverMorphSession | null;
-  onFinish: (id: number) => void;
+interface ActiveMorphSession extends CoverMorphRequest {
+  id: number;
 }
 
-const ENTER_DURATION_MS = 210;
-const EXIT_DURATION_MS = 205;
-const SCRIM_DURATION_MS = 125;
+const ENTER_DURATION_MS = 195;
+const EXIT_DURATION_MS = 190;
 const ENTER_WAIT_ANCHOR_MS = 220;
 const MORPH_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
 
@@ -51,120 +46,168 @@ function parsePx(value: string, fallback = 6): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+type Listener = (session: ActiveMorphSession | null) => void;
+
+class CoverMorphController {
+  private seq = 0;
+  private current: ActiveMorphSession | null = null;
+  private listeners = new Set<Listener>();
+  private boxEl: HTMLElement | null = null;
+
+  subscribe(fn: Listener): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  setBoxEl(el: HTMLElement | null) {
+    this.boxEl = el;
+  }
+
+  /**
+   * 若同一作品正在半空中飞行，直接读取它此刻屏幕上真实的实时矩形，
+   * 支持频繁进出时从半空丝滑反向接力，杜绝瞬移与跳闪。
+   */
+  getLiveRect(workId: number): { rect: CoverRect; src: string } | null {
+    if (!this.current || this.current.workId !== workId) return null;
+    const rect = measureCoverRect(this.boxEl);
+    if (!rect) return null;
+    return { rect, src: this.current.src };
+  }
+
+  start(req: CoverMorphRequest) {
+    if (prefersReducedMotion()) {
+      this.cancel();
+      return;
+    }
+    const next: ActiveMorphSession = { ...req, id: ++this.seq };
+    this.current = next;
+    this.emit();
+  }
+
+  finish(id: number) {
+    if (this.current?.id !== id) return;
+    this.current = null;
+    this.emit();
+  }
+
+  cancel() {
+    if (!this.current) return;
+    this.current = null;
+    this.emit();
+  }
+
+  private emit() {
+    for (const fn of this.listeners) {
+      fn(this.current);
+    }
+  }
+}
+
+export const coverMorphController = new CoverMorphController();
+
 /**
- * 纯 GPU 合成层（FLIP translate3d + scale + opacity）双向共享封面过渡层：
- * - enter：封面从列表卡位平滑飞放大至详情页左侧主封面；
- * - exit：详情页幕布 125ms 轻溶解，同时主封面 205ms 原路缩回落进底层保活列表卡位，零闪烁零卡顿。
+ * 独立于 App 状态树的纯 GPU 合成层（FLIP translate3d + scale）双向共享封面过渡层：
+ * - 启动与结束完全由 coverMorphController 驱动，不触发 App / 500+ 卡片藏库重渲染；
+ * - 不抠书架卡片灰洞、不盖黑幕，退回时真实详情页直接 150ms 原地淡出；
+ * - 详情页主封面交接采用「先显实图、延 1 帧再撤浮层」的重叠策略，杜绝 1 帧空白闪屏；
+ * - 频繁进出中途打断时读取半空实时坐标平滑反向接力。
  */
-export function CoverMorphOverlay({
-  session,
-  onFinish,
-}: CoverMorphOverlayProps) {
+export function CoverMorphOverlay() {
+  const [session, setSession] = useState<ActiveMorphSession | null>(null);
   const coverBoxRef = useRef<HTMLDivElement>(null);
-  const scrimRef = useRef<HTMLDivElement>(null);
-  const onFinishRef = useRef(onFinish);
-  onFinishRef.current = onFinish;
+
+  useEffect(() => {
+    return coverMorphController.subscribe(setSession);
+  }, []);
 
   useLayoutEffect(() => {
+    coverMorphController.setBoxEl(coverBoxRef.current);
     if (!session) return;
+
     let cancelled = false;
     let finished = false;
     let rafId: number | null = null;
+    let handoffRafId: number | null = null;
     let anim: Animation | null = null;
-    let scrimAnim: Animation | null = null;
+    let hiddenDetailEl: HTMLElement | null = null;
+    let prevDetailOpacity = "";
 
-    const targetCoverEl = session.targetCoverEl ?? null;
-    const prevTargetVisibility = targetCoverEl
-      ? targetCoverEl.style.visibility
-      : "";
+    const hideDetailAnchor = (el: HTMLElement) => {
+      if (hiddenDetailEl === el) return;
+      if (hiddenDetailEl) {
+        hiddenDetailEl.style.opacity = prevDetailOpacity;
+      }
+      hiddenDetailEl = el;
+      prevDetailOpacity = el.style.opacity;
+      el.style.opacity = "0";
+    };
 
-    const restoreTargetCover = () => {
-      if (targetCoverEl) {
-        targetCoverEl.style.visibility = prevTargetVisibility;
+    const restoreDetailAnchor = () => {
+      if (hiddenDetailEl) {
+        hiddenDetailEl.style.opacity = prevDetailOpacity;
+        hiddenDetailEl = null;
       }
     };
 
-    const complete = () => {
+    const complete = (overlapOneFrame = false) => {
       if (finished || cancelled) return;
       finished = true;
-      restoreTargetCover();
-      onFinishRef.current(session.id);
+      restoreDetailAnchor();
+      if (overlapOneFrame) {
+        // 先让真实封面在本帧绘制出来，下一帧再撤浮层，彻底消灭 1 帧空白闪烁
+        handoffRafId = window.requestAnimationFrame(() => {
+          coverMorphController.finish(session.id);
+        });
+      } else {
+        coverMorphController.finish(session.id);
+      }
     };
 
-    if (prefersReducedMotion()) {
-      complete();
+    const box = coverBoxRef.current;
+    if (!box) {
+      complete(false);
       return;
     }
 
-    // Exit 方向：先播幕布淡出，飞行期间隐藏底层目标卡片封面防双影
-    const scrollContainer = session.scrollContainer ?? null;
-    const onUserInterrupt = () => {
-      if (cancelled || finished) return;
-      anim?.cancel();
-      scrimAnim?.cancel();
-      complete();
-    };
+    const offsetLeft = session.bounds?.left ?? 0;
+    const offsetTop = session.bounds?.top ?? 0;
+    const from = session.from;
 
     if (session.direction === "exit") {
-      if (targetCoverEl && session.to) {
-        targetCoverEl.style.visibility = "hidden";
-      }
-
-      const scrimEl = scrimRef.current;
-      if (scrimEl) {
-        scrimAnim = scrimEl.animate(
-          [{ opacity: 0.9 }, { opacity: 0 }],
-          {
-            duration: SCRIM_DURATION_MS,
-            easing: "cubic-bezier(0.2, 0, 0, 1)",
-            fill: "forwards",
-          },
-        );
-      }
-
       if (!session.to) {
-        // 目标不在当前筛选中：仅柔和溶解幕布，不强行飞封面
-        if (scrimAnim) {
-          scrimAnim.onfinish = complete;
-          scrimAnim.oncancel = complete;
-        } else {
-          complete();
-        }
-        return () => {
-          cancelled = true;
-          scrimAnim?.cancel();
-          restoreTargetCover();
-        };
-      }
-
-      if (scrollContainer) {
-        scrollContainer.addEventListener("wheel", onUserInterrupt, {
-          passive: true,
-          once: true,
-        });
-        scrollContainer.addEventListener("scroll", onUserInterrupt, {
-          passive: true,
-          once: true,
-        });
-      }
-
-      const box = coverBoxRef.current;
-      if (!box) {
-        complete();
+        complete(false);
         return;
       }
 
-      const offsetLeft = session.bounds?.left ?? 0;
-      const offsetTop = session.bounds?.top ?? 0;
+      // 退回期间仅隐藏正在淡出的详情页左侧封面，底层书架卡片始终保持完整不抠灰洞
+      const detailAnchor = document.querySelector<HTMLElement>(
+        `[data-detail-cover-anchor="${session.workId}"]`,
+      );
+      if (detailAnchor) {
+        hideDetailAnchor(detailAnchor);
+      }
 
-      const from = session.from;
+      const scrollContainer = session.scrollContainer ?? null;
+      const onUserWheel = () => {
+        if (cancelled || finished) return;
+        anim?.cancel();
+        complete(false);
+      };
+      if (scrollContainer) {
+        scrollContainer.addEventListener("wheel", onUserWheel, {
+          passive: true,
+          once: true,
+        });
+      }
+
       const to = session.to;
       const dx = from.left - to.left;
       const dy = from.top - to.top;
       const sx = Math.max(0.05, from.width / to.width);
       const sy = Math.max(0.05, from.height / to.height);
 
-      // 若目标卡片局部贴在滚动容器顶/底边缘下，让封面在落地过程中顺滑收进边缘内，不越界盖住顶栏
       let endClip = "inset(0px 0px 0px 0px)";
       if (scrollContainer && scrollContainer.isConnected) {
         const cRect = scrollContainer.getBoundingClientRect();
@@ -194,14 +237,27 @@ export function CoverMorphOverlay({
           {
             transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`,
             borderRadius: scaledStartRadius,
-            boxShadow: "0 14px 32px rgba(0, 0, 0, 0.42)",
+            boxShadow: "0 12px 28px rgba(0, 0, 0, 0.36)",
             clipPath: "inset(0px 0px 0px 0px)",
+            opacity: 1,
+            offset: 0,
           },
           {
             transform: "translate3d(0, 0, 0) scale(1, 1)",
             borderRadius: endRadius,
-            boxShadow: "0 2px 6px rgba(0, 0, 0, 0.14)",
+            boxShadow: "0 2px 6px rgba(0, 0, 0, 0.12)",
             clipPath: endClip,
+            opacity: 1,
+            offset: 0.85,
+          },
+          {
+            // 末段 15% 丝滑融回底层原卡片封面（无缝合体，无任何瞬切闪烁）
+            transform: "translate3d(0, 0, 0) scale(1, 1)",
+            borderRadius: endRadius,
+            boxShadow: "0 0 0 rgba(0, 0, 0, 0)",
+            clipPath: endClip,
+            opacity: 0,
+            offset: 1,
           },
         ],
         {
@@ -210,32 +266,22 @@ export function CoverMorphOverlay({
           fill: "forwards",
         },
       );
-      anim.onfinish = complete;
+      anim.onfinish = () => complete(false);
 
       return () => {
         cancelled = true;
         if (rafId !== null) window.cancelAnimationFrame(rafId);
+        if (handoffRafId !== null) window.cancelAnimationFrame(handoffRafId);
         if (scrollContainer) {
-          scrollContainer.removeEventListener("wheel", onUserInterrupt);
-          scrollContainer.removeEventListener("scroll", onUserInterrupt);
+          scrollContainer.removeEventListener("wheel", onUserWheel);
         }
         anim?.cancel();
-        scrimAnim?.cancel();
-        restoreTargetCover();
+        restoreDetailAnchor();
+        coverMorphController.setBoxEl(null);
       };
     }
 
-    // Enter 方向：先停在起点，等详情页主封面挂载（命中缓存时 0 帧，首次加载 ~1 帧）后丝滑飞入
-    const box = coverBoxRef.current;
-    if (!box) {
-      complete();
-      return;
-    }
-
-    const offsetLeft = session.bounds?.left ?? 0;
-    const offsetTop = session.bounds?.top ?? 0;
-
-    const from = session.from;
+    // Enter 方向：起点就位，等详情页主封面挂载后（命中缓存 0 帧）平滑飞入，落地后 1 帧重叠交接
     box.style.left = `${from.left - offsetLeft}px`;
     box.style.top = `${from.top - offsetTop}px`;
     box.style.width = `${from.width}px`;
@@ -245,8 +291,10 @@ export function CoverMorphOverlay({
 
     const startTime = performance.now();
 
-    const launchEnterFlight = (to: CoverRect) => {
+    const launchEnterFlight = (detailAnchor: HTMLElement, to: CoverRect) => {
       if (cancelled || finished) return;
+      hideDetailAnchor(detailAnchor);
+
       const dx = from.left - to.left;
       const dy = from.top - to.top;
       const sx = Math.max(0.05, from.width / to.width);
@@ -267,12 +315,12 @@ export function CoverMorphOverlay({
           {
             transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`,
             borderRadius: scaledStartRadius,
-            boxShadow: "0 4px 14px rgba(0, 0, 0, 0.24)",
+            boxShadow: "0 4px 12px rgba(0, 0, 0, 0.22)",
           },
           {
             transform: "translate3d(0, 0, 0) scale(1, 1)",
             borderRadius: endRadius,
-            boxShadow: "0 14px 32px rgba(0, 0, 0, 0.42)",
+            boxShadow: "0 12px 28px rgba(0, 0, 0, 0.36)",
           },
         ],
         {
@@ -281,7 +329,7 @@ export function CoverMorphOverlay({
           fill: "forwards",
         },
       );
-      anim.onfinish = complete;
+      anim.onfinish = () => complete(true);
     };
 
     const tryFindDetailAnchor = () => {
@@ -290,18 +338,17 @@ export function CoverMorphOverlay({
         `[data-detail-cover-anchor="${session.workId}"]`,
       );
       const to = measureCoverRect(detailAnchor);
-      if (to) {
-        launchEnterFlight(to);
+      if (detailAnchor && to) {
+        launchEnterFlight(detailAnchor, to);
         return;
       }
       if (performance.now() - startTime >= ENTER_WAIT_ANCHOR_MS) {
-        // 极端慢网络兜底：柔和淡出浮层，交还详情页自行加载
         anim = box.animate([{ opacity: 1 }, { opacity: 0 }], {
-          duration: 100,
+          duration: 90,
           easing: "ease-out",
           fill: "forwards",
         });
-        anim.onfinish = complete;
+        anim.onfinish = () => complete(false);
         return;
       }
       rafId = window.requestAnimationFrame(tryFindDetailAnchor);
@@ -312,8 +359,10 @@ export function CoverMorphOverlay({
     return () => {
       cancelled = true;
       if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (handoffRafId !== null) window.cancelAnimationFrame(handoffRafId);
       anim?.cancel();
-      restoreTargetCover();
+      restoreDetailAnchor();
+      coverMorphController.setBoxEl(null);
     };
   }, [session]);
 
@@ -336,27 +385,18 @@ export function CoverMorphOverlay({
         boundsStyle ? "" : "inset-0"
       }`}
     >
-      {session.direction === "exit" && (
-        <div
-          ref={scrimRef}
-          className="absolute inset-0 bg-background"
-          style={{ opacity: 0.9 }}
+      <div
+        ref={coverBoxRef}
+        className="absolute overflow-hidden will-change-transform"
+      >
+        <img
+          src={session.src}
+          alt=""
+          draggable={false}
+          decoding="sync"
+          className="h-full w-full object-cover"
         />
-      )}
-      {(session.direction === "enter" || session.to) && (
-        <div
-          ref={coverBoxRef}
-          className="absolute overflow-hidden bg-surface-container will-change-transform"
-        >
-          <img
-            src={session.src}
-            alt=""
-            draggable={false}
-            decoding="sync"
-            className="h-full w-full object-cover"
-          />
-        </div>
-      )}
+      </div>
     </div>
   );
 }

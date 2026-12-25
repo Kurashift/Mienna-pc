@@ -77,8 +77,8 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { UpdateModal } from "./components/UpdateModal";
 import {
   CoverMorphOverlay,
+  coverMorphController,
   type CoverMorphBounds,
-  type CoverMorphSession,
 } from "./components/CoverMorphOverlay";
 import { WorkDetailView } from "./components/WorkDetailView";
 import { useAppUpdater } from "./hooks/useAppUpdater";
@@ -107,6 +107,48 @@ interface SelectedWorkState {
   workId: number;
   markFilter?: MarkFilterMode;
   returnTab?: NavTab;
+}
+
+/**
+ * 连续可逆的详情页透明过渡壳：
+ * 不用写死 0/1 起点的 @keyframes，改为 transition-opacity，
+ * 无论在进场半途立刻按返回，还是退场半途立刻重进，都从当前真实透明度平滑折返，彻底消除跳闪。
+ */
+function DetailOverlayShell({
+  fadeIn,
+  exiting,
+  children,
+}: {
+  fadeIn: boolean;
+  exiting: boolean;
+  children: React.ReactNode;
+}) {
+  const [visible, setVisible] = useState(!fadeIn);
+
+  useEffect(() => {
+    if (exiting) {
+      setVisible(false);
+      return;
+    }
+    if (!fadeIn) {
+      setVisible(true);
+      return;
+    }
+    const rafId = window.requestAnimationFrame(() => {
+      setVisible(true);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [fadeIn, exiting]);
+
+  return (
+    <div
+      className={`absolute inset-0 z-20 flex min-h-0 flex-col overflow-hidden bg-background transition-opacity duration-150 ease-out will-change-[opacity] ${
+        exiting ? "pointer-events-none" : ""
+      } ${visible ? "opacity-100" : "opacity-0"}`}
+    >
+      {children}
+    </div>
+  );
 }
 
 const SHELF_FILTER_STORAGE_KEY = "mienna.shelf.filter.v1";
@@ -220,10 +262,30 @@ export function App() {
     (ReturnAnchorSignal & { tab: NavTab }) | null
   >(null);
   const mainContentRef = useRef<HTMLDivElement>(null);
-  const morphSeqRef = useRef(0);
-  const [coverMorph, setCoverMorph] = useState<CoverMorphSession | null>(null);
+  const [exitingWork, setExitingWork] = useState<SelectedWorkState | null>(
+    null,
+  );
+  const exitUnmountTimerRef = useRef<number | null>(null);
+  const deferredExitRefreshTimerRef = useRef<number | null>(null);
   const [detailEnterFade, setDetailEnterFade] = useState(false);
   const [resumeInDetailSignal, setResumeInDetailSignal] = useState(0);
+
+  const clearExitTimers = useCallback(() => {
+    if (exitUnmountTimerRef.current !== null) {
+      window.clearTimeout(exitUnmountTimerRef.current);
+      exitUnmountTimerRef.current = null;
+    }
+    if (deferredExitRefreshTimerRef.current !== null) {
+      window.clearTimeout(deferredExitRefreshTimerRef.current);
+      deferredExitRefreshTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      clearExitTimers();
+    };
+  }, [clearExitTimers]);
 
   const measureContentBounds = useCallback((): CoverMorphBounds | null => {
     const el = mainContentRef.current;
@@ -231,10 +293,6 @@ export function App() {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return null;
     return { left: r.left, top: r.top, width: r.width, height: r.height };
-  }, []);
-
-  const handleFinishCoverMorph = useCallback((id: number) => {
-    setCoverMorph((curr) => (curr?.id === id ? null : curr));
   }, []);
 
   const rememberVisitedWork = useCallback((workId: number) => {
@@ -254,31 +312,40 @@ export function App() {
 
   const openWorkDetail = useCallback(
     (workId: number, markFilter?: MarkFilterMode) => {
+      clearExitTimers();
       const originTab = resolveOriginTab();
       const anchorTab: ReturnAnchorTab =
         originTab === "lists" || originTab === "history"
           ? originTab
           : "library";
       if (selectedWork === null) {
-        const snap = captureListCoverSnapshot(anchorTab, workId);
-        if (snap) {
-          const id = ++morphSeqRef.current;
-          setCoverMorph({
-            id,
+        // 频繁进出中途折返时，优先读取半空中此刻的实时矩形接力，杜绝瞬移闪烁
+        const liveMidAir = coverMorphController.getLiveRect(workId);
+        const snap = liveMidAir
+          ? null
+          : captureListCoverSnapshot(anchorTab, workId);
+        const startFrom = liveMidAir
+          ? { rect: liveMidAir.rect, src: liveMidAir.src }
+          : snap
+            ? { rect: snap.rect, src: snap.src }
+            : null;
+        if (startFrom) {
+          coverMorphController.start({
             direction: "enter",
             workId,
-            src: snap.src,
-            from: snap.rect,
+            src: startFrom.src,
+            from: startFrom.rect,
             bounds: measureContentBounds(),
           });
         } else {
-          setCoverMorph(null);
+          coverMorphController.cancel();
         }
         setDetailEnterFade(true);
       } else {
-        setCoverMorph(null);
+        coverMorphController.cancel();
         setDetailEnterFade(false);
       }
+      setExitingWork(null);
       rememberVisitedWork(workId);
       setSelectedWork({
         workId,
@@ -286,7 +353,13 @@ export function App() {
         returnTab: originTab,
       });
     },
-    [measureContentBounds, rememberVisitedWork, resolveOriginTab, selectedWork],
+    [
+      clearExitTimers,
+      measureContentBounds,
+      rememberVisitedWork,
+      resolveOriginTab,
+      selectedWork,
+    ],
   );
   const [readerSession, setReaderSession] = useState<ReaderSession | null>(
     null,
@@ -680,7 +753,18 @@ export function App() {
   const loadRoots = useCallback(async () => {
     try {
       const list = await fetchRoots();
-      setRoots(list);
+      setRoots((prev) =>
+        prev.length === list.length &&
+        prev.every(
+          (r, i) =>
+            r.id === list[i].id &&
+            r.name === list[i].name &&
+            r.path === list[i].path &&
+            r.work_count === list[i].work_count,
+        )
+          ? prev
+          : list,
+      );
     } catch {
       // 后端尚未就绪时静默等待
     }
@@ -1276,7 +1360,9 @@ export function App() {
       setReaderSession(null);
       // 保留 randomStack：误退回主页后再按 C 秒回时，仍可继续回退本轮上一本
       if (shouldReturnToWork && targetWorkId) {
-        setCoverMorph(null);
+        clearExitTimers();
+        coverMorphController.cancel();
+        setExitingWork(null);
         setDetailEnterFade(false);
         setSelectedWork((prev) =>
           prev?.workId === targetWorkId
@@ -1284,7 +1370,9 @@ export function App() {
             : { workId: targetWorkId, returnTab: originTab },
         );
       } else {
-        setCoverMorph(null);
+        clearExitTimers();
+        coverMorphController.cancel();
+        setExitingWork(null);
         setDetailEnterFade(false);
         setSelectedWork(null);
         setActiveTab(originTab);
@@ -1314,7 +1402,9 @@ export function App() {
         lastReadingPosStaleRef.current = false;
       }
       setReaderSession(null);
-      setCoverMorph(null);
+      clearExitTimers();
+      coverMorphController.cancel();
+      setExitingWork(null);
       setDetailEnterFade(false);
       rememberVisitedWork(workId);
       setSelectedWork({ workId, returnTab: originTab });
@@ -1327,14 +1417,16 @@ export function App() {
   );
 
   const handleGoHome = useCallback(() => {
-    setCoverMorph(null);
+    clearExitTimers();
+    coverMorphController.cancel();
+    setExitingWork(null);
     setDetailEnterFade(false);
     setSelectedWork(null);
     setActiveTab("library");
     setActiveTagFilter(null);
     // 若已在藏库主页，顺滑滚回顶部
     window.dispatchEvent(new CustomEvent("mienna:library-scroll-top"));
-  }, []);
+  }, [clearExitTimers]);
 
   const handleSelectTab = (tab: NavTab) => {
     setRailFocused(false);
@@ -1349,12 +1441,16 @@ export function App() {
         setLocateWorkSignal({ workId: lastVisitedWorkId, token: Date.now() });
         return;
       }
-      setCoverMorph(null);
+      clearExitTimers();
+      coverMorphController.cancel();
+      setExitingWork(null);
       setDetailEnterFade(false);
       setActiveTab("library");
       return;
     }
-    setCoverMorph(null);
+    clearExitTimers();
+    coverMorphController.cancel();
+    setExitingWork(null);
     setDetailEnterFade(false);
     setSelectedWork(null);
     setActiveTab(tab);
@@ -1418,7 +1514,9 @@ export function App() {
         if (targetTab) {
           e.preventDefault();
           setRailFocused(false);
-          setCoverMorph(null);
+          clearExitTimers();
+          coverMorphController.cancel();
+          setExitingWork(null);
           setDetailEnterFade(false);
           setSelectedWork(null);
           setActiveTab(targetTab);
@@ -1436,7 +1534,9 @@ export function App() {
         const nextIdx = (railFocusIndex + delta + RAIL_TABS.length) % RAIL_TABS.length;
         const nextTab = RAIL_TABS[nextIdx];
         setRailFocusIndex(nextIdx);
-        setCoverMorph(null);
+        clearExitTimers();
+        coverMorphController.cancel();
+        setExitingWork(null);
         setDetailEnterFade(false);
         setSelectedWork(null);
         setActiveTab(nextTab);
@@ -1471,7 +1571,9 @@ export function App() {
   ]);
 
   const handleOpenSyncSettings = useCallback(() => {
-    setCoverMorph(null);
+    clearExitTimers();
+    coverMorphController.cancel();
+    setExitingWork(null);
     setDetailEnterFade(false);
     setSelectedWork(null);
     setSettingsNav({
@@ -1480,7 +1582,7 @@ export function App() {
       token: Date.now(),
     });
     setActiveTab("settings");
-  }, []);
+  }, [clearExitTimers]);
 
   return (
     <div className="relative flex h-full w-full overflow-hidden bg-background text-on-surface">
@@ -1511,9 +1613,7 @@ export function App() {
         {/* 底层主视图保活：打开详情页时不卸载，退回时 0ms 原位呈现且零卡片重建 */}
         <div
           aria-hidden={selectedWork !== null}
-          className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
-            selectedWork !== null ? "pointer-events-none" : ""
-          }`}
+          className="flex min-h-0 flex-1 flex-col overflow-hidden"
         >
           {activeTab === "library" ? (
             <LibraryView
@@ -1585,7 +1685,9 @@ export function App() {
               enterFocusSignal={contentEnterFocusSignal}
               clearFocusSignal={contentClearFocusSignal}
               onBackToLibrary={() => {
-                setCoverMorph(null);
+                clearExitTimers();
+                coverMorphController.cancel();
+                setExitingWork(null);
                 setActiveTab("library");
               }}
             />
@@ -1612,7 +1714,9 @@ export function App() {
               enterFocusSignal={contentEnterFocusSignal}
               clearFocusSignal={contentClearFocusSignal}
               onBackToLibrary={() => {
-                setCoverMorph(null);
+                clearExitTimers();
+                coverMorphController.cancel();
+                setExitingWork(null);
                 setActiveTab("library");
               }}
             />
@@ -1634,99 +1738,120 @@ export function App() {
           )}
         </div>
 
-        {/* 漫画详情覆盖层：覆盖在保活列表之上，退回时共享封面无缝缩回卡位 */}
-        {selectedWork !== null && (
-          <div
-            key={`work-detail-${selectedWork.workId}`}
-            className={`absolute inset-0 z-20 flex min-h-0 flex-col overflow-hidden bg-background ${
-              detailEnterFade ? "animate-detail-enter" : ""
-            }`}
-          >
-            <WorkDetailView
-              workId={selectedWork.workId}
-              initialMarkFilter={selectedWork.markFilter}
-              hideCoverForMorph={
-                coverMorph?.direction === "enter" &&
-                coverMorph.workId === selectedWork.workId
-              }
-              suspended={
-                railFocused ||
-                Boolean(readerSession) ||
-                importModalPaths !== null ||
-                closeModalOpen
-              }
-              onFocusRail={handleFocusRail}
-              enterFocusSignal={contentEnterFocusSignal}
-              clearFocusSignal={contentClearFocusSignal}
-              onBack={() => {
-                const leavingWorkId = selectedWork.workId;
-                const targetTab: ReturnAnchorTab =
-                  selectedWork.returnTab === "lists" ||
-                  selectedWork.returnTab === "history"
-                    ? selectedWork.returnTab
-                    : "library";
-                const matchedChapterId =
-                  lastReadingPosRef.current?.workId === leavingWorkId
-                    ? lastReadingPosRef.current.chapterId
-                    : null;
-                const detailAnchorEl = document.querySelector<HTMLElement>(
-                  `[data-detail-cover-anchor="${leavingWorkId}"]`,
-                );
-                const fromSnap = extractCoverSnapshot(detailAnchorEl);
-                const signal: ReturnAnchorSignal = {
-                  workId: leavingWorkId,
-                  chapterId: matchedChapterId,
-                  token: Date.now(),
-                };
-                const toSnap = prepareReturnAnchor(targetTab, signal);
-                if (fromSnap) {
-                  const id = ++morphSeqRef.current;
-                  setCoverMorph({
-                    id,
-                    direction: "exit",
-                    workId: leavingWorkId,
-                    src: fromSnap.src,
-                    from: fromSnap.rect,
-                    to: toSnap?.rect ?? null,
-                    targetCoverEl: toSnap?.coverEl ?? null,
-                    scrollContainer: toSnap?.scrollContainer ?? null,
-                    bounds: measureContentBounds(),
-                  });
-                } else {
-                  setCoverMorph(null);
+        {/* 漫画详情覆盖层：进出共用同一 key；采用连续可逆 transition-opacity（半途折返零跳闪） */}
+        {(() => {
+          const panelWork = selectedWork ?? exitingWork;
+          if (!panelWork) return null;
+          const isExiting = selectedWork === null;
+          return (
+            <DetailOverlayShell
+              key={`work-detail-${panelWork.workId}`}
+              fadeIn={detailEnterFade}
+              exiting={isExiting}
+            >
+              <WorkDetailView
+                workId={panelWork.workId}
+                initialMarkFilter={panelWork.markFilter}
+                suspended={
+                  isExiting ||
+                  railFocused ||
+                  Boolean(readerSession) ||
+                  importModalPaths !== null ||
+                  closeModalOpen
                 }
-                setDetailEnterFade(false);
-                setReturnAnchor({
-                  ...signal,
-                  tab: targetTab,
-                });
-                setSelectedWork(null);
-                setActiveTab(targetTab);
-                void loadRoots();
-                bumpRefresh();
-              }}
-              onOpenReader={handleOpenReader}
-              onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
-              onFilterByTag={(tag) => {
-                setCoverMorph(null);
-                setDetailEnterFade(false);
-                setActiveTagFilter(tag);
-                setSelectedWork(null);
-                setActiveTab("library");
-              }}
-              onNotify={showNotice}
-              onShowUndo={undoPill.show}
-              refreshSignal={refreshSignal}
-              resumeSignal={resumeInDetailSignal}
-            />
-          </div>
-        )}
+                onFocusRail={handleFocusRail}
+                enterFocusSignal={contentEnterFocusSignal}
+                clearFocusSignal={contentClearFocusSignal}
+                onBack={() => {
+                  if (!selectedWork) return;
+                  clearExitTimers();
+                  const leaving = selectedWork;
+                  const leavingWorkId = leaving.workId;
+                  const targetTab: ReturnAnchorTab =
+                    leaving.returnTab === "lists" ||
+                    leaving.returnTab === "history"
+                      ? leaving.returnTab
+                      : "library";
+                  const matchedChapterId =
+                    lastReadingPosRef.current?.workId === leavingWorkId
+                      ? lastReadingPosRef.current.chapterId
+                      : null;
+
+                  // 若进场封面仍在半空飞行，直接从半空当前位置丝滑反向收回
+                  const liveMidAir =
+                    coverMorphController.getLiveRect(leavingWorkId);
+                  const detailAnchorEl = liveMidAir
+                    ? null
+                    : document.querySelector<HTMLElement>(
+                        `[data-detail-cover-anchor="${leavingWorkId}"]`,
+                      );
+                  const fromSnap = liveMidAir
+                    ? { rect: liveMidAir.rect, src: liveMidAir.src }
+                    : extractCoverSnapshot(detailAnchorEl);
+
+                  const signal: ReturnAnchorSignal = {
+                    workId: leavingWorkId,
+                    chapterId: matchedChapterId,
+                    token: Date.now(),
+                  };
+                  const toSnap = prepareReturnAnchor(targetTab, signal);
+                  if (fromSnap && toSnap) {
+                    coverMorphController.start({
+                      direction: "exit",
+                      workId: leavingWorkId,
+                      src: fromSnap.src,
+                      from: fromSnap.rect,
+                      to: toSnap.rect,
+                      scrollContainer: toSnap.scrollContainer,
+                      bounds: measureContentBounds(),
+                    });
+                  } else {
+                    coverMorphController.cancel();
+                  }
+
+                  setDetailEnterFade(false);
+                  setReturnAnchor({
+                    ...signal,
+                    tab: targetTab,
+                  });
+                  setExitingWork(leaving);
+                  setSelectedWork(null);
+                  setActiveTab(targetTab);
+
+                  exitUnmountTimerRef.current = window.setTimeout(() => {
+                    exitUnmountTimerRef.current = null;
+                    setExitingWork(null);
+                  }, 160);
+
+                  // 将退回后的列表保底刷新延后到过渡结束，避免飞行中途重排/重渲染 500+ 卡片
+                  deferredExitRefreshTimerRef.current = window.setTimeout(() => {
+                    deferredExitRefreshTimerRef.current = null;
+                    void loadRoots();
+                    bumpRefresh();
+                  }, 260);
+                }}
+                onOpenReader={handleOpenReader}
+                onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
+                onFilterByTag={(tag) => {
+                  clearExitTimers();
+                  coverMorphController.cancel();
+                  setExitingWork(null);
+                  setDetailEnterFade(false);
+                  setActiveTagFilter(tag);
+                  setSelectedWork(null);
+                  setActiveTab("library");
+                }}
+                onNotify={showNotice}
+                onShowUndo={undoPill.show}
+                refreshSignal={refreshSignal}
+                resumeSignal={resumeInDetailSignal}
+              />
+            </DetailOverlayShell>
+          );
+        })()}
       </div>
 
-      <CoverMorphOverlay
-        session={coverMorph}
-        onFinish={handleFinishCoverMorph}
-      />
+      <CoverMorphOverlay />
 
       {/* 原生文件拖放浮层 */}
       {dragHovering && (

@@ -77,15 +77,6 @@
   animation: mienna-locate-focus 0.9s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-@keyframes mienna-detail-enter {
-  0% {
-    opacity: 0;
-  }
-  100% {
-    opacity: 1;
-  }
-}
-
 @keyframes mienna-reader-enter {
   0% {
     opacity: 0;
@@ -95,17 +86,12 @@
   }
 }
 
-.animate-detail-enter {
-  animation: mienna-detail-enter 160ms cubic-bezier(0.2, 0, 0, 1);
-}
-
 .animate-reader-enter {
   animation: mienna-reader-enter 120ms ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .animate-locate-focus,
-  .animate-detail-enter,
   .animate-reader-enter {
     animation: none;
   }

@@ -249,6 +249,51 @@ const libraryViewCache: {
   worksByKey: new Map(),
 };
 
+function worksListEqual(a: WorkSummary[], b: WorkSummary[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.display_title !== y.display_title ||
+      x.original_title !== y.original_title ||
+      x.cover_version !== y.cover_version ||
+      x.chapter_count !== y.chapter_count ||
+      x.read_chapter_count !== y.read_chapter_count ||
+      x.unread_count !== y.unread_count ||
+      x.read_status !== y.read_status ||
+      x.good_doujin_count !== y.good_doujin_count ||
+      x.flagged_count !== y.flagged_count ||
+      x.last_read_at !== y.last_read_at ||
+      x.last_opened_at !== y.last_opened_at ||
+      x.finished_at !== y.finished_at ||
+      x.date_added !== y.date_added ||
+      x.updated_at !== y.updated_at ||
+      x.resume_chapter_id !== y.resume_chapter_id ||
+      x.matched_chapter_title !== y.matched_chapter_title ||
+      x.favorite !== y.favorite ||
+      x.rating !== y.rating
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function countsEqual(a: FilterCounts, b: FilterCounts): boolean {
+  return (
+    a.all === b.all &&
+    a.remaining === b.remaining &&
+    a.in_progress === b.in_progress &&
+    a.finished === b.finished &&
+    a.good_doujin === b.good_doujin &&
+    a.flagged === b.flagged &&
+    a.favorite === b.favorite
+  );
+}
+
 function ensureLibraryCacheMode() {
   const mode = getLibrarySourceMode();
   if (libraryViewCache.sourceMode !== mode) {
@@ -939,9 +984,13 @@ export function LibraryView({
     });
     const cached = c.worksByKey.get(cacheKey);
     if (cached) {
-      setWorks(cached.items);
+      setWorks((prev) =>
+        worksListEqual(prev, cached.items) ? prev : cached.items,
+      );
       setLoadedSort(cached.loadedSort);
-      setCounts(cached.counts);
+      setCounts((prev) =>
+        countsEqual(prev, cached.counts) ? prev : cached.counts,
+      );
       setLatestOpenedWorkId(cached.latestOpenedWorkId);
       setLoading(false);
     } else {
@@ -967,9 +1016,9 @@ export function LibraryView({
         loadedSort: sort,
         latestOpenedWorkId: res.latest_opened_work_id,
       });
-      setWorks(res.items);
+      setWorks((prev) => (worksListEqual(prev, res.items) ? prev : res.items));
       setLoadedSort(sort);
-      setCounts(res.counts);
+      setCounts((prev) => (countsEqual(prev, res.counts) ? prev : res.counts));
       setLatestOpenedWorkId(res.latest_opened_work_id);
     } finally {
       if (seq === fetchSeqRef.current) {

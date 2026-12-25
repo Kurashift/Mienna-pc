@@ -155,8 +155,6 @@ interface WorkDetailViewProps {
   onFocusRail?: () => void;
   enterFocusSignal?: number;
   clearFocusSignal?: number;
-  /** 进场共享封面飞入期间隐藏真实主封面（保留占位），避免双影 */
-  hideCoverForMorph?: boolean;
 }
 
 const CHAPTER_VIEW_KEY = "mienna.detail.chapterView";
@@ -256,7 +254,6 @@ export function WorkDetailView({
   onFocusRail,
   enterFocusSignal = 0,
   clearFocusSignal = 0,
-  hideCoverForMorph = false,
 }: WorkDetailViewProps) {
   const { shortcuts } = useShortcuts();
   const initialCachedDetail = getCachedWorkDetail(workId);
@@ -3176,7 +3173,6 @@ export function WorkDetailView({
               <div
                 data-cover-drop-work={work.id}
                 data-detail-cover-anchor={work.id}
-                style={hideCoverForMorph ? { visibility: "hidden" } : undefined}
                 onDragOver={(e) => {
                   e.preventDefault();
                   setCoverHoverTarget({ kind: "work", id: work.id });
