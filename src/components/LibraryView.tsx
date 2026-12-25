@@ -1464,7 +1464,9 @@ export function LibraryView({
                     markMode === "flagged" && !activePersonalList;
                   const ActivePlIcon = activePersonalList
                     ? getPersonalListIcon(activePersonalList.icon_key)
-                    : Flag;
+                    : isFlagLegacy
+                      ? Flag
+                      : List;
                   const activePlColor = activePersonalList
                     ? getPersonalListColor(activePersonalList.color_key)
                     : null;
