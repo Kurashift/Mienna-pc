@@ -50,32 +50,42 @@ interface GridGeometry {
   builtAt: number;
 }
 
-interface AxisHoldState {
-  dir: NavDirection;
+interface HorizontalHoldState {
+  dir: "left" | "right";
   startedAt: number;
   nextStepAt: number;
 }
 
-const REPEAT_DELAY_MS = 230;
-/** 单按临界阻尼弹簧自然频率（rad/s）：柔和起步、约 260ms 丝滑收尾、零起步顿挫 */
-const SPRING_OMEGA_TAP = 15.5;
-/** 长按巡航目标自然频率（rad/s）：平滑渐变逼近、零锯齿瞬移、离散行阶跃自然滤成匀速丝绸轨迹 */
-const SPRING_OMEGA_HOLD = 25;
+interface VerticalHoldState {
+  dir: "up" | "down";
+  startedAt: number;
+  glideEngaged: boolean;
+  edgeStepAt: number;
+}
 
-/** 主机/Steam 式渐进加速节拍：起步稳速跟眼，长按丝滑提速且封顶在清晰可读巡航速度 */
-function computeRepeatIntervalMs(holdAfterDelayMs: number, fast: boolean): number {
-  let interval: number;
-  if (holdAfterDelayMs < 340) {
-    const t = holdAfterDelayMs / 340;
-    interval = 120 - t * 28; // 120ms → 92ms
-  } else if (holdAfterDelayMs < 960) {
-    const t = (holdAfterDelayMs - 340) / 620;
-    interval = 92 - t * 20; // 92ms → 72ms
-  } else {
-    const t = Math.min(1, (holdAfterDelayMs - 960) / 500);
-    interval = 72 - t * 6; // 72ms → 66ms (~15 行/秒)
-  }
-  return fast ? Math.max(54, interval * 0.8) : interval;
+/** 竖向短按转连续滑行阈值（ms）：短按保持精准单步，按住即无缝接入连续像素滑行 */
+const VERTICAL_GLIDE_DELAY_MS = 190;
+/** 横向长按连发延迟与步频（ms） */
+const HORIZONTAL_REPEAT_DELAY_MS = 230;
+const HORIZONTAL_REPEAT_INTERVAL_MS = 115;
+/** 到达滚动顶/底端后，焦点继续走到首/末行余下条目的清晰步频 */
+const EDGE_ROW_STEP_MS = 135;
+/** 单按临界阻尼弹簧自然频率（rad/s）：柔和起止，约 250ms 丝滑到位 */
+const SPRING_OMEGA_TAP = 15.5;
+
+/** 连续像素滑行的可读速度曲线（px/s）：零脉冲、封面轨迹全程清晰可读 */
+function computeContinuousGlideSpeed(
+  glideElapsedSec: number,
+  layout: "grid" | "list",
+  fast: boolean,
+): number {
+  const base = layout === "list" ? 520 : 820;
+  const cruise = layout === "list" ? 1320 : 2020;
+  // 0 → 1.7s 平滑 S 曲线加速，绝不突兀飙飞
+  const t = Math.min(1, Math.max(0, glideElapsedSec / 1.7));
+  const eased = t * t * (3 - 2 * t);
+  const speed = base + (cruise - base) * eased;
+  return fast ? speed * 1.8 : speed;
 }
 
 /** 一次性测算并缓存所有卡片在滚动文档坐标系下的行分布与 DOM 引用（滚动期间 0 次重排 / 0 次 querySelector） */
@@ -174,13 +184,55 @@ function readCardDocBounds(
   };
 }
 
+/** 二分查找与指定文档纵坐标最匹配的行下标（O(log N) 零扫描） */
+function findRowAtDocY(rows: CardGeom[][], docY: number): number {
+  let lo = 0;
+  let hi = rows.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const rowMid = rows[mid][0];
+    if (rowMid.docBottom < docY) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  // 与前一行中心比较，确保边界平滑过渡不跳动
+  if (lo > 0) {
+    const cur = rows[lo][0];
+    const prev = rows[lo - 1][0];
+    const curCy = (cur.docTop + cur.docBottom) * 0.5;
+    const prevCy = (prev.docTop + prev.docBottom) * 0.5;
+    if (Math.abs(docY - prevCy) < Math.abs(docY - curCy)) {
+      return lo - 1;
+    }
+  }
+  return lo;
+}
+
+function pickCardInRowByCx(row: CardGeom[], targetCx: number | null): CardGeom {
+  if (targetCx === null || row.length <= 1) return row[0];
+  let best = row[0];
+  let bestDx = Math.abs(best.cx - targetCx);
+  for (let i = 1; i < row.length; i++) {
+    const dx = Math.abs(row[i].cx - targetCx);
+    if (dx < bestDx) {
+      best = row[i];
+      bestDx = dx;
+    }
+  }
+  return best;
+}
+
 /**
- * 零重渲染、单 rAF 物理弹簧键盘导航 Hook：
- * - 焦点高亮通过纯 DOM 属性 `data-kb-focused="true"` 增量切换（导航全程 0 次 React 重渲染，稳住 500+ 卡片 120fps）；
- * - 按键连发节拍与临界阻尼弹簧合并在同一 VSync `rAF` 时钟域内推进，零时钟错拍、零硬拉瞬移、零蓄力甩尾；
- * - 鼠标滚轮滑到页面下方后再按方向键，优先就近认领当前视口内可见卡片，绝不把页面拉回顶部；
- * - 网格与列表模式均行内撞墙即停（A/D 永不跨栏或跳行），竖向移动记住列中心；
- * - 移动鼠标超过阈值后自动淡出焦点框，不破坏画廊观感。
+ * 零重渲染、双模无缝接力（短按弹簧 + 长按连续像素滑行）键盘导航 Hook：
+ * - 焦点高亮纯 DOM 属性增量切换（`data-kb-focused="true"`），导航全程 0 次 React 重渲染；
+ * - 短按 W/S/A/D：精准逐格微调 + 柔和临界阻尼弹簧；
+ * - 长按 W/S（>190ms）：无缝继承当前速度切入**逐帧连续像素滑行**（彻底消除离散行阶跃脉冲与残影），
+ *   封面以清晰可读的轨迹丝滑流过，焦点框沉稳跟在视口阅读带沿当前列追踪；松手 ~110ms 轻柔刹停；
+ * - 长按 S 途中顺手按 A/D 仅轻切一列，完全不打断竖向连续滑行；
+ * - 滚轮滑到页面下方后再按方向键，优先就近认领当前视口内可见卡片，绝不拉回顶部；
+ * - 网格与列表模式均行内撞墙即停（A/D 永不跨栏或跳行）。
  */
 export function useKeyboardGridNav({
   containerRef,
@@ -215,26 +267,42 @@ export function useKeyboardGridNav({
   const masterRafRef = useRef<number | null>(null);
   const lastRafTimeRef = useRef<number>(0);
 
+  /** 短按单步使用的临界阻尼弹簧状态 */
   const springRef = useRef<{
     active: boolean;
     current: number;
     target: number;
     velocity: number;
-    omega: number;
-    targetOmega: number;
   }>({
     active: false,
     current: 0,
     target: 0,
     velocity: 0,
-    omega: SPRING_OMEGA_TAP,
-    targetOmega: SPRING_OMEGA_TAP,
+  });
+
+  /** 长按竖向使用的连续像素滑行 + 松手轻柔刹车状态 */
+  const glideRef = useRef<{
+    active: boolean;
+    braking: boolean;
+    dir: "up" | "down";
+    startedAt: number;
+    scrollPos: number;
+    velocity: number;
+    anchorViewportY: number;
+  }>({
+    active: false,
+    braking: false,
+    dir: "down",
+    startedAt: 0,
+    scrollPos: 0,
+    velocity: 0,
+    anchorViewportY: 0,
   });
 
   const holdRef = useRef<{
     heldCodes: Map<string, NavDirection>;
-    vHold: AxisHoldState | null;
-    hHold: AxisHoldState | null;
+    vHold: VerticalHoldState | null;
+    hHold: HorizontalHoldState | null;
     shiftHeld: boolean;
   }>({
     heldCodes: new Map(),
@@ -318,11 +386,12 @@ export function useKeyboardGridNav({
     lastRafTimeRef.current = 0;
   }, []);
 
-  const stopSpring = useCallback(() => {
+  const stopMotion = useCallback(() => {
     springRef.current.active = false;
     springRef.current.velocity = 0;
-    springRef.current.omega = SPRING_OMEGA_TAP;
-    springRef.current.targetOmega = SPRING_OMEGA_TAP;
+    glideRef.current.active = false;
+    glideRef.current.braking = false;
+    glideRef.current.velocity = 0;
     const h = holdRef.current;
     if (!h.vHold && !h.hHold) {
       stopMasterLoop();
@@ -335,7 +404,10 @@ export function useKeyboardGridNav({
     h.vHold = null;
     h.hHold = null;
     h.shiftHeld = false;
-    if (!springRef.current.active) {
+    if (glideRef.current.active && !glideRef.current.braking) {
+      glideRef.current.braking = true;
+    }
+    if (!springRef.current.active && !glideRef.current.active) {
       stopMasterLoop();
     }
   }, [stopMasterLoop]);
@@ -386,7 +458,6 @@ export function useKeyboardGridNav({
       const viewTop = container.scrollTop;
       const viewBottom = viewTop + container.clientHeight;
 
-      // 1) 若之前记录的下标此刻就在当前视口中，优先原地续接不乱跳
       const prev = focusedRef.current;
       if (prev !== null && prev >= 0 && prev < count) {
         const prevBounds = readCardDocBounds(container, prev);
@@ -404,7 +475,6 @@ export function useKeyboardGridNav({
         }
       }
 
-      // 2) 否则扫描当前视口内的可见卡片，选第一张完整可见卡（按上键唤醒时优先末行首卡）
       const geom = getGeometry(false);
       if (geom && geom.rows.length > 0) {
         const fullRows: CardGeom[][] = [];
@@ -440,14 +510,12 @@ export function useKeyboardGridNav({
     [containerRef, getGeometry],
   );
 
-  // 前向声明 masterLoop 启动器引用，让 ensureIndexVisible 与按键监听共用同一 VSync rAF
   const ensureMasterLoopRef = useRef<() => void>(() => {});
 
-  /** 更新弹簧滚动目标（绝不硬拉瞬移，完全交由单 rAF 临界阻尼弹簧丝滑推进） */
-  const ensureIndexVisible = useCallback(
+  /** 短按单步的柔和临界阻尼弹簧滚动 */
+  const ensureIndexVisibleTap = useCallback(
     (
       index: number,
-      isRepeat: boolean,
       precomputedBounds?: { docTop: number; docBottom: number } | null,
     ) => {
       const container = containerRef.current;
@@ -470,8 +538,20 @@ export function useKeyboardGridNav({
       const viewHeight = container.clientHeight;
       if (viewHeight <= 0) return;
 
+      // 若此刻刚从长按刹车切回单点，平滑接管刹车余速避免顿挫
+      const g = glideRef.current;
+      let carryVelocity = 0;
+      let carryCurrent = container.scrollTop;
+      if (g.active && g.braking) {
+        carryVelocity = g.velocity;
+        carryCurrent = g.scrollPos;
+        g.active = false;
+        g.braking = false;
+        g.velocity = 0;
+      }
+
       const s = springRef.current;
-      const effectiveViewTop = s.active ? s.target : container.scrollTop;
+      const effectiveViewTop = s.active ? s.target : carryCurrent;
       const maxScroll = Math.max(0, container.scrollHeight - viewHeight);
       const margin = Math.min(84, Math.floor(viewHeight * 0.15));
 
@@ -486,47 +566,47 @@ export function useKeyboardGridNav({
 
       if (!s.active) {
         s.active = true;
-        s.current = container.scrollTop;
-        s.velocity = 0;
-        s.omega = SPRING_OMEGA_TAP;
+        s.current = carryCurrent;
+        s.velocity = carryVelocity;
       }
 
       s.target = target;
-      s.targetOmega = isRepeat ? SPRING_OMEGA_HOLD : SPRING_OMEGA_TAP;
       ensureMasterLoopRef.current();
     },
     [containerRef],
   );
 
   const stepDirection = useCallback(
-    (dir: NavDirection, fast: boolean, isRepeat: boolean) => {
+    (
+      dir: NavDirection,
+      fast: boolean,
+      opts?: { reuseGeom?: boolean; skipScroll?: boolean },
+    ) => {
       const count = itemCountRef.current;
       if (count <= 0) return;
 
       const current = focusedRef.current;
+      const reuseGeom = opts?.reuseGeom ?? false;
+      const skipScroll = opts?.skipScroll ?? false;
 
-      // 静默态首次按键唤醒：优先认领当前视口内可见卡片，绝不把滚条拉回最顶部
       if (!activeRef.current || current === null) {
         const picked = pickViewportAnchor(dir === "up");
         preferredCxRef.current = picked.cx;
         focusedRef.current = picked.index;
         activeRef.current = true;
         syncDomFocus(picked.el);
-        ensureIndexVisible(picked.index, isRepeat, picked.bounds);
+        if (!skipScroll) {
+          ensureIndexVisibleTap(picked.index, picked.bounds);
+        }
         return;
       }
 
-      const geom = getGeometry(isRepeat);
-      if (!geom || geom.rows.length === 0) {
-        return;
-      }
+      const geom = getGeometry(reuseGeom);
+      if (!geom || geom.rows.length === 0) return;
 
       if (layoutRef.current === "list") {
-        // 单列列表：左右方向行内撞墙即停（安全容错，不跨栏也不跳行）
-        if (dir === "left" || dir === "right") {
-          return;
-        }
-        const step = fast ? (isRepeat ? 3 : 5) : 1;
+        if (dir === "left" || dir === "right") return;
+        const step = fast ? 5 : 1;
         const next =
           dir === "up"
             ? Math.max(0, current - step)
@@ -536,11 +616,12 @@ export function useKeyboardGridNav({
         focusedRef.current = next;
         activeRef.current = true;
         syncDomFocus(nextCard?.el ?? null);
-        ensureIndexVisible(
-          next,
-          isRepeat,
-          nextCard ? { docTop: nextCard.docTop, docBottom: nextCard.docBottom } : null,
-        );
+        if (!skipScroll) {
+          ensureIndexVisibleTap(
+            next,
+            nextCard ? { docTop: nextCard.docTop, docBottom: nextCard.docBottom } : null,
+          );
+        }
         return;
       }
 
@@ -551,14 +632,16 @@ export function useKeyboardGridNav({
         focusedRef.current = picked.index;
         activeRef.current = true;
         syncDomFocus(picked.el);
-        ensureIndexVisible(picked.index, isRepeat, picked.bounds);
+        if (!skipScroll) {
+          ensureIndexVisibleTap(picked.index, picked.bounds);
+        }
         return;
       }
 
       let targetCard: CardGeom = pos.card;
 
       if (dir === "left" || dir === "right") {
-        // 行内撞墙即停：不跨栏，不跳行
+        // 行内撞墙即停：不跨栏、不跳行
         const rowCards = geom.rows[pos.row];
         const step = fast ? 3 : 1;
         const nextCol =
@@ -569,39 +652,59 @@ export function useKeyboardGridNav({
         targetCard = rowCards[nextCol];
         preferredCxRef.current = targetCard.cx;
       } else {
-        const rowStep = fast ? (isRepeat ? 2 : 3) : 1;
+        const rowStep = fast ? 3 : 1;
         const nextRow =
           dir === "up"
             ? Math.max(0, pos.row - rowStep)
             : Math.min(geom.rows.length - 1, pos.row + rowStep);
         if (nextRow === pos.row) return;
-        const targetRow = geom.rows[nextRow];
-        const targetCx = preferredCxRef.current ?? pos.card.cx;
-        let best = targetRow[0];
-        let bestDx = Math.abs(best.cx - targetCx);
-        for (let i = 1; i < targetRow.length; i++) {
-          const dx = Math.abs(targetRow[i].cx - targetCx);
-          if (dx < bestDx) {
-            best = targetRow[i];
-            bestDx = dx;
-          }
-        }
-        targetCard = best;
+        targetCard = pickCardInRowByCx(
+          geom.rows[nextRow],
+          preferredCxRef.current ?? pos.card.cx,
+        );
       }
 
       if (targetCard.index === current) return;
       focusedRef.current = targetCard.index;
       activeRef.current = true;
       syncDomFocus(targetCard.el);
-      ensureIndexVisible(targetCard.index, isRepeat, {
-        docTop: targetCard.docTop,
-        docBottom: targetCard.docBottom,
-      });
+      if (!skipScroll) {
+        ensureIndexVisibleTap(targetCard.index, {
+          docTop: targetCard.docTop,
+          docBottom: targetCard.docBottom,
+        });
+      }
     },
-    [pickViewportAnchor, getGeometry, syncDomFocus, ensureIndexVisible],
+    [pickViewportAnchor, getGeometry, syncDomFocus, ensureIndexVisibleTap],
   );
 
-  // 统一单 VSync rAF 主循环：按键连发节拍 + 临界阻尼弹簧滚动同帧同步推进
+  /** 根据当前连续滑行位置，将焦点沉稳对齐到阅读带内的当前列卡片（0 React 重渲染，保证单向不回跳） */
+  const syncFocusToGlideAnchor = useCallback(
+    (scrollPos: number, anchorViewportY: number, dirSign: 1 | -1) => {
+      const geom = getGeometry(true);
+      if (!geom || geom.rows.length === 0) return;
+      const targetDocY = scrollPos + anchorViewportY;
+      let rowIdx = findRowAtDocY(geom.rows, targetDocY);
+      // 滑行期间保证焦点行单调顺行，杜绝锚点回中时偶发回跳一行
+      const curPos =
+        focusedRef.current !== null
+          ? geom.posByIndex.get(focusedRef.current)
+          : undefined;
+      if (curPos) {
+        if (dirSign > 0 && rowIdx < curPos.row) rowIdx = curPos.row;
+        if (dirSign < 0 && rowIdx > curPos.row) rowIdx = curPos.row;
+      }
+      const card = pickCardInRowByCx(geom.rows[rowIdx], preferredCxRef.current);
+      if (card.index !== focusedRef.current || !activeRef.current) {
+        focusedRef.current = card.index;
+        activeRef.current = true;
+        syncDomFocus(card.el);
+      }
+    },
+    [getGeometry, syncDomFocus],
+  );
+
+  // 统一单 VSync rAF 主循环：短按弹簧 / 长按连续像素滑行 / 松手轻柔刹车 / 横向按住全部同帧推进
   const ensureMasterLoop = useCallback(() => {
     if (masterRafRef.current !== null) return;
 
@@ -610,8 +713,8 @@ export function useKeyboardGridNav({
       const el = containerRef.current;
       const h = holdRef.current;
       const s = springRef.current;
+      const g = glideRef.current;
 
-      // 始终使用 rAF 自身的 VSync 时钟域计算 dt，首帧按 1/60s 起步避免顿一拍
       const prevTime = lastRafTimeRef.current;
       const dt =
         prevTime > 0
@@ -619,43 +722,156 @@ export function useKeyboardGridNav({
           : 1 / 60;
       lastRafTimeRef.current = frameNow;
 
-      // 1) 推进横纵独立按住节拍（按住 S 顺手点 A/D 互不干扰）
-      if (!disabledRef.current && itemCountRef.current > 0) {
-        if (h.vHold && frameNow >= h.vHold.nextStepAt) {
-          const holdAfter = Math.max(
-            0,
-            frameNow - h.vHold.startedAt - REPEAT_DELAY_MS,
-          );
-          stepDirection(h.vHold.dir, h.shiftHeld, true);
-          h.vHold.nextStepAt =
-            frameNow + computeRepeatIntervalMs(holdAfter, h.shiftHeld);
-        }
-        if (h.hHold && frameNow >= h.hHold.nextStepAt) {
-          const holdAfter = Math.max(
-            0,
-            frameNow - h.hHold.startedAt - REPEAT_DELAY_MS,
-          );
-          stepDirection(h.hHold.dir, h.shiftHeld, true);
-          h.hHold.nextStepAt =
-            frameNow + computeRepeatIntervalMs(holdAfter, h.shiftHeld);
+      // 1) 横向长按（独立轴：竖向滑行期间按住 A/D 只切列，完全不打断竖向连续滑行）
+      if (!disabledRef.current && itemCountRef.current > 0 && h.hHold) {
+        if (frameNow >= h.hHold.nextStepAt) {
+          stepDirection(h.hHold.dir, h.shiftHeld, {
+            reuseGeom: true,
+            skipScroll: g.active,
+          });
+          h.hHold.nextStepAt = frameNow + HORIZONTAL_REPEAT_INTERVAL_MS;
         }
       }
 
-      // 2) 推进 C1 连续临界阻尼弹簧（刚度平滑过渡，绝无瞬移锯齿）
-      if (s.active && el) {
-        const desiredOmega = h.vHold ? SPRING_OMEGA_HOLD : s.targetOmega;
-        s.omega += (desiredOmega - s.omega) * Math.min(1, 10 * dt);
+      // 2) 竖向长按：超过 190ms 无缝接管进入逐帧连续像素滑行（零脉冲）
+      if (!disabledRef.current && itemCountRef.current > 0 && h.vHold && el) {
+        const vh = el.clientHeight;
+        const maxScroll = Math.max(0, el.scrollHeight - vh);
 
+        if (
+          !h.vHold.glideEngaged &&
+          frameNow - h.vHold.startedAt >= VERTICAL_GLIDE_DELAY_MS
+        ) {
+          h.vHold.glideEngaged = true;
+          h.vHold.edgeStepAt = frameNow;
+
+          // 无缝继承单步弹簧此刻的位置与速度，190ms 交接零顿挫
+          const carryPos = s.active
+            ? s.current
+            : g.active
+              ? g.scrollPos
+              : el.scrollTop;
+          const carryVel = s.active
+            ? s.velocity
+            : g.active
+              ? g.velocity
+              : 0;
+          s.active = false;
+          s.velocity = 0;
+
+          const geom = getGeometry(false);
+          const curCard =
+            focusedRef.current !== null
+              ? geom?.posByIndex.get(focusedRef.current)?.card
+              : undefined;
+          let initAnchorY = h.vHold.dir === "down" ? vh * 0.56 : vh * 0.44;
+          if (curCard) {
+            const cardCenterY =
+              (curCard.docTop + curCard.docBottom) * 0.5 - carryPos;
+            initAnchorY = Math.min(vh * 0.82, Math.max(vh * 0.18, cardCenterY));
+            if (preferredCxRef.current === null) {
+              preferredCxRef.current = curCard.cx;
+            }
+          }
+
+          g.active = true;
+          g.braking = false;
+          g.dir = h.vHold.dir;
+          g.startedAt = frameNow;
+          g.scrollPos = carryPos;
+          g.velocity = carryVel;
+          g.anchorViewportY = initAnchorY;
+        }
+
+        if (h.vHold.glideEngaged && g.active) {
+          g.dir = h.vHold.dir;
+          g.braking = false;
+
+          const dirSign = g.dir === "down" ? 1 : -1;
+          const atScrollLimit =
+            (dirSign > 0 && g.scrollPos >= maxScroll - 0.5) ||
+            (dirSign < 0 && g.scrollPos <= 0.5);
+
+          if (atScrollLimit) {
+            // 滚条已到顶/底：平滑归零速度并把焦点稳步走到首/末行剩余卡片
+            g.velocity = 0;
+            g.scrollPos = dirSign > 0 ? maxScroll : 0;
+            el.scrollTop = g.scrollPos;
+            if (frameNow >= h.vHold.edgeStepAt) {
+              stepDirection(g.dir, false, { reuseGeom: true, skipScroll: true });
+              h.vHold.edgeStepAt = frameNow + EDGE_ROW_STEP_MS;
+            }
+          } else {
+            const elapsedSec = Math.max(0, (frameNow - g.startedAt) / 1000);
+            const targetSpeed = computeContinuousGlideSpeed(
+              elapsedSec,
+              layoutRef.current,
+              h.shiftHeld,
+            );
+            const desiredVel = dirSign * targetSpeed;
+            g.velocity += (desiredVel - g.velocity) * Math.min(1, 9.5 * dt);
+
+            const nextPos = Math.max(
+              0,
+              Math.min(maxScroll, g.scrollPos + g.velocity * dt),
+            );
+            g.scrollPos = nextPos;
+            el.scrollTop = nextPos;
+
+            // 焦点锚点缓缓滑向舒适阅读带（下滑 56% / 上滑 44%），视线轨迹始终居中清晰
+            const desiredAnchorY = g.dir === "down" ? vh * 0.56 : vh * 0.44;
+            g.anchorViewportY +=
+              (desiredAnchorY - g.anchorViewportY) * Math.min(1, 2.2 * dt);
+
+            syncFocusToGlideAnchor(nextPos, g.anchorViewportY, dirSign);
+            h.vHold.edgeStepAt = frameNow + EDGE_ROW_STEP_MS;
+          }
+        }
+      }
+
+      // 3) 松手后的轻柔收尾刹车（约 110ms 顺滑停在眼前卡片，零蓄力）
+      if (g.active && g.braking && el) {
+        const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+        g.velocity *= Math.exp(-18 * dt);
+        const nextPos = Math.max(
+          0,
+          Math.min(maxScroll, g.scrollPos + g.velocity * dt),
+        );
+        g.scrollPos = nextPos;
+        el.scrollTop = nextPos;
+        syncFocusToGlideAnchor(
+          nextPos,
+          g.anchorViewportY,
+          g.velocity >= 0 ? 1 : -1,
+        );
+
+        if (
+          Math.abs(g.velocity) < 28 ||
+          (g.velocity > 0 && nextPos >= maxScroll - 0.5) ||
+          (g.velocity < 0 && nextPos <= 0.5)
+        ) {
+          g.velocity = 0;
+          g.active = false;
+          g.braking = false;
+        }
+      } else if (g.active && !el) {
+        g.active = false;
+        g.braking = false;
+        g.velocity = 0;
+      }
+
+      // 4) 短按单步临界阻尼弹簧推进（未处于连续滑行时运行）
+      if (!g.active && s.active && el) {
         const x = s.current - s.target;
-        const exp = Math.exp(-s.omega * dt);
-        const temp = s.velocity + s.omega * x;
+        const exp = Math.exp(-SPRING_OMEGA_TAP * dt);
+        const temp = s.velocity + SPRING_OMEGA_TAP * x;
         const nextX = (x + temp * dt) * exp;
-        const nextV = (s.velocity - temp * s.omega * dt) * exp;
+        const nextV = (s.velocity - temp * SPRING_OMEGA_TAP * dt) * exp;
 
         s.current = s.target + nextX;
         s.velocity = nextV;
 
-        if (!h.vHold && Math.abs(nextX) < 0.45 && Math.abs(nextV) < 6) {
+        if (Math.abs(nextX) < 0.45 && Math.abs(nextV) < 6) {
           el.scrollTop = s.target;
           s.current = s.target;
           s.velocity = 0;
@@ -668,7 +884,7 @@ export function useKeyboardGridNav({
         s.velocity = 0;
       }
 
-      if (s.active || h.vHold || h.hHold) {
+      if (s.active || g.active || h.vHold || h.hHold) {
         masterRafRef.current = window.requestAnimationFrame(tick);
       } else {
         lastRafTimeRef.current = 0;
@@ -677,7 +893,7 @@ export function useKeyboardGridNav({
 
     lastRafTimeRef.current = 0;
     masterRafRef.current = window.requestAnimationFrame(tick);
-  }, [containerRef, stepDirection]);
+  }, [containerRef, getGeometry, stepDirection, syncFocusToGlideAnchor]);
 
   ensureMasterLoopRef.current = ensureMasterLoop;
 
@@ -760,34 +976,34 @@ export function useKeyboardGridNav({
     activeRef.current = true;
     syncDomFocus(chosen?.el ?? null);
     if (chosen) {
-      ensureIndexVisible(idx, false, {
+      ensureIndexVisibleTap(idx, {
         docTop: chosen.docTop,
         docBottom: chosen.docBottom,
       });
     }
-  }, [containerRef, invalidateGeom, getGeometry, syncDomFocus, ensureIndexVisible]);
+  }, [containerRef, invalidateGeom, getGeometry, syncDomFocus, ensureIndexVisibleTap]);
 
-  // 永久关闭容器的浏览器滚动锚定，防止懒加载封面解码微调 scrollTop 与弹簧打架
+  // 永久关闭容器的浏览器滚动锚定，防止懒加载封面解码微调 scrollTop 与滑行打架
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
     const prevAnchor = container.style.overflowAnchor;
     container.style.overflowAnchor = "none";
-    const stop = () => stopSpring();
+    const stop = () => stopMotion();
     container.addEventListener("wheel", stop, { passive: true });
     container.addEventListener("pointerdown", stop, { passive: true });
     return () => {
       container.style.overflowAnchor = prevAnchor;
       container.removeEventListener("wheel", stop);
       container.removeEventListener("pointerdown", stop);
-      stopSpring();
+      stopMotion();
     };
-  }, [containerRef, stopSpring]);
+  }, [containerRef, stopMotion]);
 
   // 筛选/目录切换时重置焦点与几何缓存
   useLayoutEffect(() => {
     clearAllHolds();
-    stopSpring();
+    stopMotion();
     invalidateGeom();
     preferredCxRef.current = null;
     if (initiallyActive && itemCount > 0) {
@@ -804,7 +1020,7 @@ export function useKeyboardGridNav({
     initialIndex,
     itemCount > 0,
     clearAllHolds,
-    stopSpring,
+    stopMotion,
     invalidateGeom,
     syncDomFocus,
   ]);
@@ -825,7 +1041,7 @@ export function useKeyboardGridNav({
   useEffect(() => {
     return () => {
       clearAllHolds();
-      stopSpring();
+      stopMotion();
       stopMasterLoop();
       if (highlightedElRef.current) {
         highlightedElRef.current.removeAttribute("data-kb-focused");
@@ -833,7 +1049,7 @@ export function useKeyboardGridNav({
       }
       containerRef.current?.removeAttribute("data-kb-nav-active");
     };
-  }, [clearAllHolds, stopSpring, stopMasterLoop, containerRef]);
+  }, [clearAllHolds, stopMotion, stopMasterLoop, containerRef]);
 
   // 仅当真正移动鼠标（> 10px）时退出键盘焦点态，避免滚动导致光标相对移动误取消
   useEffect(() => {
@@ -865,7 +1081,7 @@ export function useKeyboardGridNav({
   useEffect(() => {
     if (disabled || itemCount <= 0) {
       clearAllHolds();
-      stopSpring();
+      stopMotion();
       syncDomFocus();
       return;
     }
@@ -882,13 +1098,22 @@ export function useKeyboardGridNav({
       if (axis === "vertical") {
         if (!lastDir) {
           h.vHold = null;
+          if (glideRef.current.active) {
+            glideRef.current.braking = true;
+          }
         } else if (!h.vHold || h.vHold.dir !== lastDir) {
           const now = performance.now();
           h.vHold = {
-            dir: lastDir,
+            dir: lastDir as "up" | "down",
             startedAt: now,
-            nextStepAt: now + REPEAT_DELAY_MS,
+            glideEngaged: glideRef.current.active,
+            edgeStepAt: now,
           };
+          if (glideRef.current.active) {
+            glideRef.current.braking = false;
+            glideRef.current.dir = lastDir as "up" | "down";
+            glideRef.current.startedAt = now;
+          }
         }
       } else {
         if (!lastDir) {
@@ -896,9 +1121,9 @@ export function useKeyboardGridNav({
         } else if (!h.hHold || h.hHold.dir !== lastDir) {
           const now = performance.now();
           h.hHold = {
-            dir: lastDir,
+            dir: lastDir as "left" | "right",
             startedAt: now,
-            nextStepAt: now + REPEAT_DELAY_MS,
+            nextStepAt: now + HORIZONTAL_REPEAT_DELAY_MS,
           };
         }
       }
@@ -917,7 +1142,7 @@ export function useKeyboardGridNav({
         e.preventDefault();
         h.shiftHeld = e.shiftKey;
 
-        // 屏蔽系统 30Hz OS repeat（由统一 VSync rAF 节拍精准接管）
+        // 屏蔽系统 30Hz OS repeat（由连续速度主循环精准接管）
         if (e.repeat && h.heldCodes.has(e.code)) {
           return;
         }
@@ -928,15 +1153,30 @@ export function useKeyboardGridNav({
 
         const now = performance.now();
         if (isVertical) {
-          h.vHold = { dir, startedAt: now, nextStepAt: now + REPEAT_DELAY_MS };
+          h.vHold = {
+            dir,
+            startedAt: now,
+            glideEngaged: false,
+            edgeStepAt: now,
+          };
+          // 首次按下立即单步响应（短按精准选卡，按住超 190ms 自动无缝接力连续滑行）
+          stepDirection(dir, e.shiftKey, {
+            reuseGeom: false,
+            skipScroll: false,
+          });
         } else {
-          h.hHold = { dir, startedAt: now, nextStepAt: now + REPEAT_DELAY_MS };
+          h.hHold = {
+            dir,
+            startedAt: now,
+            nextStepAt: now + HORIZONTAL_REPEAT_DELAY_MS,
+          };
+          // 若竖向正在连续滑行，横向只切列，完全不打断竖向连续滑行
+          stepDirection(dir, e.shiftKey, {
+            reuseGeom: glideRef.current.active,
+            skipScroll: glideRef.current.active,
+          });
         }
 
-        const otherAxisRepeating = isVertical
-          ? Boolean(h.hHold && now - h.hHold.startedAt >= REPEAT_DELAY_MS)
-          : Boolean(h.vHold && now - h.vHold.startedAt >= REPEAT_DELAY_MS);
-        stepDirection(dir, e.shiftKey, otherAxisRepeating);
         ensureMasterLoop();
         return;
       }
@@ -980,7 +1220,12 @@ export function useKeyboardGridNav({
       } else {
         recomputeAxisFromHeld("horizontal");
       }
-      if (!h.vHold && !h.hHold && !springRef.current.active) {
+      if (
+        !h.vHold &&
+        !h.hHold &&
+        !springRef.current.active &&
+        !glideRef.current.active
+      ) {
         stopMasterLoop();
       }
     };
@@ -1012,7 +1257,7 @@ export function useKeyboardGridNav({
     shortcuts.confirm,
     ignoreSpaceConfirm,
     clearAllHolds,
-    stopSpring,
+    stopMotion,
     stopMasterLoop,
     syncDomFocus,
     stepDirection,
