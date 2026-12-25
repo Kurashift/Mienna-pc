@@ -1,5 +1,9 @@
 # Mienna
 
+[![Latest Release](https://img.shields.io/github/v/release/Kurashift/Mienna-pc?label=Release)](https://github.com/Kurashift/Mienna-pc/releases/latest)
+[![GitHub Stars](https://img.shields.io/github/stars/Kurashift/Mienna-pc?style=flat)](https://github.com/Kurashift/Mienna-pc/stargazers)
+[![GitHub Issues](https://img.shields.io/github/issues/Kurashift/Mienna-pc)](https://github.com/Kurashift/Mienna-pc/issues)
+
 面向 Windows 电脑的本地漫画 / 本子阅读器，安卓手机端 [Mihon Vienna](https://github.com/Kurashift/mihon-vienna) 的桌面姊妹项目。不背负线上图源包袱，只专注纯粹的本地阅读体验、完整本地库管理，并预留局域网接口以便后续与手机端 Mihon 联动。
 
 ## 核心特点
@@ -22,3 +26,8 @@
 - 局域网访问与 Mihon 双向同步协议：[docs/lan-sync-protocol.md](docs/lan-sync-protocol.md)
 - 配套手机端 Mihon 局域网联动源：[integrations/mihon-lan-source/README.md](integrations/mihon-lan-source/README.md)
 - 仓库协作与工程约定：[AGENTS.md](AGENTS.md)
+
+## 反馈与支持
+
+如果 Mienna 帮到了你，点个 **Star** 就是最大的更新动力。  
+遇到问题或者有顺手的交互想法，欢迎直接来 [Issues](https://github.com/Kurashift/Mienna-pc/issues) 说话——不用拘泥格式，能看懂就行。

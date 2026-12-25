@@ -392,6 +392,18 @@ export function AboutPanel({ updater, onNotify }: AboutPanelProps) {
             <ArrowUpRight className="h-3.5 w-3.5" />
           </span>
         </button>
+
+        <button
+          type="button"
+          onClick={() => void openExternalUrl(COMPANION_LINKS.miennaIssues)}
+          className="group -mx-3 flex cursor-pointer items-center justify-between rounded-xl px-3 py-3 text-left transition-colors hover:bg-surface-container-low"
+        >
+          <span className="text-sm text-on-surface">反馈问题</span>
+          <span className="flex items-center gap-1.5 text-xs text-on-surface-variant transition-colors group-hover:text-on-surface">
+            Issues
+            <ArrowUpRight className="h-3.5 w-3.5" />
+          </span>
+        </button>
       </section>
 
       <footer className="pt-2 text-[11px] tracking-wide text-on-surface-variant/45">

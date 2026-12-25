@@ -2008,6 +2008,7 @@ export const COMPANION_LINKS = {
   mihonViennaRepo: "https://github.com/Kurashift/mihon-vienna",
   mihonViennaReleases: "https://github.com/Kurashift/mihon-vienna/releases",
   miennaReleases: "https://github.com/Kurashift/Mienna-pc/releases",
+  miennaIssues: "https://github.com/Kurashift/Mienna-pc/issues",
   relayDeployGuide: "https://github.com/Kurashift/Mienna-pc/tree/main/deploy/relay",
 } as const;
 

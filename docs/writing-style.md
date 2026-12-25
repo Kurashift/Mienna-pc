@@ -26,4 +26,6 @@
 
 - `Mienna-<版本>-windows-x64-setup.exe`（及 `.sha256`）：Windows x64 安装程序
 - `mienna-relay-linux-x86_64`（及 `.sha256`）：Linux x86_64 免注册云中继服务
+
+> 用着顺手欢迎给仓库点个 Star；遇到问题或有想法，直接来 [Issues](https://github.com/Kurashift/Mienna-pc/issues) 说话。
 ```
