@@ -3482,10 +3482,12 @@ pub fn update_chapter_progress_with_guard(
     if guard.duration_only {
         if let Some(dur) = session_duration_ms {
             if dur > 0 {
-                let _ = crate::db::personal_lists::record_local_reading_duration(
+                // H3.1 修复：duration_only 仅落盘阅读时长，绝不刷新 read_at 或复活已隐藏历史
+                let _ = crate::db::personal_lists::record_local_reading_duration_with_options(
                     conn,
                     chapter_id,
                     dur,
+                    false,
                 );
             }
         }
@@ -3508,10 +3510,12 @@ pub fn update_chapter_progress_with_guard(
             if current_is_read != exp_read || clamped_cur != clamped_exp {
                 if let Some(dur) = session_duration_ms {
                     if dur > 0 {
-                        let _ = crate::db::personal_lists::record_local_reading_duration(
+                        // H3.1 修复：CAS 拒写时仅保留本次会话阅读时长，绝不篡改 read_at 或复活隐藏历史
+                        let _ = crate::db::personal_lists::record_local_reading_duration_with_options(
                             conn,
                             chapter_id,
                             dur,
+                            false,
                         );
                     }
                 }

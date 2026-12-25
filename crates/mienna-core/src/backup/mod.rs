@@ -899,13 +899,16 @@ pub fn import_tachibk_bytes(
                     read_duration = MAX(read_duration, excluded.read_duration),
                     has_read_activity = MAX(has_read_activity, excluded.has_read_activity),
                     completed = CASE
-                        WHEN excluded.state_version > state_version THEN excluded.completed
-                        WHEN excluded.state_version = state_version THEN MAX(completed, excluded.completed)
+                        WHEN excluded.state_version > state_version
+                          OR (excluded.state_version = state_version AND excluded.state_actor > state_actor)
+                        THEN excluded.completed
                         ELSE completed
                     END,
                     state_version = MAX(state_version, excluded.state_version),
                     state_actor = CASE
-                        WHEN excluded.state_version > state_version THEN excluded.state_actor
+                        WHEN excluded.state_version > state_version
+                          OR (excluded.state_version = state_version AND excluded.state_actor > state_actor)
+                        THEN excluded.state_actor
                         ELSE state_actor
                     END,
                     hidden = CASE
@@ -1131,9 +1134,10 @@ pub fn export_tachibk_bytes(
 
             let dur = dur_map.get(&cid).copied().unwrap_or(0);
             if last_read_at.unwrap_or(0) > 0 || dur > 0 {
+                // L3a 修复：绝不用 chapters.updated_at 冒充阅读历史时间，无真实阅读时间时导出 0
                 history.push(TachibkHistory {
                     url: c_rel,
-                    last_read: last_read_at.unwrap_or(c_updated),
+                    last_read: last_read_at.unwrap_or(0),
                     read_duration: dur,
                 });
             }

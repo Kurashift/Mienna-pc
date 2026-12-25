@@ -2543,9 +2543,14 @@ pub fn merge_sync_changes(
         if rec.record_key.trim().is_empty() {
             continue;
         }
-        let existing: Option<(i64, i64, i64, i64, i64, String, i64, i64)> = tx
+        let norm_rec_manga = normalize_rel_path(&rec.manga_url);
+        let norm_rec_chapter = normalize_rel_path(&rec.chapter_url);
+
+        // H2.1 修复：按 record_key 查不到时，再按 (source_id, normalized chapter_url) 且同 manga_url 复用已有 record_key，
+        // 避免 PC 与手机因不同 record_key 前缀为同一逻辑章节分裂出多条账本记录。
+        let existing: Option<(String, i64, i64, i64, i64, i64, String, i64, i64)> = tx
             .query_row(
-                "SELECT read_at, read_duration, has_read_activity, completed, state_version, state_actor, hidden, visibility_updated_at
+                "SELECT record_key, read_at, read_duration, has_read_activity, completed, state_version, state_actor, hidden, visibility_updated_at
                  FROM reading_ledger WHERE record_key = ?1",
                 [&rec.record_key],
                 |r| {
@@ -2558,24 +2563,66 @@ pub fn merge_sync_changes(
                         r.get(5)?,
                         r.get(6)?,
                         r.get(7)?,
+                        r.get(8)?,
                     ))
                 },
             )
-            .optional()?;
+            .optional()?
+            .or_else(|| {
+                if norm_rec_chapter.is_empty() {
+                    return None;
+                }
+                tx.query_row(
+                    "SELECT record_key, read_at, read_duration, has_read_activity, completed, state_version, state_actor, hidden, visibility_updated_at
+                     FROM reading_ledger
+                     WHERE source_id = ?1 AND LOWER(chapter_url) = LOWER(?2)
+                       AND (?3 = '' OR LOWER(manga_url) = LOWER(?3))
+                     LIMIT 1",
+                    params![rec.source_id, norm_rec_chapter, norm_rec_manga],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )
+                .optional()
+                .ok()
+                .flatten()
+            });
 
-        let prev_local_sv = existing.as_ref().map(|e| e.4).unwrap_or(-1);
-        let explicit_unread_bumped =
-            !rec.completed && rec.state_version > 0 && rec.state_version > prev_local_sv;
+        let target_record_key = existing
+            .as_ref()
+            .map(|e| e.0.clone())
+            .unwrap_or_else(|| rec.record_key.clone());
+        let prev_local_comp = existing.as_ref().map(|e| e.4).unwrap_or(-1);
+        let prev_local_sv = existing.as_ref().map(|e| e.5).unwrap_or(-1);
+        let prev_local_actor = existing.as_ref().map(|e| e.6.as_str()).unwrap_or("");
+
+        // H1.1 修复：与手机端 PermanentReadingRecord.mergeImportedRecord 1:1 对称，
+        // 统一使用 (state_version, state_actor) 字典序决胜，彻底删除 PC 偏向 completed=1 的互斥平局特权。
+        let incoming_wins = existing.is_none()
+            || rec.state_version > prev_local_sv
+            || (rec.state_version == prev_local_sv && rec.state_actor.as_str() > prev_local_actor);
+        let explicit_unread_bumped = !rec.completed
+            && rec.state_version > 0
+            && incoming_wins
+            && (prev_local_comp != 0 || rec.state_version > prev_local_sv);
 
         let (m_read_at, m_dur, m_act, m_comp, m_sv, m_actor, m_hidden, m_vis_ts) =
-            if let Some((l_ra, l_dur, l_act, l_comp, l_sv, l_actor, l_hid, l_vis)) = existing {
+            if let Some((_, l_ra, l_dur, l_act, l_comp, l_sv, l_actor, l_hid, l_vis)) = existing {
                 let ra = l_ra.max(rec.read_at);
                 let dur = l_dur.max(rec.read_duration);
                 let act = if l_act != 0 || rec.has_read_activity { 1 } else { 0 };
-                let (comp, sv, actor) = if rec.state_version > l_sv {
+                let (comp, sv, actor) = if incoming_wins {
                     (i64::from(rec.completed), rec.state_version, rec.state_actor.clone())
-                } else if rec.state_version == l_sv && rec.completed {
-                    (1, l_sv, rec.state_actor.clone())
                 } else {
                     (l_comp, l_sv, l_actor)
                 };
@@ -2621,7 +2668,7 @@ pub fn merge_sync_changes(
                 visibility_updated_at = excluded.visibility_updated_at,
                 updated_at = MAX(reading_ledger.updated_at, excluded.updated_at)",
             params![
-                rec.record_key,
+                target_record_key,
                 rec.work_key,
                 rec.source_id,
                 rec.manga_url,
@@ -2642,8 +2689,24 @@ pub fn merge_sync_changes(
         applied_ledger_records += 1;
 
         if rec.source_id == 0 {
-            let norm_rel = normalize_rel_path(&rec.chapter_url);
-            if let Some((cid, _)) = find_local_chapter_id(&tx, None, None, Some(&norm_rel))? {
+            if let Some((cid, _)) = find_local_chapter_id(&tx, None, None, Some(&norm_rec_chapter))? {
+                // H2.1 护栏：若远端账本带了 manga_url，核对所属作品 rel_path（大小写无关）一致才允许投影，防止跨作品同名文件串台
+                let manga_matches = if norm_rec_manga.is_empty() {
+                    true
+                } else {
+                    tx.query_row(
+                        "SELECT w.rel_path FROM chapters c JOIN works w ON w.id = c.work_id WHERE c.id = ?1",
+                        [cid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .map(|wr| normalize_rel_path(&wr).eq_ignore_ascii_case(&norm_rec_manga))
+                    .unwrap_or(false)
+                };
+                if !manga_matches {
+                    continue;
+                }
+
                 if m_sv > 0 && m_comp == 0 {
                     // 显式未读指令（state_version > 0 && completed = 0）：
                     // - 若本机章节仍为已读（is_read = 1），必须压回未读并清零；
@@ -2697,16 +2760,8 @@ pub fn merge_sync_changes(
                         params![m_read_at, m_hidden, m_vis_ts, now, cid],
                     )?;
                 }
-                if m_dur > 0 && !req.client_id.trim().is_empty() {
-                    tx.execute(
-                        "INSERT INTO reading_duration_buckets (chapter_id, client_id, duration_ms, updated_at)
-                         VALUES (?1, ?2, ?3, ?4)
-                         ON CONFLICT(chapter_id, client_id) DO UPDATE SET
-                            duration_ms = MAX(duration_ms, excluded.duration_ms),
-                            updated_at = MAX(updated_at, excluded.updated_at)",
-                        params![cid, req.client_id.trim(), m_dur, rec.updated_at.max(now)],
-                    )?;
-                }
+                // H3.2 修复：不再冒用 req.client_id 把账本总时长 m_dur 反写回 reading_duration_buckets，
+                // 桶表仅由真实设备上报的 req.durations 维护，总时长由 load_effective_local_durations 统一取 MAX(buckets, ledger)。
             }
         }
     }
@@ -4023,5 +4078,184 @@ mod tests {
             .query_row("SELECT read_page FROM chapters WHERE id = ?1", [cid_c], |r| r.get(0))
             .unwrap();
         assert_eq!(c_page, 118, "非显式未读场景下，对端误点产生的 0 页绝不能清空本机中途进度");
+    }
+
+    #[test]
+    fn h1_h2_h3_tiebreak_duration_only_and_soft_deleted_ledger_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(&dir.path().join("mienna.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, created_at, updated_at) VALUES ('/lib', 'lib', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+
+        // 准备两部作品：WorkA（活跃）、WorkB（活跃），各含同名文件名但不同 rel_path，外加 WorkDel（含已软删章节）
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, original_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistA', 'ArtistA', ?3, ?3)",
+            params![new_sync_uid(), rid, now],
+        )
+        .unwrap();
+        let wid_a = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, last_read_at, last_opened_at, history_hidden_at, history_visibility_updated_at, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistA/ch1.cbz', 'zip', 'ch1', 40, 10, 0, ?3, ?3, ?4, ?4, ?3, ?3)",
+            params![new_sync_uid(), wid_a, now - 10_000, now - 5_000],
+        )
+        .unwrap();
+        let cid_a = conn.last_insert_rowid();
+
+        // H1 平局对称性：本地 sv=2, completed=0, actor="z-phone"；入站 sv=2, completed=true, actor="a-pc"
+        // 按 (state_version, state_actor) 字典序，"z-phone" > "a-pc"，本地 completed=0 必须保留！
+        conn.execute(
+            "INSERT INTO reading_ledger (
+                record_key, work_key, source_id, manga_url, manga_title,
+                chapter_url, chapter_name, read_at, read_duration,
+                has_read_activity, completed, state_version, state_actor,
+                hidden, visibility_updated_at, updated_at
+             ) VALUES ('rec:a1', 'work:a', 0, 'ArtistA', 'ArtistA', 'ArtistA/ch1.cbz', 'ch1', ?1, 120000, 1, 0, 2, 'z-phone', 1, ?2, ?2)",
+            params![now - 10_000, now - 5_000],
+        )
+        .unwrap();
+
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "mihon-vienna-test".to_string(),
+                device_name: "Phone".to_string(),
+                since: 0,
+                ledger_records: vec![
+                    ReadingLedgerSyncRecord {
+                        record_key: "rec:a1".to_string(),
+                        work_key: "work:a".to_string(),
+                        source_id: 0,
+                        manga_url: "ArtistA".to_string(),
+                        manga_title: "ArtistA".to_string(),
+                        chapter_url: "ArtistA/ch1.cbz".to_string(),
+                        chapter_name: "ch1".to_string(),
+                        read_at: now - 10_000,
+                        read_duration: 180_000,
+                        has_read_activity: true,
+                        completed: true,
+                        state_version: 2,
+                        state_actor: "a-pc".to_string(),
+                        hidden: false,
+                        visibility_updated_at: now - 10_000,
+                        updated_at: now,
+                    },
+                    // H2 跨作品防串台：chapter_url 命中 ArtistA/ch1.cbz，但 manga_url 指向 OtherArtist，绝不能把 cid_a 标已读
+                    ReadingLedgerSyncRecord {
+                        record_key: "rec:collision".to_string(),
+                        work_key: "work:other".to_string(),
+                        source_id: 0,
+                        manga_url: "OtherArtist".to_string(),
+                        manga_title: "OtherArtist".to_string(),
+                        chapter_url: "ArtistA/ch1.cbz".to_string(),
+                        chapter_name: "ch1".to_string(),
+                        read_at: now,
+                        read_duration: 60_000,
+                        has_read_activity: true,
+                        completed: true,
+                        state_version: 99,
+                        state_actor: "z-other".to_string(),
+                        hidden: false,
+                        visibility_updated_at: now,
+                        updated_at: now,
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (comp_a, actor_a): (i64, String) = conn
+            .query_row(
+                "SELECT completed, state_actor FROM reading_ledger WHERE record_key = 'rec:a1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(comp_a, 0, "同版本平局应按 state_actor 字典序收敛，z-phone 胜过 a-pc");
+        assert_eq!(actor_a, "z-phone");
+
+        let ch_is_read: i64 = conn
+            .query_row("SELECT is_read FROM chapters WHERE id = ?1", [cid_a], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ch_is_read, 0, "H2：manga_url 不匹配的账本绝不可跨作品投影修改 chapters");
+
+        // H3.2：账本合并绝不冒用 req.client_id 写 reading_duration_buckets
+        let forged_bucket_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reading_duration_buckets WHERE chapter_id = ?1 AND client_id = 'mihon-vienna-test'",
+                [cid_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(forged_bucket_cnt, 0, "账本合并不应冒用 req.client_id 反写时长桶");
+
+        // H3.1：duration_only 仅累加时长，不刷新 read_at，不复活 hidden=1
+        crate::db::queries::update_chapter_progress_with_guard(
+            &conn,
+            cid_a,
+            10,
+            None,
+            None,
+            Some(30_000),
+            crate::db::queries::ProgressWriteGuard {
+                duration_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (ra_after, hid_after, dur_after): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT read_at, hidden, read_duration FROM reading_ledger WHERE record_key = 'rec:a1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(ra_after, now - 10_000, "duration_only 绝不能刷新 read_at");
+        assert_eq!(hid_after, 1, "duration_only 绝不能把已隐藏历史复活");
+        assert_eq!(dur_after, 210_000, "duration_only 应正常累加本次阅读时长");
+
+        // L4 & L5：仅打开未翻页（read_page=0, last_read_at>0）不计入总览在读作品；软删章节的 source_id=0 账本不计入「来自手机」时长
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, original_title, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistOpenOnly', 'ArtistOpenOnly', ?3, ?3)",
+            params![new_sync_uid(), rid, now],
+        )
+        .unwrap();
+        let wid_open = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistOpenOnly/p0.cbz', 'zip', 'p0', 20, 0, 0, ?3, ?3, ?3, ?3)",
+            params![new_sync_uid(), wid_open, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, deleted_at, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistOld/deleted.cbz', 'zip', 'deleted', 20, ?3, ?3, ?3)",
+            params![new_sync_uid(), wid_a, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO reading_ledger (
+                record_key, work_key, source_id, manga_url, manga_title,
+                chapter_url, chapter_name, read_at, read_duration,
+                has_read_activity, completed, state_version, state_actor,
+                hidden, visibility_updated_at, updated_at
+             ) VALUES ('rec:deleted', 'work:old', 0, 'ArtistOld', 'ArtistOld', 'ArtistOld/deleted.cbz', 'deleted', ?1, 999000, 1, 1, 1, 'pc', 0, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+
+        let overview = crate::db::personal_lists::get_reading_overview(&conn).unwrap();
+        assert_eq!(overview.read_work_count, 1, "仅 ArtistA(read_page=10) 计入在读；仅打开未翻页与软删章节均不计入");
+        assert_eq!(overview.total_read_duration_ms, 210_000, "已软删本地章节的 source_id=0 账本不应虚增总览时长");
     }
 }

@@ -62,6 +62,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "0010_chapter_folders",
         sql: include_str!("../../migrations/0010_chapter_folders.sql"),
     },
+    Migration {
+        version: 11,
+        name: "0011_reading_ledger_indexes",
+        sql: include_str!("../../migrations/0011_reading_ledger_indexes.sql"),
+    },
 ];
 
 fn now_unix_ms() -> i64 {

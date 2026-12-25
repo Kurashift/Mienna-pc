@@ -346,10 +346,24 @@ pub fn sync_local_chapter_to_ledger(
                 chapter_name = excluded.chapter_name,
                 read_at = MAX(reading_ledger.read_at, excluded.read_at),
                 has_read_activity = MAX(reading_ledger.has_read_activity, excluded.has_read_activity),
-                completed = excluded.completed,
+                completed = CASE
+                    WHEN excluded.state_version > reading_ledger.state_version
+                      OR (excluded.state_version = reading_ledger.state_version AND excluded.state_actor > reading_ledger.state_actor)
+                    THEN excluded.completed
+                    ELSE reading_ledger.completed
+                END,
                 state_version = MAX(reading_ledger.state_version, excluded.state_version),
-                state_actor = excluded.state_actor,
-                hidden = CASE WHEN excluded.read_at > 0 AND excluded.hidden = 0 THEN 0 ELSE reading_ledger.hidden END,
+                state_actor = CASE
+                    WHEN excluded.state_version > reading_ledger.state_version
+                      OR (excluded.state_version = reading_ledger.state_version AND excluded.state_actor > reading_ledger.state_actor)
+                    THEN excluded.state_actor
+                    ELSE reading_ledger.state_actor
+                END,
+                hidden = CASE
+                    WHEN excluded.read_at > 0 AND excluded.hidden = 0 AND excluded.visibility_updated_at > reading_ledger.visibility_updated_at
+                    THEN 0
+                    ELSE reading_ledger.hidden
+                END,
                 visibility_updated_at = MAX(reading_ledger.visibility_updated_at, excluded.visibility_updated_at),
                 updated_at = MAX(reading_ledger.updated_at, excluded.updated_at)",
             params![
@@ -1232,6 +1246,18 @@ pub fn record_local_reading_duration(
     chapter_id: i64,
     delta_ms: i64,
 ) -> CoreResult<()> {
+    record_local_reading_duration_with_options(conn, chapter_id, delta_ms, true)
+}
+
+/// 记录本机篇目会话阅读时长；
+/// - `touch_history == true`：伴随真实翻页/完结事件，同步刷新 `reading_ledger.read_at` 与可见态；
+/// - `touch_history == false`：用于 `duration_only` 或 `stale_rejected`（仅落盘时长，绝不刷新 `read_at` 或复活已隐藏历史）。
+pub fn record_local_reading_duration_with_options(
+    conn: &Connection,
+    chapter_id: i64,
+    delta_ms: i64,
+    touch_history: bool,
+) -> CoreResult<()> {
     // 过滤极短噪音或异常挂机时长（单次上报上限 4 小时）
     let clamped = delta_ms.clamp(0, 4 * 60 * 60 * 1000);
     if clamped < 1_000 {
@@ -1270,16 +1296,27 @@ pub fn record_local_reading_duration(
             |r| r.get(0),
         )?;
         let norm_rel = normalize_rel_path(&rel);
-        conn.execute(
-            "UPDATE reading_ledger
-             SET read_duration = MAX(read_duration + ?1, ?2),
-                 read_at = MAX(read_at, ?3),
-                 has_read_activity = 1,
-                 hidden = 0,
-                 updated_at = MAX(updated_at, ?3)
-             WHERE source_id = 0 AND chapter_url = ?4",
-            params![clamped, bucket_floor, now, norm_rel],
-        )?;
+        if touch_history {
+            conn.execute(
+                "UPDATE reading_ledger
+                 SET read_duration = MAX(read_duration + ?1, ?2),
+                     read_at = MAX(read_at, ?3),
+                     has_read_activity = 1,
+                     hidden = 0,
+                     visibility_updated_at = MAX(visibility_updated_at, ?3),
+                     updated_at = MAX(updated_at, ?3)
+                 WHERE source_id = 0 AND chapter_url = ?4",
+                params![clamped, bucket_floor, now, norm_rel],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE reading_ledger
+                 SET read_duration = MAX(read_duration + ?1, ?2),
+                     updated_at = MAX(updated_at, ?3)
+                 WHERE source_id = 0 AND chapter_url = ?4",
+                params![clamped, bucket_floor, now, norm_rel],
+            )?;
+        }
     }
 
     Ok(())
@@ -1347,14 +1384,15 @@ pub fn load_effective_local_durations(conn: &Connection) -> CoreResult<HashMap<i
 }
 
 pub fn get_reading_overview(conn: &Connection) -> CoreResult<ReadingOverview> {
-    // 1) 本机书库维度统计
+    // 1) 本机书库维度统计（严格与 list_works 同源：仅 is_read=1 或 read_page>=2 计为在读/已开读，
+    //    绝不把仅打开未翻页的 read_page=0 && last_read_at>0 计入在读作品数）
     let (local_read_works, local_completed_works, local_read_chapters): (i64, i64, i64) =
         conn.query_row(
             "WITH per_work AS (
                 SELECT w.id,
                        COUNT(c.id) AS total_cnt,
                        SUM(CASE WHEN c.is_read = 1 THEN 1 ELSE 0 END) AS read_cnt,
-                       SUM(CASE WHEN c.is_read = 1 OR c.read_page >= 2 OR c.last_read_at IS NOT NULL THEN 1 ELSE 0 END) AS active_cnt
+                       SUM(CASE WHEN c.is_read = 1 OR c.read_page >= 2 THEN 1 ELSE 0 END) AS active_cnt
                 FROM works w
                 JOIN chapters c ON c.work_id = w.id AND c.deleted_at IS NULL
                 WHERE w.deleted_at IS NULL AND w.hidden_at IS NULL
@@ -1372,12 +1410,13 @@ pub fn get_reading_overview(conn: &Connection) -> CoreResult<ReadingOverview> {
     let local_durations = load_effective_local_durations(conn)?;
     let local_duration_ms: i64 = local_durations.values().copied().sum();
 
-    // 2) 累加永久账本中「仅存在手机/线上源（本机无本地章节）」的记录，避免重复计算
-    let mut local_rel_set: HashSet<String> = HashSet::new();
+    // 2) 累加永久账本中「仅存在手机/线上源（本机从未存在过本地章节）」的记录：
+    //    同时排除活跃本地章节与已软删本地章节（deleted_at IS NOT NULL），避免文件重整/删除后的旧路径账本被误算为「来自手机」虚增时长。
+    let mut local_known_rels_lower: HashSet<String> = HashSet::new();
     {
-        let mut stmt = conn.prepare("SELECT rel_path FROM chapters WHERE deleted_at IS NULL")?;
+        let mut stmt = conn.prepare("SELECT rel_path FROM chapters")?;
         for rel in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-            local_rel_set.insert(normalize_rel_path(&rel));
+            local_known_rels_lower.insert(normalize_rel_path(&rel).to_lowercase());
         }
     }
 
@@ -1401,7 +1440,9 @@ pub fn get_reading_overview(conn: &Connection) -> CoreResult<ReadingOverview> {
         })?;
         for row in rows.flatten() {
             let (work_key, source_id, chapter_url, dur, has_act, completed) = row;
-            if source_id == 0 && local_rel_set.contains(&normalize_rel_path(&chapter_url)) {
+            if source_id == 0
+                && local_known_rels_lower.contains(&normalize_rel_path(&chapter_url).to_lowercase())
+            {
                 continue;
             }
             extra_duration_ms += dur.max(0);
@@ -1477,11 +1518,12 @@ pub fn list_unified_history_grouped(
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut local_all_rels: HashSet<String> = HashSet::new();
+    // 同时包含活跃与已软删的本机章节路径（大小写无关），避免已软删/重整的本地旧路径账本被伪装成「来自手机」条目
+    let mut local_known_rels_lower: HashSet<String> = HashSet::new();
     {
-        let mut stmt = conn.prepare("SELECT rel_path FROM chapters WHERE deleted_at IS NULL")?;
+        let mut stmt = conn.prepare("SELECT rel_path FROM chapters")?;
         for rel in stmt.query_map([], |r| r.get::<_, String>(0))?.flatten() {
-            local_all_rels.insert(normalize_rel_path(&rel));
+            local_known_rels_lower.insert(normalize_rel_path(&rel).to_lowercase());
         }
     }
 
@@ -1607,7 +1649,9 @@ pub fn list_unified_history_grouped(
         for (rec_key, work_key, source_id, manga_title, chapter_url, chapter_name, read_at, dur, completed) in
             ledger_rows
         {
-            if source_id == 0 && local_all_rels.contains(&normalize_rel_path(&chapter_url)) {
+            if source_id == 0
+                && local_known_rels_lower.contains(&normalize_rel_path(&chapter_url).to_lowercase())
+            {
                 continue;
             }
             if let Some(&idx) = seen_work_keys.get(&work_key) {
@@ -1645,7 +1689,9 @@ pub fn list_unified_history_grouped(
         for (rec_key, _work_key, source_id, manga_title, chapter_url, chapter_name, read_at, dur, completed) in
             ledger_rows
         {
-            if source_id == 0 && local_all_rels.contains(&normalize_rel_path(&chapter_url)) {
+            if source_id == 0
+                && local_known_rels_lower.contains(&normalize_rel_path(&chapter_url).to_lowercase())
+            {
                 continue;
             }
             if let Some(ref kw) = keyword {
