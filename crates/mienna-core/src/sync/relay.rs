@@ -874,6 +874,28 @@ pub fn run_folder_relay_sync(
 }
 
 /// 通过 WebDAV 执行一次离线错峰同步（不要求手机和电脑同时在线）。
+pub fn classify_webdav_reqwest_error(action: &str, err: &reqwest::Error) -> CoreError {
+    let msg = if err.is_timeout() {
+        format!("{action}超时，请检查网络或 WebDAV 地址")
+    } else if err.is_connect() {
+        "无法连接 WebDAV 服务器，请检查地址与网络".to_string()
+    } else {
+        format!("{action}失败，请检查 WebDAV 地址、凭据与网络")
+    };
+    tracing::warn!(error = %err, "{action}网络异常");
+    CoreError::InvalidInput(msg)
+}
+
+fn classify_webdav_http_status(action: &str, status: reqwest::StatusCode) -> CoreError {
+    let msg = match status.as_u16() {
+        401 | 403 => "WebDAV 账号或密码验证失败，请核对凭据".to_string(),
+        404 => "WebDAV 目标目录不存在，请检查目录路径".to_string(),
+        507 => "WebDAV 存储空间已满".to_string(),
+        code => format!("{action}失败（HTTP {code}）"),
+    };
+    CoreError::InvalidInput(msg)
+}
+
 pub async fn run_webdav_relay_sync(
     db: crate::db::Database,
     thumb_cache: ThumbnailCache,
@@ -913,12 +935,9 @@ pub async fn run_webdav_relay_sync(
     let pf_resp = pf_req
         .send()
         .await
-        .map_err(|e| CoreError::InvalidInput(format!("连接 WebDAV 失败: {e}")))?;
+        .map_err(|e| classify_webdav_reqwest_error("连接 WebDAV", &e))?;
     if !pf_resp.status().is_success() && pf_resp.status().as_u16() != 207 {
-        return Err(CoreError::InvalidInput(format!(
-            "WebDAV 列举目录失败: HTTP {}",
-            pf_resp.status()
-        )));
+        return Err(classify_webdav_http_status("WebDAV 列举目录", pf_resp.status()));
     }
     let xml_body = pf_resp.text().await.unwrap_or_default();
     let peer_files = extract_webdav_json_gz_filenames(&xml_body);
@@ -1046,12 +1065,9 @@ pub async fn run_webdav_relay_sync(
     let put_resp = put_req
         .send()
         .await
-        .map_err(|e| CoreError::InvalidInput(format!("上传 WebDAV 同步包失败: {e}")))?;
+        .map_err(|e| classify_webdav_reqwest_error("上传 WebDAV 同步包", &e))?;
     if !put_resp.status().is_success() {
-        return Err(CoreError::InvalidInput(format!(
-            "上传 WebDAV 同步包失败: HTTP {}",
-            put_resp.status()
-        )));
+        return Err(classify_webdav_http_status("上传 WebDAV 同步包", put_resp.status()));
     }
 
     cfg.last_sync_at = now_unix_ms();

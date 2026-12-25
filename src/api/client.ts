@@ -461,10 +461,40 @@ const SOURCE_MODE_KEY = "mienna.library.sourceMode";
 const PHONE_PEER_KEY = "mienna.library.phonePeer";
 const COMPANION_KNOWN_KEY = "mienna.companion.known";
 
+export type LanFirewallHealthStatus =
+  | "allowed"
+  | "missing_allow_rule"
+  | "blocked_by_rule"
+  | "unknown"
+  | "not_applicable";
+
+export interface LanFirewallStatus {
+  status: LanFirewallHealthStatus;
+  needs_action: boolean;
+  network_profile: string | null;
+  interface_alias: string | null;
+  exe_path: string | null;
+  port: number;
+  summary: string | null;
+}
+
+export interface LanFirewallAllowResult {
+  cancelled: boolean;
+  status: LanFirewallStatus;
+}
+
+export type PhonePeerFailureKind =
+  | "timeout"
+  | "unauthorized"
+  | "forbidden"
+  | "network"
+  | "server";
+
 export interface PhonePeerProbeResult {
   online: boolean;
   deviceName?: string;
   workCount?: number;
+  failureKind?: PhonePeerFailureKind;
   error?: string;
 }
 
@@ -648,6 +678,16 @@ async function fetchWithTimeout(
   }
 }
 
+class PhonePeerError extends Error {
+  readonly failureKind: PhonePeerFailureKind;
+
+  constructor(failureKind: PhonePeerFailureKind, message: string) {
+    super(message);
+    this.name = "PhonePeerError";
+    this.failureKind = failureKind;
+  }
+}
+
 export async function verifyPhonePeer(
   baseUrl: string,
   token: string,
@@ -656,7 +696,7 @@ export async function verifyPhonePeer(
   const cleanBase = baseUrl.trim().replace(/\/+$/, "");
   const cleanToken = token.trim();
   if (!cleanBase || !cleanToken) {
-    throw new Error("请填写手机共享地址与 Bearer Token");
+    throw new PhonePeerError("network", "请填写手机共享地址与配对密钥");
   }
   let healthRes: Response;
   try {
@@ -668,13 +708,19 @@ export async function verifyPhonePeer(
   } catch (err) {
     setPhoneOnlineState(false);
     if (err instanceof DOMException && err.name === "AbortError") {
-      throw new Error("连接超时，请确认手机已开启局域网共享且处于同一网络");
+      throw new PhonePeerError(
+        "timeout",
+        "连接超时，请确认手机已开启局域网共享且处于同一 Wi-Fi",
+      );
     }
-    throw new Error("无法连接手机，请确认手机已开启局域网共享");
+    throw new PhonePeerError("network", "无法连接手机，请确认手机已开启局域网共享且在同一 Wi-Fi");
   }
   if (!healthRes.ok) {
     setPhoneOnlineState(false);
-    throw new Error(`连接手机失败 (HTTP ${healthRes.status})`);
+    if (healthRes.status === 403) {
+      throw new PhonePeerError("forbidden", "手机拒绝了该网络来源，请确认在同一局域网且未走代理");
+    }
+    throw new PhonePeerError("server", `连接手机失败（HTTP ${healthRes.status}）`);
   }
   const healthJson = (await healthRes.json()) as { device_name?: string };
   let rootsRes: Response;
@@ -687,17 +733,21 @@ export async function verifyPhonePeer(
   } catch (err) {
     setPhoneOnlineState(false);
     if (err instanceof DOMException && err.name === "AbortError") {
-      throw new Error("读取手机书库超时");
+      throw new PhonePeerError("timeout", "读取手机书库超时，请确认网络稳定后重试");
     }
-    throw new Error("读取手机书库失败");
+    throw new PhonePeerError("network", "读取手机书库失败，请确认手机共享未关闭");
   }
   if (rootsRes.status === 401) {
     setPhoneOnlineState(false);
-    throw new Error("Bearer Token 校验未通过，请核对手机端最新密钥");
+    throw new PhonePeerError("unauthorized", "手机配对密钥已失效，请重新复制手机配对码连接");
+  }
+  if (rootsRes.status === 403) {
+    setPhoneOnlineState(false);
+    throw new PhonePeerError("forbidden", "手机拒绝了该网络来源，请确认在同一局域网且未走代理");
   }
   if (!rootsRes.ok) {
     setPhoneOnlineState(false);
-    throw new Error(`手机共享接口异常 (HTTP ${rootsRes.status})`);
+    throw new PhonePeerError("server", `手机共享接口异常（HTTP ${rootsRes.status}）`);
   }
   const rootsJson = (await rootsRes.json()) as Array<{ work_count?: number }>;
   const deviceName = healthJson.device_name || "Mihon Vienna";
@@ -731,6 +781,7 @@ export async function probePhonePeer(
     setPhoneOnlineState(false);
     return {
       online: false,
+      failureKind: err instanceof PhonePeerError ? err.failureKind : "network",
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -764,19 +815,43 @@ async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
     ? peer.baseUrl
     : (await resolveApiEndpoint()).baseUrl;
 
-  const response = await fetch(`${baseUrl}${path}`, {
-    ...init,
-    headers: {
-      Accept: "application/json",
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(useRemote && peer?.token
-        ? { Authorization: `Bearer ${peer.token}` }
-        : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}${path}`, {
+      ...init,
+      headers: {
+        Accept: "application/json",
+        ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...(useRemote && peer?.token
+          ? { Authorization: `Bearer ${peer.token}` }
+          : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (err) {
+    // 主动取消请求时原样放行，不伪造网络报错
+    if (init?.signal?.aborted) {
+      throw err;
+    }
+    if (useRemote) {
+      setPhoneOnlineState(false);
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw new Error("连接手机超时，请确认手机端已开启共享且处于同一 Wi-Fi");
+      }
+      throw new Error("与手机连接已断开，请确认手机端已开启共享且处于同一 Wi-Fi");
+    }
+    throw err;
+  }
 
   if (!response.ok) {
+    if (useRemote && response.status === 401) {
+      setPhoneOnlineState(false);
+      throw new Error("手机配对密钥已失效，请在「多端同步」重新连接");
+    }
+    if (useRemote && response.status === 403) {
+      setPhoneOnlineState(false);
+      throw new Error("手机拒绝了该网络来源，请确认在同一局域网且未走代理");
+    }
     let msg = `HTTP ${response.status} ${response.statusText}`.trim();
     try {
       const errJson = (await response.json()) as { message?: string };
@@ -1412,6 +1487,16 @@ export async function updateLanSettings(payload: {
   });
   notifyRelaySyncListeners();
   return res;
+}
+
+export async function fetchLanFirewallStatus(): Promise<LanFirewallStatus> {
+  return apiRequest<LanFirewallStatus>("/api/v1/lan/firewall");
+}
+
+export async function allowLanFirewall(): Promise<LanFirewallAllowResult> {
+  return apiRequest<LanFirewallAllowResult>("/api/v1/lan/firewall/allow", {
+    method: "POST",
+  });
 }
 
 export function fetchSyncClients(): Promise<SyncClientItem[]> {

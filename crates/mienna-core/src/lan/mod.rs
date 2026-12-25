@@ -1,3 +1,5 @@
+pub mod firewall;
+
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
     sync::Mutex,

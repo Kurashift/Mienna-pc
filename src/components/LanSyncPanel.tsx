@@ -14,6 +14,7 @@ import {
   KeyRound,
   QrCode,
   RefreshCw,
+  ShieldAlert,
   SlidersHorizontal,
   Smartphone,
   Trash2,
@@ -23,10 +24,12 @@ import {
 } from "lucide-react";
 import {
   COMPANION_LINKS,
+  allowLanFirewall,
   buildCloudSyncShareUri,
   clearPhonePeerConfig,
   deleteCloudRoomDevice,
   fetchCloudRoomDevices,
+  fetchLanFirewallStatus,
   fetchLanStatus,
   fetchRelayConfig,
   fetchRelayStatus,
@@ -51,8 +54,10 @@ import {
   updateRelayConfig,
   verifyPhonePeer,
   type CloudRoomDeviceInfo,
+  type LanFirewallStatus,
   type LanStatusResponse,
   type LibrarySourceMode,
+  type PhonePeerFailureKind,
   type RelayConfig,
   type RelayMode,
   type RelaySyncReport,
@@ -201,6 +206,10 @@ export function LanSyncPanel({
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [firewallStatus, setFirewallStatus] = useState<LanFirewallStatus | null>(
+    null,
+  );
+  const [firewallFixing, setFirewallFixing] = useState(false);
 
   // 顶栏极简弹窗
   const [downloadModalOpen, setDownloadModalOpen] = useState(false);
@@ -235,6 +244,8 @@ export function LanSyncPanel({
     return getLastKnownPhoneOnline() ? "online" : "checking";
   });
   const [phoneWorkCount, setPhoneWorkCount] = useState<number | null>(null);
+  const [phoneFailureKind, setPhoneFailureKind] =
+    useState<PhonePeerFailureKind | null>(null);
   const [phoneError, setPhoneError] = useState<string | null>(null);
   const [companionKnown, setCompanionKnown] = useState<boolean>(() =>
     hasKnownCompanionApp(),
@@ -298,7 +309,8 @@ export function LanSyncPanel({
       if (!cleanUrl || !cleanTok) {
         setPhoneReachability("idle");
         setPhoneWorkCount(null);
-        return false;
+        setPhoneFailureKind(null);
+        return { ok: false as const, error: undefined };
       }
       setPhoneReachability("checking");
       const res = await probePhonePeer(cleanUrl, cleanTok, 2500);
@@ -312,14 +324,16 @@ export function LanSyncPanel({
           });
         }
         setPhoneWorkCount(res.workCount ?? null);
+        setPhoneFailureKind(null);
         setPhoneReachability("online");
         setPhoneError(null);
         setCompanionKnown(true);
-        return true;
+        return { ok: true as const };
       }
       setPhoneWorkCount(null);
+      setPhoneFailureKind(res.failureKind ?? "network");
       setPhoneReachability("offline");
-      return false;
+      return { ok: false as const, error: res.error };
     },
     [phoneUrl, phoneToken, phoneName],
   );
@@ -389,6 +403,38 @@ export function LanSyncPanel({
   useEffect(() => {
     void load();
   }, [load]);
+
+  const checkFirewall = useCallback(async () => {
+    try {
+      const fw = await fetchLanFirewallStatus();
+      setFirewallStatus(fw);
+    } catch {
+      // 无法检测时保持静默，不误报
+      setFirewallStatus(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === "lan" && status?.running) {
+      void checkFirewall();
+    } else if (!status?.running) {
+      setFirewallStatus(null);
+    }
+  }, [activeTab, status?.running, status?.port, checkFirewall]);
+
+  const handleAllowFirewall = async () => {
+    if (firewallFixing) return;
+    setFirewallFixing(true);
+    setErrorMsg(null);
+    try {
+      const res = await allowLanFirewall();
+      setFirewallStatus(res.status);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFirewallFixing(false);
+    }
+  };
 
   useEffect(() => {
     return subscribeRelaySyncState(() => {
@@ -539,6 +585,7 @@ export function LanSyncPanel({
       setPhoneUrlDraft(url.trim().replace(/\/+$/, ""));
       setPhoneTokenDraft(tok.trim());
       setPhoneWorkCount(res.workCount);
+      setPhoneFailureKind(null);
       setPhoneReachability("online");
       setCompanionKnown(true);
       savePhonePeerConfig({
@@ -576,6 +623,7 @@ export function LanSyncPanel({
     setPhoneUrlDraft("");
     setPhoneTokenDraft("");
     setPhoneWorkCount(null);
+    setPhoneFailureKind(null);
     setPhoneReachability("idle");
     setPhoneError(null);
     lanSyncCache.activeTab = resolveDefaultSyncTab(
@@ -590,9 +638,11 @@ export function LanSyncPanel({
       return;
     }
     if (!isPhoneOnline) {
-      const ok = await probeLinkedPhone(phoneUrl, phoneToken);
-      if (!ok) {
-        setPhoneError("手机未在线，请在手机端开启「共享本机书库」后重试");
+      const probe = await probeLinkedPhone(phoneUrl, phoneToken);
+      if (!probe || !probe.ok) {
+        setPhoneError(
+          probe?.error || "手机未在线，请在手机端开启「共享本机书库」后重试",
+        );
         return;
       }
     }
@@ -992,6 +1042,26 @@ export function LanSyncPanel({
               </div>
             )}
 
+            {status?.running && firewallStatus?.needs_action && (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl bg-tertiary-container/70 px-3.5 py-2.5 text-xs text-on-tertiary-container">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
+                  <ShieldAlert className="h-4 w-4 shrink-0" />
+                  <span className="leading-relaxed">
+                    {firewallStatus.summary ??
+                      "Windows 防火墙可能拦截了局域网连接"}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={firewallFixing}
+                  onClick={() => void handleAllowFirewall()}
+                  className="shrink-0 cursor-pointer rounded-full bg-primary px-3.5 py-1 text-xs font-medium text-on-primary transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  {firewallFixing ? "正在放行…" : "一键放行"}
+                </button>
+              </div>
+            )}
+
             {status?.enabled && status.qr_svg && (
               <div className="flex flex-col items-center gap-4 rounded-xl bg-surface-container p-4 sm:flex-row">
                 <img
@@ -1042,7 +1112,13 @@ export function LanSyncPanel({
                           ? phoneWorkCount !== null
                             ? `在线 · ${phoneWorkCount} 部作品`
                             : "在线"
-                          : "未在线 · 请在手机端开启共享"}
+                          : phoneFailureKind === "unauthorized"
+                            ? "配对密钥已失效 · 请重新连接"
+                            : phoneFailureKind === "forbidden"
+                              ? "连接被拒绝 · 请确认未走代理"
+                              : phoneFailureKind === "timeout"
+                                ? "连接超时 · 请确认同一 Wi-Fi 且手机已开启共享"
+                                : "未在线 · 请在手机端开启共享"}
                     </div>
                   )}
                 </div>

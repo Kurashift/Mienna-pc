@@ -17,9 +17,14 @@ use tracing::{info, warn};
 use crate::{
     error::{CoreError, CoreResult},
     lan::{
-        self, generate_bearer_token, is_private_or_loopback_ip, list_sync_clients,
-        save_lan_settings, upsert_sync_client, verify_token_ct, LanSettingsUpdateRequest,
-        LanStatusResponse, SyncClientItem,
+        self,
+        firewall::{
+            allow_lan_firewall_elevated, inspect_lan_firewall, LanFirewallAllowResult,
+            LanFirewallStatus,
+        },
+        generate_bearer_token, is_private_or_loopback_ip, list_sync_clients, save_lan_settings,
+        upsert_sync_client, verify_token_ct, LanSettingsUpdateRequest, LanStatusResponse,
+        SyncClientItem,
     },
     server::{build_lan_router, AppState},
 };
@@ -62,6 +67,30 @@ pub async fn get_lan_status_handler(
     State(state): State<Arc<AppState>>,
 ) -> Json<LanStatusResponse> {
     Json(state.lan.status_response())
+}
+
+/// 仅本机可用：只读检测当前主局域网网卡配置档下的 Windows 防火墙状态（无需提权，不弹窗）。
+pub async fn get_lan_firewall_handler(
+    State(state): State<Arc<AppState>>,
+) -> CoreResult<Json<LanFirewallStatus>> {
+    let status = state.lan.status_response();
+    let primary_ip = status.primary_ip;
+    let port = status.port;
+    let fw = tokio::task::spawn_blocking(move || inspect_lan_firewall(&primary_ip, port)).await?;
+    Ok(Json(fw))
+}
+
+/// 仅本机可用：发起系统 UAC 提权，为当前 `mienna.exe` 放行专用+公用网络 TCP 入站并复检。
+pub async fn allow_lan_firewall_handler(
+    State(state): State<Arc<AppState>>,
+) -> CoreResult<Json<LanFirewallAllowResult>> {
+    let status = state.lan.status_response();
+    let primary_ip = status.primary_ip;
+    let port = status.port;
+    let result = tokio::task::spawn_blocking(move || allow_lan_firewall_elevated(&primary_ip, port))
+        .await?
+        .map_err(CoreError::InvalidInput)?;
+    Ok(Json(result))
 }
 
 pub async fn update_lan_settings_handler(
