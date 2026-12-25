@@ -30,4 +30,4 @@
 ## 反馈与支持
 
 如果 Mienna 帮到了你，点个 **Star** 就是最大的更新动力。  
-遇到问题或者有顺手的交互想法，欢迎直接来 [Issues](https://github.com/Kurashift/Mienna-pc/issues) 说话——不用拘泥格式，能看懂就行。
+遇到问题或者有顺手的交互想法，欢迎直接来 [Issues](https://github.com/Kurashift/Mienna-pc/issues) 反馈。
