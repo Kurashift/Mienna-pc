@@ -163,14 +163,16 @@ const workDetailCache = {
   sourceMode: "" as string,
   entries: new Map<number, WorkDetailResponse>(),
   personalLists: null as PersonalListSummary[] | null,
+  inflight: new Map<number, Promise<WorkDetailResponse | null>>(),
 };
 
-function getCachedWorkDetail(workId: number): WorkDetailResponse | null {
+export function getCachedWorkDetail(workId: number): WorkDetailResponse | null {
   const mode = getLibrarySourceMode();
   if (workDetailCache.sourceMode !== mode) {
     workDetailCache.sourceMode = mode;
     workDetailCache.entries.clear();
     workDetailCache.personalLists = null;
+    workDetailCache.inflight.clear();
     return null;
   }
   const hit = workDetailCache.entries.get(workId);
@@ -187,6 +189,7 @@ function putCachedWorkDetail(data: WorkDetailResponse) {
     workDetailCache.sourceMode = mode;
     workDetailCache.entries.clear();
     workDetailCache.personalLists = null;
+    workDetailCache.inflight.clear();
   }
   workDetailCache.entries.delete(data.work.id);
   workDetailCache.entries.set(data.work.id, data);
@@ -195,6 +198,51 @@ function putCachedWorkDetail(data: WorkDetailResponse) {
     if (oldestKey === undefined) break;
     workDetailCache.entries.delete(oldestKey);
   }
+}
+
+/**
+ * 预热作品详情缓存（用于首开详情页与「阅读器 → 详情页」背后备底，彻底消灭空白/加载中闪帧）。
+ */
+export async function prefetchWorkDetail(
+  workId: number,
+  forceRefresh = false,
+): Promise<WorkDetailResponse | null> {
+  if (!forceRefresh) {
+    const cached = getCachedWorkDetail(workId);
+    if (cached) return cached;
+  }
+  const mode = getLibrarySourceMode();
+  if (workDetailCache.sourceMode !== mode) {
+    workDetailCache.sourceMode = mode;
+    workDetailCache.entries.clear();
+    workDetailCache.personalLists = null;
+    workDetailCache.inflight.clear();
+  }
+  const existing = workDetailCache.inflight.get(workId);
+  if (existing) return existing;
+
+  const task = Promise.all([
+    fetchWorkDetail(workId),
+    workDetailCache.personalLists
+      ? Promise.resolve(workDetailCache.personalLists)
+      : fetchPersonalLists().catch(() => [] as PersonalListSummary[]),
+  ])
+    .then(([data, pls]) => {
+      if (getLibrarySourceMode() === mode) {
+        workDetailCache.personalLists = pls;
+        putCachedWorkDetail(data);
+      }
+      return data;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (workDetailCache.inflight.get(workId) === task) {
+        workDetailCache.inflight.delete(workId);
+      }
+    });
+
+  workDetailCache.inflight.set(workId, task);
+  return task;
 }
 
 const DISPLAY_MODE_OPTIONS: Array<{ id: ChapterDisplayMode; label: string }> = [

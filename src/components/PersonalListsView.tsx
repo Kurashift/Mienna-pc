@@ -378,6 +378,21 @@ export function PersonalListsView({
     initialChapterItems ?? [],
   );
   const [loading, setLoading] = useState(!hasInitialContent);
+  const [showLoadingHint, setShowLoadingHint] = useState(false);
+
+  const hasVisibleContent =
+    activeTab.kind === "list"
+      ? listItems.length > 0
+      : chapterItems.length > 0;
+
+  useEffect(() => {
+    if (!loading || hasVisibleContent) {
+      setShowLoadingHint(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowLoadingHint(true), 180);
+    return () => window.clearTimeout(timer);
+  }, [loading, hasVisibleContent]);
 
   const [editor, setEditor] = useState<ListEditorState | null>(null);
   const [deletingList, setDeletingList] = useState<PersonalListSummary | null>(
@@ -2663,9 +2678,9 @@ export function PersonalListsView({
         onPointerDown={marquee.onContainerPointerDown}
         className="min-h-0 flex-1 overflow-y-auto p-5"
       >
-        {loading ? (
+        {loading && !hasVisibleContent ? (
           <div className="flex h-64 items-center justify-center text-xs text-on-surface-variant">
-            加载中…
+            {showLoadingHint ? "加载中…" : null}
           </div>
         ) : activeTab.kind === "list" ? (
           visibleListItems.length === 0 ? (

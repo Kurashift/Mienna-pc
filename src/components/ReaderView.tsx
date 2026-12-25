@@ -111,7 +111,17 @@ interface ReaderViewProps {
     token: number;
   } | null;
   onQueueDeletePages: (chapterId: number, entryNames: string[]) => void;
+  /** 退出淡出前调用：在阅读器仍 100% 遮盖时先备齐底层目标页，彻底消灭旧页面/历史页中间态 */
+  onPrepareClose?: (
+    currentWorkId?: number,
+    lastPos?: RandomHistoryEntry,
+  ) => Promise<void> | void;
   onClose: (currentWorkId?: number, lastPos?: RandomHistoryEntry) => void;
+  /** 转往作品详情淡出前调用：先在阅读器背后预取并切到目标详情页，再平滑揭幕 */
+  onPrepareWorkDetail?: (
+    workId: number,
+    lastPos?: RandomHistoryEntry,
+  ) => Promise<void> | void;
   onOpenWorkDetail: (workId: number, lastPos?: RandomHistoryEntry) => void;
   onSelectChapter: (
     chapterId: number,
@@ -321,7 +331,9 @@ export function ReaderView({
   pendingDeletedEntryNames,
   committedPageDeletion,
   onQueueDeletePages,
+  onPrepareClose,
   onClose,
+  onPrepareWorkDetail,
   onOpenWorkDetail,
   onSelectChapter,
   onRandomNext,
@@ -1856,11 +1868,27 @@ export function ReaderView({
 
   const [closing, setClosing] = useState(false);
   const closingRef = useRef(false);
+  const [showInitialLoadingHint, setShowInitialLoadingHint] = useState(false);
+
+  useEffect(() => {
+    if (!loading || payload) {
+      setShowInitialLoadingHint(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowInitialLoadingHint(true), 180);
+    return () => window.clearTimeout(timer);
+  }, [loading, payload]);
+
+  const waitNextPaint = () =>
+    new Promise<void>((resolve) => {
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => resolve());
+      });
+    });
 
   const handleCloseSafely = useCallback(() => {
     if (closingRef.current) return;
     closingRef.current = true;
-    setClosing(true);
     const wid = payload?.chapter.work_id;
     const lastPos: RandomHistoryEntry | undefined =
       wid !== undefined && !loadingRef.current && payload?.chapter.id === chapterId
@@ -1873,21 +1901,31 @@ export function ReaderView({
     const fadeDelay = window.matchMedia("(prefers-reduced-motion: reduce)")
       .matches
       ? 0
-      : 115;
-    void Promise.all([
-      flushExitProgress(),
-      fadeDelay > 0
-        ? new Promise<void>((resolve) => window.setTimeout(resolve, fadeDelay))
-        : Promise.resolve(),
-    ]).finally(() => {
-      onClose(wid, lastPos);
-    });
-  }, [chapterId, flushExitProgress, onClose, payload]);
+      : 145;
+
+    void (async () => {
+      try {
+        // 先在阅读器仍 100% 不透明覆盖时落盘进度并备齐底层目标页（避免露出旧作者/历史页中间态）
+        await Promise.all([
+          flushExitProgress(),
+          Promise.resolve(onPrepareClose?.(wid, lastPos)).catch(() => {}),
+        ]);
+        if (fadeDelay > 0) {
+          await waitNextPaint();
+          setClosing(true);
+          await new Promise<void>((resolve) =>
+            window.setTimeout(resolve, fadeDelay),
+          );
+        }
+      } finally {
+        onClose(wid, lastPos);
+      }
+    })();
+  }, [chapterId, flushExitProgress, onClose, onPrepareClose, payload]);
 
   const handleOpenWorkDetailSafely = useCallback(() => {
     if (!payload || closingRef.current) return;
     closingRef.current = true;
-    setClosing(true);
     const wid = payload.chapter.work_id;
     const lastPos: RandomHistoryEntry | undefined =
       !loadingRef.current && payload.chapter.id === chapterId
@@ -1900,16 +1938,33 @@ export function ReaderView({
     const fadeDelay = window.matchMedia("(prefers-reduced-motion: reduce)")
       .matches
       ? 0
-      : 115;
-    void Promise.all([
-      flushExitProgress(),
-      fadeDelay > 0
-        ? new Promise<void>((resolve) => window.setTimeout(resolve, fadeDelay))
-        : Promise.resolve(),
-    ]).finally(() => {
-      onOpenWorkDetail(wid, lastPos);
-    });
-  }, [chapterId, payload, flushExitProgress, onOpenWorkDetail]);
+      : 145;
+
+    void (async () => {
+      try {
+        // 先在阅读器背后预取详情数据并挂好目标详情页，等底层首帧绘完再淡出揭幕（零历史中间态、零空白帧）
+        await Promise.all([
+          flushExitProgress(),
+          Promise.resolve(onPrepareWorkDetail?.(wid, lastPos)).catch(() => {}),
+        ]);
+        if (fadeDelay > 0) {
+          await waitNextPaint();
+          setClosing(true);
+          await new Promise<void>((resolve) =>
+            window.setTimeout(resolve, fadeDelay),
+          );
+        }
+      } finally {
+        onOpenWorkDetail(wid, lastPos);
+      }
+    })();
+  }, [
+    chapterId,
+    payload,
+    flushExitProgress,
+    onOpenWorkDetail,
+    onPrepareWorkDetail,
+  ]);
 
   const handleSwitchEpisode = useCallback(
     (
@@ -2816,7 +2871,7 @@ export function ReaderView({
   // 三态同构键盘快捷键（左手热区 / 右手主区 / 小键盘同时生效、零冲突）
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isEditableElement(e.target)) {
+      if (closingRef.current || isEditableElement(e.target)) {
         return;
       }
 
@@ -3563,14 +3618,16 @@ export function ReaderView({
 
   return (
     <div
-      className={`animate-reader-enter fixed inset-0 z-50 flex flex-col overflow-hidden text-on-surface select-none transition-opacity duration-[120ms] ease-out ${bgClass} ${
+      className={`animate-reader-enter fixed inset-0 z-50 flex flex-col overflow-hidden text-on-surface select-none transition-opacity duration-[140ms] ease-out will-change-[opacity] ${bgClass} ${
         closing ? "pointer-events-none opacity-0" : "opacity-100"
       }`}
       style={
         bgMode === "adaptive" && adaptiveColor
           ? {
               backgroundColor: adaptiveColor,
-              transition: "background-color 280ms ease",
+              // 同时保留 opacity 与 background-color 过渡，避免自适应背景下覆盖淡出变成 0ms 瞬隐
+              transition:
+                "opacity 140ms cubic-bezier(0.2, 0, 0, 1), background-color 280ms ease",
             }
           : undefined
       }
@@ -4424,10 +4481,10 @@ export function ReaderView({
         </div>
       )}
 
-      {/* 主画布区域 */}
-      {loading && (
+      {/* 主画布区域：切章时保留旧画面直到新章就绪，仅首次无内容且超 180ms 才显轻提示 */}
+      {loading && !payload && (
         <div className="flex flex-1 items-center justify-center text-xs text-on-surface-variant">
-          加载中…
+          {showInitialLoadingHint ? "加载中…" : null}
         </div>
       )}
 
@@ -4446,7 +4503,7 @@ export function ReaderView({
         </div>
       )}
 
-      {!loading && !error && payload && pages.length > 0 && mode !== "webtoon" && (
+      {!error && payload && pages.length > 0 && mode !== "webtoon" && (
         <div
           ref={viewportRef}
           className={`relative flex flex-1 items-center justify-center overflow-hidden ${
@@ -4588,7 +4645,7 @@ export function ReaderView({
       )}
 
       {/* 条漫无缝纵向滚屏模式 */}
-      {!loading && !error && payload && pages.length > 0 && mode === "webtoon" && (
+      {!error && payload && pages.length > 0 && mode === "webtoon" && (
         <div
           ref={webtoonContainerRef}
           className="flex-1 overflow-y-auto px-4 py-14"
@@ -4648,7 +4705,6 @@ export function ReaderView({
       {/* 自动阅读翻页模式：屏幕最顶边 2px 极细倒计时丝线（完全不挡画，不与底边章节进度线冲突） */}
       {autoReadActive &&
         mode !== "webtoon" &&
-        !loading &&
         !error &&
         payload &&
         pages.length > 0 && (
@@ -4665,8 +4721,7 @@ export function ReaderView({
         )}
 
       {/* HUD 隐藏时的 Mihon 同款右下角常驻页码 + 底部 2px 进度细线（自然落位横屏边缘，不遮图） */}
-      {!loading &&
-        !error &&
+      {!error &&
         payload &&
         pages.length > 0 &&
         !hudVisible &&
