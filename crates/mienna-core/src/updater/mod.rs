@@ -882,15 +882,21 @@ async fn fetch_latest_release_via_web_fallback(
         None
     };
 
-    let notes_url = format!("{GITHUB_RAW_BASE_URL}/{tag_name}/docs/release-post-{tag_name}.md");
-    let body = match client.get(&notes_url).send().await {
-        Ok(r) if r.status().is_success() => r
-            .text()
-            .await
-            .map(|t| strip_markdown_h1_heading(&t))
-            .unwrap_or_default(),
-        _ => String::new(),
-    };
+    let mut body = String::new();
+    for git_ref in ["main", tag_name.as_str()] {
+        let notes_url = format!("{GITHUB_RAW_BASE_URL}/{git_ref}/docs/release-post-{tag_name}.md");
+        if let Ok(r) = client.get(&notes_url).send().await {
+            if r.status().is_success() {
+                if let Ok(text) = r.text().await {
+                    let stripped = strip_markdown_h1_heading(&text);
+                    if !stripped.is_empty() {
+                        body = stripped;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     Ok(Some(ReleaseInfo {
         version,
