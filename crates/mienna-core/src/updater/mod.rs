@@ -22,6 +22,8 @@ use crate::{
 pub const GITHUB_REPO_URL: &str = "https://github.com/Kurashift/Mienna-pc";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/Kurashift/Mienna-pc/releases";
 const GITHUB_LATEST_API: &str = "https://api.github.com/repos/Kurashift/Mienna-pc/releases/latest";
+const GITHUB_LATEST_WEB_URL: &str = "https://github.com/Kurashift/Mienna-pc/releases/latest";
+const GITHUB_RAW_BASE_URL: &str = "https://raw.githubusercontent.com/Kurashift/Mienna-pc";
 const UPDATER_PREFS_KEY: &str = "updater_prefs";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,22 +245,38 @@ impl UpdaterRuntime {
             return Ok(self.snapshot());
         }
 
-        if !resp.status().is_success() {
+        let release = if matches!(
+            resp.status(),
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::TOO_MANY_REQUESTS
+        ) {
+            let status_code = resp.status().as_u16();
+            warn!(
+                status = status_code,
+                "GitHub Releases API 触发匿名限流，自动回退至网页重定向与静态附件链路"
+            );
+            fetch_latest_release_via_web_fallback(&client)
+                .await
+                .map_err(|fallback_err| {
+                    CoreError::InvalidInput(format!(
+                        "GitHub 接口限流（HTTP {status_code}），备用链路也未能连通（{fallback_err}），请切换代理节点或稍后重试"
+                    ))
+                })?
+        } else if !resp.status().is_success() {
             return Err(CoreError::InvalidInput(format!(
                 "检查更新失败（HTTP {}）",
                 resp.status().as_u16()
             )));
-        }
-
-        let payload: GithubReleasePayload = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::InvalidInput(format!("解析版本信息失败: {e}")))?;
-
-        let release = if payload.draft.unwrap_or(false) || payload.prerelease.unwrap_or(false) {
-            None
         } else {
-            Some(build_release_info(payload))
+            let payload: GithubReleasePayload = resp
+                .json()
+                .await
+                .map_err(|e| CoreError::InvalidInput(format!("解析版本信息失败: {e}")))?;
+
+            if payload.draft.unwrap_or(false) || payload.prerelease.unwrap_or(false) {
+                None
+            } else {
+                Some(build_release_info(payload))
+            }
         };
 
         let recovered_ready = match release.as_ref() {
@@ -760,6 +778,134 @@ fn build_updater_http_client(timeout: Duration) -> CoreResult<reqwest::Client> {
         .map_err(|e| CoreError::InvalidInput(format!("初始化网络客户端失败: {e}")))
 }
 
+fn build_updater_no_redirect_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(format!("Mienna/{}", UpdaterRuntime::current_version()))
+        .build()
+        .map_err(|e| format!("初始化网络客户端失败: {e}"))
+}
+
+fn extract_tag_from_release_location(location: &str) -> Option<String> {
+    let (_, after) = location.split_once("/releases/tag/")?;
+    let tag = after
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches('/');
+    if tag.is_empty() || tag.contains('/') || tag.contains("..") {
+        return None;
+    }
+    Some(tag.to_string())
+}
+
+fn strip_markdown_h1_heading(raw: &str) -> String {
+    let trimmed = raw.trim_start_matches('\u{feff}');
+    let mut lines = trimmed.lines().peekable();
+    if let Some(first) = lines.peek() {
+        if first.trim_start().starts_with("# ") {
+            lines.next();
+            while let Some(next) = lines.peek() {
+                if next.trim().is_empty() {
+                    lines.next();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    lines.collect::<Vec<_>>().join("\n").trim().to_string()
+}
+
+/// 当 `api.github.com` 因共享代理出口 IP 触发 60 次/小时匿名限流（HTTP 403/429）时，
+/// 改走不受 API 限流约束的 `github.com/.../releases/latest` 302 重定向 + `.sha256` 校验文件 + `raw.githubusercontent.com` 发布正文。
+async fn fetch_latest_release_via_web_fallback(
+    client: &reqwest::Client,
+) -> Result<Option<ReleaseInfo>, String> {
+    let no_redirect = build_updater_no_redirect_client(Duration::from_secs(15))?;
+    let redir_resp = no_redirect
+        .get(GITHUB_LATEST_WEB_URL)
+        .send()
+        .await
+        .map_err(|e| format!("无法获取最新版本跳转: {e}"))?;
+
+    if redir_resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+
+    let location = redir_resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let Some(loc) = location else {
+        return Err(format!("跳转响应缺少 Location（HTTP {}）", redir_resp.status().as_u16()));
+    };
+
+    let Some(tag_name) = extract_tag_from_release_location(&loc) else {
+        // 仓库尚无任何正式 Release 时 GitHub 会重定向回 /releases
+        if loc.trim_end_matches('/').ends_with("/releases") {
+            return Ok(None);
+        }
+        return Err(format!("无法从重定向地址解析版本标签: {loc}"));
+    };
+
+    let version = normalize_version(&tag_name);
+    let asset_name = format!("Mienna-{version}-windows-x64-setup.exe");
+    let asset_url = format!("{GITHUB_RELEASES_URL}/download/{tag_name}/{asset_name}");
+    let sha256_url = format!("{asset_url}.sha256");
+    let html_url = format!("{GITHUB_RELEASES_URL}/tag/{tag_name}");
+
+    // 通过 .sha256 文件确认该版本 Windows 安装包已实际上传；缺失时仍可展示版本信息但引导网页查看
+    let sha256_exists = match client.get(&sha256_url).send().await {
+        Ok(r) if r.status().is_success() => r
+            .text()
+            .await
+            .ok()
+            .and_then(|t| parse_sha256_text(&t))
+            .is_some(),
+        _ => false,
+    };
+
+    let asset_size = if sha256_exists {
+        client
+            .head(&asset_url)
+            .send()
+            .await
+            .ok()
+            .filter(|r| r.status().is_success())
+            .and_then(|r| r.content_length())
+    } else {
+        None
+    };
+
+    let notes_url = format!("{GITHUB_RAW_BASE_URL}/{tag_name}/docs/release-post-{tag_name}.md");
+    let body = match client.get(&notes_url).send().await {
+        Ok(r) if r.status().is_success() => r
+            .text()
+            .await
+            .map(|t| strip_markdown_h1_heading(&t))
+            .unwrap_or_default(),
+        _ => String::new(),
+    };
+
+    Ok(Some(ReleaseInfo {
+        version,
+        name: format!("Mienna {tag_name}"),
+        tag_name,
+        body,
+        html_url,
+        published_at: None,
+        asset_name: sha256_exists.then_some(asset_name),
+        asset_url: sha256_exists.then_some(asset_url),
+        asset_size,
+        sha256_url: sha256_exists.then_some(sha256_url),
+    }))
+}
+
 async fn fetch_expected_sha256(url: &str) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
@@ -1192,5 +1338,29 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn web_fallback_parses_release_tag_and_strips_h1_heading() {
+        assert_eq!(
+            extract_tag_from_release_location(
+                "https://github.com/Kurashift/Mienna-pc/releases/tag/v0.1.6"
+            ),
+            Some("v0.1.6".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_release_location(
+                "https://github.com/Kurashift/Mienna-pc/releases/tag/v0.1.6?ref=test"
+            ),
+            Some("v0.1.6".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_release_location("https://github.com/Kurashift/Mienna-pc/releases"),
+            None
+        );
+        assert_eq!(
+            strip_markdown_h1_heading("\u{feff}# Mienna 0.1.6\n\n> 摘要\n\n正文"),
+            "> 摘要\n\n正文"
+        );
     }
 }
