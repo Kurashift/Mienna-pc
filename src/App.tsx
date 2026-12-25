@@ -244,7 +244,9 @@ export function App() {
   );
   const [randomStack, setRandomStack] = useState<RandomHistoryEntry[]>([]);
   const lastReadingPosRef = useRef<RandomHistoryEntry | null>(null);
+  const lastReadingPosStaleRef = useRef<boolean>(false);
   const lastReadingScopeRef = useRef<RandomPickRequest | undefined>(undefined);
+  const readerFlushExitRef = useRef<(() => Promise<void>) | null>(null);
   const [railFocused, setRailFocused] = useState(false);
   const [railFocusIndex, setRailFocusIndex] = useState(0);
   const [contentEnterFocusSignal, setContentEnterFocusSignal] = useState(0);
@@ -273,8 +275,27 @@ export function App() {
   const updater = useAppUpdater(health.status === "ok");
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
 
-  const bumpRefresh = useCallback(() => {
-    setRefreshSignal((n) => n + 1);
+  const bumpRefresh = useCallback(
+    (opts?: { preserveLastReadingPos?: boolean }) => {
+      if (!opts?.preserveLastReadingPos) {
+        lastReadingPosStaleRef.current = true;
+      }
+      setRefreshSignal((n) => n + 1);
+    },
+    [],
+  );
+
+  const flushReaderBeforeAppClose = useCallback(async () => {
+    const flusher = readerFlushExitRef.current;
+    if (!flusher) return;
+    try {
+      await Promise.race([
+        flusher(),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 800)),
+      ]);
+    } catch {
+      // 忽略关闭前兜底异常
+    }
   }, []);
 
   const showNotice = useCallback((msg: string) => {
@@ -444,6 +465,8 @@ export function App() {
       }
       setSelectedWork(null);
       setReaderSession(null);
+      lastReadingPosRef.current = null;
+      lastReadingPosStaleRef.current = true;
       setRefreshSignal((n) => n + 1);
       void refreshSyncIndicator();
     });
@@ -522,9 +545,13 @@ export function App() {
     void listen("app-close-requested", () => {
       const behavior = loadCloseBehavior();
       if (behavior === "tray") {
-        void hideAppToTray();
+        void flushReaderBeforeAppClose().finally(() => {
+          void hideAppToTray();
+        });
       } else if (behavior === "exit") {
-        void exitApp();
+        void flushReaderBeforeAppClose().finally(() => {
+          void exitApp();
+        });
       } else {
         setRememberCloseChoice(false);
         setCloseModalOpen(true);
@@ -538,7 +565,7 @@ export function App() {
     return () => {
       unlisten?.();
     };
-  }, []);
+  }, [flushReaderBeforeAppClose]);
 
   const executeCloseAction = useCallback(
     (choice: "tray" | "exit") => {
@@ -546,13 +573,15 @@ export function App() {
       if (rememberCloseChoice) {
         saveCloseBehavior(choice);
       }
-      if (choice === "tray") {
-        void hideAppToTray();
-      } else {
-        void exitApp();
-      }
+      void flushReaderBeforeAppClose().finally(() => {
+        if (choice === "tray") {
+          void hideAppToTray();
+        } else {
+          void exitApp();
+        }
+      });
     },
-    [rememberCloseChoice],
+    [rememberCloseChoice, flushReaderBeforeAppClose],
   );
 
   useEffect(() => {
@@ -1122,7 +1151,8 @@ export function App() {
       setReaderSession({
         chapterId: cached.chapterId,
         workId: cached.workId > 0 ? cached.workId : undefined,
-        initialPage: cached.pageIndex,
+        // 若退出阅读器后发生过跨端同步、删页、手动标已读/未读或库刷新，放弃旧内存页码改由后端最新进度续读
+        initialPage: lastReadingPosStaleRef.current ? undefined : cached.pageIndex,
         entryDirection: "direct",
         randomScope:
           lastReadingScopeRef.current ??
@@ -1182,12 +1212,14 @@ export function App() {
       );
       if (lastPos && lastPos.chapterId > 0) {
         lastReadingPosRef.current = lastPos;
+        lastReadingPosStaleRef.current = false;
       } else if (readerSession) {
         lastReadingPosRef.current = {
           workId: targetWorkId ?? 0,
           chapterId: readerSession.chapterId,
           pageIndex: readerSession.initialPage ?? 0,
         };
+        lastReadingPosStaleRef.current = true;
       }
       if (targetWorkId) {
         rememberVisitedWork(targetWorkId);
@@ -1214,13 +1246,13 @@ export function App() {
           });
         }
       }
-      bumpRefresh();
+      bumpRefresh({ preserveLastReadingPos: true });
       // 退出阅读器后在后台静默推送最新阅读进度（仅在启用云同步/离线中转时生效）
       void triggerSilentRelaySync(3_000).then((synced) => {
-        if (synced) bumpRefresh();
+        if (synced) notifySyncApplied();
       });
     },
-    [bumpRefresh, readerSession, rememberVisitedWork, resolveOriginTab],
+    [bumpRefresh, notifySyncApplied, readerSession, rememberVisitedWork, resolveOriginTab],
   );
 
   const handleOpenWorkDetailFromReader = useCallback(
@@ -1228,17 +1260,18 @@ export function App() {
       const originTab = readerSession?.returnTab ?? resolveOriginTab();
       if (lastPos && lastPos.chapterId > 0) {
         lastReadingPosRef.current = lastPos;
+        lastReadingPosStaleRef.current = false;
       }
       setReaderSession(null);
       setViewTransitionDir(null);
       rememberVisitedWork(workId);
       setSelectedWork({ workId, returnTab: originTab });
-      bumpRefresh();
+      bumpRefresh({ preserveLastReadingPos: true });
       void triggerSilentRelaySync(3_000).then((synced) => {
-        if (synced) bumpRefresh();
+        if (synced) notifySyncApplied();
       });
     },
-    [bumpRefresh, readerSession, rememberVisitedWork, resolveOriginTab],
+    [bumpRefresh, notifySyncApplied, readerSession, rememberVisitedWork, resolveOriginTab],
   );
 
   const handleGoHome = useCallback(() => {
@@ -1634,6 +1667,7 @@ export function App() {
           initialPage={readerSession.initialPage}
           entryDirection={readerSession.entryDirection ?? "direct"}
           syncAppliedRev={syncAppliedRev}
+          flushExitRef={readerFlushExitRef}
           canStepBackRandom={randomStack.length > 0}
           pendingDeletedEntryNames={
             pageDeletion.batch &&

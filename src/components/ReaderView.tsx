@@ -102,6 +102,7 @@ interface ReaderViewProps {
   initialPage?: number;
   entryDirection?: ChapterEntryDirection;
   syncAppliedRev?: number;
+  flushExitRef?: React.MutableRefObject<(() => Promise<void>) | null>;
   canStepBackRandom: boolean;
   pendingDeletedEntryNames: string[];
   committedPageDeletion: {
@@ -315,6 +316,7 @@ export function ReaderView({
   initialPage,
   entryDirection = "direct",
   syncAppliedRev = 0,
+  flushExitRef,
   canStepBackRandom,
   pendingDeletedEntryNames,
   committedPageDeletion,
@@ -715,11 +717,24 @@ export function ReaderView({
     ) {
       return;
     }
-    // 若对端推进的页码与当前已翻到的页码一致且均未读，静默对齐基线不打扰用户
+    // 若对端推进的页码与当前已翻到的页码一致且均未读，静默对齐基线不打扰用户；
+    // 若对端刚将已读撤回为未读（baseline.isRead === true），必须同步复位内存中的阅读会话与 payload。
     if (
       !remote.is_read &&
       remote.read_page === latestReportedPageRef.current
     ) {
+      if (baseline?.isRead) {
+        setPayload((prev) => {
+          if (!prev || prev.chapter.id !== remote.id) return prev;
+          readingSessionRef.current = new ChapterReadingSession(
+            prev.pages.length,
+            false,
+            "direct",
+            remote.read_page,
+          );
+          return { ...prev, chapter: remote };
+        });
+      }
       serverBaselineRef.current = {
         chapterId: remote.id,
         readPage: remote.read_page,
@@ -728,11 +743,9 @@ export function ReaderView({
       setRemoteProgressPrompt(null);
       return;
     }
-    serverBaselineRef.current = {
-      chapterId: remote.id,
-      readPage: remote.read_page,
-      isRead: remote.is_read,
-    };
+    // H6 修复：弹出跨端进度轻提示时绝不提前覆写 serverBaselineRef！
+    // 只有用户显式点击「前往」或「关闭/保持当前页」时才对齐基线；
+    // 在此之前继续翻页仍携旧基线提交，由后端 CAS 保护对端进度不被覆盖（仅安全落盘本次阅读时长）。
     setRemoteProgressPrompt(remote);
   }, []);
 
@@ -799,6 +812,42 @@ export function ReaderView({
     [inspectRemoteChapterProgress],
   );
 
+  const flushCheckpointProgress = useCallback(async () => {
+    if (progressTimerRef.current) {
+      window.clearTimeout(progressTimerRef.current);
+      progressTimerRef.current = null;
+    }
+    pauseDurationClock();
+    const durationMs =
+      pendingDurationMsRef.current >= 1000
+        ? Math.floor(pendingDurationMsRef.current)
+        : undefined;
+    pendingDurationMsRef.current = 0;
+
+    const session = readingSessionRef.current;
+    const cid = activeChapterIdRef.current;
+    const decision =
+      session && session.hasInteracted()
+        ? session.onSettled(latestReportedPageRef.current)
+        : null;
+
+    if (decision && cid > 0) {
+      openedRecordedChapterRef.current = cid;
+      await enqueueProgressWrite(cid, decision.pageIndex, {
+        completed: decision.completed,
+        sessionDurationMs: durationMs,
+      });
+    } else if (durationMs !== undefined && cid > 0) {
+      if (durationMs >= 1500 || openedRecordedChapterRef.current === cid) {
+        openedRecordedChapterRef.current = cid;
+        await enqueueProgressWrite(cid, latestReportedPageRef.current, {
+          durationOnly: true,
+          sessionDurationMs: durationMs,
+        });
+      }
+    }
+  }, [pauseDurationClock, enqueueProgressWrite]);
+
   const flushExitProgress = useCallback(async () => {
     if (progressTimerRef.current) {
       window.clearTimeout(progressTimerRef.current);
@@ -832,6 +881,35 @@ export function ReaderView({
       }
     }
   }, [pauseDurationClock, enqueueProgressWrite]);
+
+  // 暴露给 App.tsx：直接关窗 / 最小化到托盘退出前等待阅读器落盘，不丢防抖窗内的末页进度与时长
+  useEffect(() => {
+    if (!flushExitRef) return;
+    flushExitRef.current = flushExitProgress;
+    return () => {
+      if (flushExitRef.current === flushExitProgress) {
+        flushExitRef.current = null;
+      }
+    };
+  }, [flushExitRef, flushExitProgress]);
+
+  // 窗口隐藏或页面即将卸载时主动冲刷检查点（不触发收尾区完结，防止切后台误标已读）
+  useEffect(() => {
+    const onVisHidden = () => {
+      if (document.visibilityState === "hidden") {
+        void flushCheckpointProgress();
+      }
+    };
+    const onPageHide = () => {
+      void flushExitProgress();
+    };
+    document.addEventListener("visibilitychange", onVisHidden);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisHidden);
+      window.removeEventListener("pagehide", onPageHide);
+    };
+  }, [flushCheckpointProgress, flushExitProgress]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1053,10 +1131,17 @@ export function ReaderView({
     }
     lastDeletionTokenRef.current = committedPageDeletion.token;
     const { chapterId: cid, resp } = committedPageDeletion;
+    CHAPTER_PRELOAD_CACHE.delete(cid);
+    patchPreloadedChapterMeta(resp.chapter);
     setWorkChapters((prev) =>
       prev.map((c) => (c.id === cid ? resp.chapter : c)),
     );
     if (cid === chapterId) {
+      serverBaselineRef.current = {
+        chapterId: resp.chapter.id,
+        readPage: resp.chapter.read_page,
+        isRead: resp.chapter.is_read,
+      };
       setPayload((prev) =>
         prev
           ? {
@@ -1273,6 +1358,15 @@ export function ReaderView({
         readPage: remote.read_page,
         isRead: remote.is_read,
       };
+      readingSessionRef.current = new ChapterReadingSession(
+        pages.length,
+        true,
+        "direct",
+        remote.read_page,
+      );
+      setPayload((prev) =>
+        prev && prev.chapter.id === remote.id ? { ...prev, chapter: remote } : prev,
+      );
       setRemoteProgressPrompt(null);
       return;
     }
@@ -1319,9 +1413,32 @@ export function ReaderView({
         readPage: remote.read_page,
         isRead: remote.is_read,
       };
+      // 若对端变更了已读态（尤其是把已读撤回为未读），必须同步复位内存中的阅读会话，
+      // 防止旧 alreadyRead=true 锁死后续翻页与完结判定。
+      if (pages.length > 0 && payload && payload.chapter.id === remote.id) {
+        if (payload.chapter.is_read !== remote.is_read) {
+          const hadInteracted =
+            readingSessionRef.current?.hasInteracted() ?? false;
+          const nextSession = new ChapterReadingSession(
+            pages.length,
+            remote.is_read,
+            "direct",
+            latestReportedPageRef.current,
+          );
+          if (hadInteracted) {
+            nextSession.markUserInteraction(latestReportedPageRef.current);
+          }
+          readingSessionRef.current = nextSession;
+        }
+        setPayload((prev) =>
+          prev && prev.chapter.id === remote.id
+            ? { ...prev, chapter: remote }
+            : prev,
+        );
+      }
     }
     setRemoteProgressPrompt(null);
-  }, [remoteProgressPrompt]);
+  }, [remoteProgressPrompt, pages.length, payload]);
 
   useEffect(() => {
     if (!payload || pages.length === 0) return;
