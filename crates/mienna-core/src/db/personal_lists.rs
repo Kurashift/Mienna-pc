@@ -167,9 +167,10 @@ pub fn sync_local_chapter_to_ledger(
         .query_row(
             "SELECT record_key, read_at, has_read_activity, completed, state_version, hidden, visibility_updated_at, updated_at
              FROM reading_ledger
-             WHERE source_id = 0 AND chapter_url = ?1
+             WHERE source_id = 0 AND LOWER(chapter_url) = LOWER(?1)
+               AND (manga_url = '' OR LOWER(manga_url) = LOWER(?2))
              LIMIT 1",
-            [&norm_ch_rel],
+            params![&norm_ch_rel, &norm_work_rel],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -310,7 +311,7 @@ pub fn sync_local_chapter_to_ledger(
         let record_key = format!("record:{ch_uid}");
         let existing_work_key: Option<String> = conn
             .query_row(
-                "SELECT work_key FROM reading_ledger WHERE source_id = 0 AND manga_url = ?1 LIMIT 1",
+                "SELECT work_key FROM reading_ledger WHERE source_id = 0 AND LOWER(manga_url) = LOWER(?1) LIMIT 1",
                 [&norm_work_rel],
                 |r| r.get(0),
             )
@@ -1315,7 +1316,7 @@ pub fn record_local_reading_duration_with_options(
                      hidden = 0,
                      visibility_updated_at = MAX(visibility_updated_at, ?3),
                      updated_at = MAX(updated_at, ?3)
-                 WHERE source_id = 0 AND chapter_url = ?4",
+                 WHERE source_id = 0 AND LOWER(chapter_url) = LOWER(?4)",
                 params![clamped, bucket_floor, now, norm_rel],
             )?;
         } else {
@@ -1323,7 +1324,7 @@ pub fn record_local_reading_duration_with_options(
                 "UPDATE reading_ledger
                  SET read_duration = MAX(read_duration + ?1, ?2),
                      updated_at = MAX(updated_at, ?3)
-                 WHERE source_id = 0 AND chapter_url = ?4",
+                 WHERE source_id = 0 AND LOWER(chapter_url) = LOWER(?4)",
                 params![clamped, bucket_floor, now, norm_rel],
             )?;
         }
@@ -1346,7 +1347,7 @@ pub fn load_effective_local_durations(conn: &Connection) -> CoreResult<HashMap<i
             .flatten()
         {
             active_cids.insert(row.0);
-            rel_to_cid.insert(normalize_rel_path(&row.1), row.0);
+            rel_to_cid.insert(normalize_rel_path(&row.1).to_lowercase(), row.0);
         }
     }
 
@@ -1381,7 +1382,7 @@ pub fn load_effective_local_durations(conn: &Connection) -> CoreResult<HashMap<i
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
             .flatten()
         {
-            if let Some(&cid) = rel_to_cid.get(&normalize_rel_path(&url)) {
+            if let Some(&cid) = rel_to_cid.get(&normalize_rel_path(&url).to_lowercase()) {
                 let entry = dur_by_cid.entry(cid).or_insert(0);
                 if dur > *entry {
                     *entry = dur;

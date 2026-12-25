@@ -4258,4 +4258,259 @@ mod tests {
         assert_eq!(overview.read_work_count, 1, "仅 ArtistA(read_page=10) 计入在读；仅打开未翻页与软删章节均不计入");
         assert_eq!(overview.total_read_duration_ms, 210_000, "已软删本地章节的 source_id=0 账本不应虚增总览时长");
     }
+
+    #[test]
+    fn audit_report_t2_t5_t6_t7_t8_and_case_insensitive_ledger_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Database::open(&dir.path().join("mienna.db")).unwrap();
+        let mut conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, created_at, updated_at) VALUES ('/lib', 'lib', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, original_title, created_at, updated_at)
+             VALUES (?1, ?2, 'SeriesX', 'SeriesX', ?3, ?3)",
+            params![new_sync_uid(), rid, now],
+        )
+        .unwrap();
+        let wid = conn.last_insert_rowid();
+
+        let ch_uid = new_sync_uid();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, last_read_at, last_opened_at, created_at, updated_at)
+             VALUES (?1, ?2, 'SeriesX/ch01.cbz', 'zip', 'ch01', 150, 20, 0, ?3, ?3, ?3, ?3)",
+            params![ch_uid, wid, now - 20_000],
+        )
+        .unwrap();
+        let cid = conn.last_insert_rowid();
+
+        // T2：显式未读（sv=1, completed=0）→ 未读态翻到第 20 页 → 连续 3 次纯账本同步（req.chapters 为空）→ 第 20 页始终保留
+        conn.execute(
+            "INSERT INTO reading_ledger (
+                record_key, work_key, source_id, manga_url, manga_title,
+                chapter_url, chapter_name, read_at, read_duration,
+                has_read_activity, completed, state_version, state_actor,
+                hidden, visibility_updated_at, updated_at
+             ) VALUES ('rec:t2', 'work:x', 0, 'SeriesX', 'SeriesX', 'SeriesX/ch01.cbz', 'ch01', ?1, 0, 1, 0, 1, 'phone-1', 0, ?1, ?1)",
+            [now - 20_000],
+        )
+        .unwrap();
+        for round in 0..3 {
+            merge_sync_changes(
+                &mut conn,
+                &SyncMergeRequest {
+                    client_id: "mihon-vienna-phone1".to_string(),
+                    device_name: "Phone".to_string(),
+                    since: 0,
+                    ledger_records: vec![ReadingLedgerSyncRecord {
+                        record_key: "rec:t2".to_string(),
+                        work_key: "work:x".to_string(),
+                        source_id: 0,
+                        manga_url: "SeriesX".to_string(),
+                        manga_title: "SeriesX".to_string(),
+                        chapter_url: "SeriesX/ch01.cbz".to_string(),
+                        chapter_name: "ch01".to_string(),
+                        read_at: now - 20_000,
+                        read_duration: 0,
+                        has_read_activity: true,
+                        completed: false,
+                        state_version: 1,
+                        state_actor: "phone-1".to_string(),
+                        hidden: false,
+                        visibility_updated_at: now - 20_000,
+                        updated_at: now + round * 1000,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let page_after_t2: i64 = conn
+            .query_row("SELECT read_page FROM chapters WHERE id = ?1", [cid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(page_after_t2, 20, "T2：同版本显式未读重复纯账本同步绝不能清空未读态第 20 页进度");
+
+        // T5：手机上传 mihon-vienna-X 桶 600s + 账本 600s，PC 读 300s，连续同步 4 轮稳定收敛为 900s
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "mihon-vienna-X".to_string(),
+                device_name: "PhoneX".to_string(),
+                since: 0,
+                durations: vec![DurationBucketSyncRecord {
+                    chapter_sync_uid: Some(ch_uid.clone()),
+                    rel_path: Some("SeriesX/ch01.cbz".to_string()),
+                    client_id: "mihon-vienna-X".to_string(),
+                    duration_ms: 600_000,
+                    updated_at: now - 10_000,
+                }],
+                ledger_records: vec![ReadingLedgerSyncRecord {
+                    record_key: "rec:t2".to_string(),
+                    work_key: "work:x".to_string(),
+                    source_id: 0,
+                    manga_url: "SeriesX".to_string(),
+                    manga_title: "SeriesX".to_string(),
+                    chapter_url: "SeriesX/ch01.cbz".to_string(),
+                    chapter_name: "ch01".to_string(),
+                    read_at: now - 10_000,
+                    read_duration: 600_000,
+                    has_read_activity: true,
+                    completed: false,
+                    state_version: 1,
+                    state_actor: "phone-1".to_string(),
+                    hidden: false,
+                    visibility_updated_at: now - 10_000,
+                    updated_at: now - 10_000,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::db::personal_lists::record_local_reading_duration_with_options(&conn, cid, 300_000, true).unwrap();
+        for round in 0..4 {
+            merge_sync_changes(
+                &mut conn,
+                &SyncMergeRequest {
+                    client_id: "mihon-vienna-X".to_string(),
+                    device_name: "PhoneX".to_string(),
+                    since: 0,
+                    durations: vec![DurationBucketSyncRecord {
+                        chapter_sync_uid: Some(ch_uid.clone()),
+                        rel_path: Some("SeriesX/ch01.cbz".to_string()),
+                        client_id: "mihon-vienna-X".to_string(),
+                        duration_ms: 600_000,
+                        updated_at: now - 10_000,
+                    }],
+                    ledger_records: vec![ReadingLedgerSyncRecord {
+                        record_key: "rec:t2".to_string(),
+                        work_key: "work:x".to_string(),
+                        source_id: 0,
+                        manga_url: "SeriesX".to_string(),
+                        manga_title: "SeriesX".to_string(),
+                        chapter_url: "SeriesX/ch01.cbz".to_string(),
+                        chapter_name: "ch01".to_string(),
+                        read_at: now - 10_000,
+                        read_duration: 900_000,
+                        has_read_activity: true,
+                        completed: false,
+                        state_version: 1,
+                        state_actor: "phone-1".to_string(),
+                        hidden: false,
+                        visibility_updated_at: now - 10_000,
+                        updated_at: now + round * 1000,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        let effective_durs = crate::db::personal_lists::load_effective_local_durations(&conn).unwrap();
+        assert_eq!(effective_durs.get(&cid).copied(), Some(900_000), "T5：多轮同步后总时长必须稳定收敛为 900s 不膨胀");
+
+        // T6：手机端真实隐藏时间戳 visibility_updated_at 晚于 PC 打开时间时，隐藏态应同步压到 PC
+        let hide_ts = now + 50_000;
+        merge_sync_changes(
+            &mut conn,
+            &SyncMergeRequest {
+                client_id: "mihon-vienna-X".to_string(),
+                device_name: "PhoneX".to_string(),
+                since: 0,
+                ledger_records: vec![ReadingLedgerSyncRecord {
+                    record_key: "rec:t2".to_string(),
+                    work_key: "work:x".to_string(),
+                    source_id: 0,
+                    manga_url: "SeriesX".to_string(),
+                    manga_title: "SeriesX".to_string(),
+                    chapter_url: "SeriesX/ch01.cbz".to_string(),
+                    chapter_name: "ch01".to_string(),
+                    read_at: now - 10_000,
+                    read_duration: 900_000,
+                    has_read_activity: true,
+                    completed: false,
+                    state_version: 1,
+                    state_actor: "phone-1".to_string(),
+                    hidden: true,
+                    visibility_updated_at: hide_ts,
+                    updated_at: hide_ts,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ch_hidden: Option<i64> = conn
+            .query_row("SELECT history_hidden_at FROM chapters WHERE id = ?1", [cid], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ch_hidden, Some(hide_ts), "T6：手机端携带真实 visibility_updated_at 的隐藏态应同步隐藏 PC 章节历史");
+
+        // T7：纯手动标已读（无阅读/打开时间）不进入历史列表，且账本 read_at=0, hidden=1
+        let ch2_uid = new_sync_uid();
+        conn.execute(
+            "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, created_at, updated_at)
+             VALUES (?1, ?2, 'SeriesX/ch02.cbz', 'zip', 'ch02', 40, 0, 0, ?3, ?3)",
+            params![ch2_uid, wid, now],
+        )
+        .unwrap();
+        let cid2 = conn.last_insert_rowid();
+        crate::db::queries::update_chapter_progress(&conn, cid2, 0, Some(true), None, None).unwrap();
+        let (ra2, hid2, comp2): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT read_at, hidden, completed FROM reading_ledger WHERE source_id = 0 AND LOWER(chapter_url) = LOWER('SeriesX/ch02.cbz')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((ra2, hid2, comp2), (0, 1, 1), "T7：纯手动标已读不得伪造 read_at 且必须保持 hidden=1");
+        let hist_items = crate::db::personal_lists::list_unified_history(&conn, None, 50).unwrap();
+        assert!(
+            hist_items
+                .items
+                .iter()
+                .all(|item| item.chapter.as_ref().map(|c| c.id) != Some(cid2)),
+            "T7：纯手动标已读章节不得出现在统一历史列表中"
+        );
+
+        // T8：乐观 CAS 护栏 —— DB 已被推进到 120 页，旧窗口携带 expected_read_page=50 写 51 页必须返回 stale_rejected=true 且不覆写 DB
+        conn.execute("UPDATE chapters SET read_page = 120, is_read = 0 WHERE id = ?1", [cid]).unwrap();
+        let guard_res = crate::db::queries::update_chapter_progress_with_guard(
+            &conn,
+            cid,
+            51,
+            None,
+            None,
+            None,
+            crate::db::queries::ProgressWriteGuard {
+                expected_read_page: Some(50),
+                expected_is_read: Some(false),
+                duration_only: false,
+            },
+        )
+        .unwrap();
+        assert!(guard_res.stale_rejected, "T8：旧基线写入必须被 CAS 拦截");
+        assert_eq!(guard_res.chapter.read_page, 120, "T8：被拦截后 DB 必须保留 120 页");
+
+        // H2 大小写无关复用：仅大小写不同的路径写入账本时复用同一 record_key / work_key，不分裂重复记录
+        conn.execute("UPDATE chapters SET rel_path = 'seriesx/CH01.CBZ' WHERE id = ?1", [cid]).unwrap();
+        crate::db::personal_lists::sync_local_chapter_to_ledger(
+            &conn,
+            cid,
+            crate::db::personal_lists::LocalLedgerEvent::Progress {
+                at: now + 60_000,
+                has_read_activity: true,
+            },
+        )
+        .unwrap();
+        let dup_cnt: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM reading_ledger WHERE source_id = 0 AND LOWER(chapter_url) = 'seriesx/ch01.cbz'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dup_cnt, 1, "H2：Windows 仅大小写差异的路径不得在 reading_ledger 分裂出重复记录");
+    }
 }
