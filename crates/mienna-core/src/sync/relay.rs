@@ -728,6 +728,7 @@ pub fn classify_cloud_sync_error(raw: &str) -> (&'static str, String) {
     if lower.contains("badsignature")
         || lower.contains("invalidcertificate")
         || lower.contains("certificate")
+        || lower.contains("证书")
         || lower.contains("tls")
         || lower.contains("pin")
     {
@@ -740,7 +741,11 @@ pub fn classify_cloud_sync_error(raw: &str) -> (&'static str, String) {
             "auth_failed",
             "同步口令不一致，请确认两端填写了完全相同的口令".to_string(),
         )
-    } else if lower.contains("507") || lower.contains("quota") || lower.contains("storage") {
+    } else if lower.contains("507")
+        || lower.contains("quota")
+        || lower.contains("storage")
+        || lower.contains("空间已满")
+    {
         (
             "quota_exceeded",
             "云同步空间已满，可在高级里清理旧设备或调大服务器配额".to_string(),
@@ -754,6 +759,12 @@ pub fn classify_cloud_sync_error(raw: &str) -> (&'static str, String) {
         || lower.contains("connect")
         || lower.contains("refused")
         || lower.contains("reset")
+        || lower.contains("unreachable")
+        || lower.contains("handshake")
+        || lower.contains("broken pipe")
+        || lower.contains("eof")
+        || lower.contains("network")
+        || lower.contains("error sending request")
     {
         (
             "network_unreachable",
@@ -762,6 +773,33 @@ pub fn classify_cloud_sync_error(raw: &str) -> (&'static str, String) {
     } else {
         ("sync_failed", raw.to_string())
     }
+}
+
+fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts.join(" | ")
+}
+
+fn classify_cloud_sync_reqwest_error(err: &reqwest::Error) -> (&'static str, String) {
+    let chain = format_reqwest_error_chain(err);
+    let (code, msg) = classify_cloud_sync_error(&chain);
+    let (final_code, final_msg) = if code == "sync_failed" && (err.is_timeout() || err.is_connect())
+    {
+        (
+            "network_unreachable",
+            "暂时无法连接云同步服务器，改动已安全保存在本机".to_string(),
+        )
+    } else {
+        (code, msg)
+    };
+    tracing::warn!(code = final_code, error_chain = %chain, "云同步网络请求失败");
+    (final_code, final_msg)
 }
 
 fn persist_relay_error(db: &crate::db::Database, code: &str, message: &str) {
@@ -1295,16 +1333,16 @@ pub async fn list_cloud_room_devices(
         .send()
         .await
         .map_err(|e| {
-            let (_, msg) = classify_cloud_sync_error(&e.to_string());
-            CoreError::InvalidInput(msg)
+            let (_, msg) = classify_cloud_sync_reqwest_error(&e);
+            CoreError::Sync(msg)
         })?;
     if resp.status().as_u16() == 401 {
-        return Err(CoreError::InvalidInput(
+        return Err(CoreError::Sync(
             "同步口令不一致，请确认两端填写了完全相同的口令".to_string(),
         ));
     }
     if !resp.status().is_success() {
-        return Err(CoreError::InvalidInput(format!(
+        return Err(CoreError::Sync(format!(
             "云同步服务器返回异常: HTTP {}",
             resp.status()
         )));
@@ -1312,7 +1350,7 @@ pub async fn list_cloud_room_devices(
     let list_body: CloudDeviceListResp = resp
         .json()
         .await
-        .map_err(|e| CoreError::InvalidInput(format!("解析云同步设备列表失败: {e}")))?;
+        .map_err(|e| CoreError::Sync(format!("解析云同步设备列表失败: {e}")))?;
 
     let self_filename = format!("{}.json.gz", sanitize_filename(&cfg.client_id));
     let self_device_name = cfg.device_name.clone();
@@ -1396,16 +1434,16 @@ pub async fn delete_cloud_room_device(
         .send()
         .await
         .map_err(|e| {
-            let (_, msg) = classify_cloud_sync_error(&e.to_string());
-            CoreError::InvalidInput(msg)
+            let (_, msg) = classify_cloud_sync_reqwest_error(&e);
+            CoreError::Sync(msg)
         })?;
     if resp.status().as_u16() == 405 {
-        return Err(CoreError::InvalidInput(
+        return Err(CoreError::Sync(
             "当前云同步服务端版本较旧，尚未支持删除旧设备槽位，请升级 mienna-relay".to_string(),
         ));
     }
     if !resp.status().is_success() {
-        return Err(CoreError::InvalidInput(format!(
+        return Err(CoreError::Sync(format!(
             "删除设备槽位失败: HTTP {}",
             resp.status()
         )));
@@ -1441,27 +1479,27 @@ pub async fn run_cloud_relay_sync(
     {
         Ok(r) => r,
         Err(e) => {
-            let (code, msg) = classify_cloud_sync_error(&e.to_string());
+            let (code, msg) = classify_cloud_sync_reqwest_error(&e);
             persist_relay_error(&db, code, &msg);
-            return Err(CoreError::InvalidInput(msg));
+            return Err(CoreError::Sync(msg));
         }
     };
 
     if list_resp.status().as_u16() == 401 {
         let msg = "同步口令不一致，请确认两端填写了完全相同的口令".to_string();
         persist_relay_error(&db, "auth_failed", &msg);
-        return Err(CoreError::InvalidInput(msg));
+        return Err(CoreError::Sync(msg));
     }
     if !list_resp.status().is_success() {
         let raw = format!("云同步服务器返回异常: HTTP {}", list_resp.status());
         let (code, msg) = classify_cloud_sync_error(&raw);
         persist_relay_error(&db, code, &msg);
-        return Err(CoreError::InvalidInput(msg));
+        return Err(CoreError::Sync(msg));
     }
     let list_body: CloudDeviceListResp = list_resp
         .json()
         .await
-        .map_err(|e| CoreError::InvalidInput(format!("解析云同步设备列表失败: {e}")))?;
+        .map_err(|e| CoreError::Sync(format!("解析云同步设备列表失败: {e}")))?;
 
     // 1.5) 时钟偏移护栏：若本机与服务端相差超过 5 分钟，拒绝盲目上传以防污染 LWW 时间线
     let clock_skew_ms = if list_body.server_time > 0 {
@@ -1472,7 +1510,7 @@ pub async fn run_cloud_relay_sync(
                 "本机系统时间与服务器相差约 {mins} 分钟，已暂停同步以保护数据，请先校准系统时间"
             );
             persist_relay_error(&db, "clock_skew", &msg);
-            return Err(CoreError::InvalidInput(msg));
+            return Err(CoreError::Sync(msg));
         }
         Some(skew)
     } else {
@@ -1590,7 +1628,7 @@ pub async fn run_cloud_relay_sync(
         let first = &skipped_peers[0];
         let msg = format!("拉取对端同步包失败（{}：{}）", first.filename, first.reason);
         persist_relay_error(&db, "peer_fetch_failed", &msg);
-        return Err(CoreError::InvalidInput(msg));
+        return Err(CoreError::Sync(msg));
     }
 
     // 2) 在合并前按需自动落盘本地安全快照，再执行单事务合并；并根据脏标与远端槽位决定是否需要重新打包上传
@@ -1733,9 +1771,9 @@ pub async fn run_cloud_relay_sync(
         {
             Ok(r) => r,
             Err(e) => {
-                let (code, msg) = classify_cloud_sync_error(&e.to_string());
+                let (code, msg) = classify_cloud_sync_reqwest_error(&e);
                 persist_relay_error(&db, code, &msg);
-                return Err(CoreError::InvalidInput(msg));
+                return Err(CoreError::Sync(msg));
             }
         };
 
@@ -1743,7 +1781,7 @@ pub async fn run_cloud_relay_sync(
             let raw = format!("上传云同步状态失败: HTTP {}", put_resp.status());
             let (code, msg) = classify_cloud_sync_error(&raw);
             persist_relay_error(&db, code, &msg);
-            return Err(CoreError::InvalidInput(msg));
+            return Err(CoreError::Sync(msg));
         }
         let put_body = put_resp.json::<CloudPutResp>().await.ok();
         let confirmed_sha = put_body
@@ -2094,21 +2132,69 @@ mod tests {
 
     #[test]
     fn error_classifier_maps_pin_auth_quota_and_network_clearly() {
-        assert_eq!(
-            classify_cloud_sync_error("InvalidCertificate(BadSignature)").0,
-            "tls_pin_mismatch"
-        );
-        assert_eq!(
-            classify_cloud_sync_error("HTTP 401 Unauthorized").0,
-            "auth_failed"
-        );
-        assert_eq!(
-            classify_cloud_sync_error("HTTP 507 room storage quota exceeded").0,
-            "quota_exceeded"
-        );
+        let (pin_code, pin_msg) = classify_cloud_sync_error("InvalidCertificate(BadSignature)");
+        assert_eq!(pin_code, "tls_pin_mismatch");
+        // 二次分类（scheduler 侧对已格式化中文文案再分类）也必须保持原分类不漂移
+        assert_eq!(classify_cloud_sync_error(&pin_msg).0, "tls_pin_mismatch");
+
+        let (auth_code, auth_msg) = classify_cloud_sync_error("HTTP 401 Unauthorized");
+        assert_eq!(auth_code, "auth_failed");
+        assert_eq!(classify_cloud_sync_error(&auth_msg).0, "auth_failed");
+
+        let (quota_code, quota_msg) =
+            classify_cloud_sync_error("HTTP 507 room storage quota exceeded");
+        assert_eq!(quota_code, "quota_exceeded");
+        assert_eq!(classify_cloud_sync_error(&quota_msg).0, "quota_exceeded");
+
         assert_eq!(
             classify_cloud_sync_error("tcp connect timeout").0,
             "network_unreachable"
+        );
+        // reqwest 顶层错误文本也要兜底归类为网络不可达，绝不把网络中断误报成配置无效
+        let (req_code, req_msg) = classify_cloud_sync_error(
+            "error sending request for url (https://69.12.91.97:5015/v1/rooms/abc/devices)",
+        );
+        assert_eq!(req_code, "network_unreachable");
+        assert_eq!(req_msg, "暂时无法连接云同步服务器，改动已安全保存在本机");
+    }
+
+    #[tokio::test]
+    async fn cloud_sync_unreachable_error_has_no_invalid_config_prefix() {
+        // 绑定后立即释放一个本机空闲端口，确保连接被快速拒绝
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("unreachable_test.db")).unwrap();
+        let cache = ThumbnailCache::new(tmp.path().join("cache")).unwrap();
+        let cfg = RelayConfig {
+            mode: RelayMode::Cloud,
+            cloud_url: format!("http://{closed_addr}"),
+            cloud_passphrase: "test-passphrase-123".to_string(),
+            client_id: "pc-self-1".to_string(),
+            device_name: "Mienna PC".to_string(),
+            ..Default::default()
+        };
+        {
+            let conn = db.get_conn().unwrap();
+            save_relay_config(&conn, &cfg).unwrap();
+        }
+
+        let err = run_cloud_relay_sync(db.clone(), cache, cfg)
+            .await
+            .unwrap_err();
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("配置或参数无效"),
+            "网络失败不应带配置错误前缀，实际: {rendered}"
+        );
+        assert_eq!(rendered, "暂时无法连接云同步服务器，改动已安全保存在本机");
+
+        let saved = load_relay_config(&db.get_conn().unwrap()).unwrap();
+        assert_eq!(
+            saved.last_error_code.as_deref(),
+            Some("network_unreachable")
         );
     }
 

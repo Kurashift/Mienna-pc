@@ -33,6 +33,9 @@ pub enum CoreError {
     #[error("配置或参数无效: {0}")]
     InvalidInput(String),
 
+    #[error("{0}")]
+    Sync(String),
+
     #[error("资源不存在: {0}")]
     NotFound(String),
 
@@ -56,6 +59,7 @@ impl IntoResponse for CoreError {
     fn into_response(self) -> Response {
         let (status, code) = match &self {
             CoreError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_input"),
+            CoreError::Sync(_) => (StatusCode::BAD_GATEWAY, "sync_error"),
             CoreError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
             CoreError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             CoreError::Unsupported(_) => (StatusCode::NOT_IMPLEMENTED, "unsupported"),
