@@ -56,6 +56,7 @@ pub struct PersonalListSummary {
     pub created_at: i64,
     pub updated_at: i64,
     pub item_count: i64,
+    pub work_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,7 +533,14 @@ pub fn list_personal_lists(conn: &Connection) -> CoreResult<Vec<PersonalListSumm
                  LEFT JOIN chapters c ON c.id = i.chapter_id
                  WHERE i.list_id = l.id
                    AND i.deleted_at IS NULL
-                   AND (i.chapter_id IS NULL OR (c.id IS NOT NULL AND c.deleted_at IS NULL))) AS item_count
+                   AND (i.chapter_id IS NULL OR (c.id IS NOT NULL AND c.deleted_at IS NULL))) AS item_count,
+                (SELECT COUNT(DISTINCT i.work_id)
+                 FROM personal_list_items i
+                 JOIN works w ON w.id = i.work_id AND w.deleted_at IS NULL AND w.hidden_at IS NULL
+                 LEFT JOIN chapters c ON c.id = i.chapter_id
+                 WHERE i.list_id = l.id
+                   AND i.deleted_at IS NULL
+                   AND (i.chapter_id IS NULL OR (c.id IS NOT NULL AND c.deleted_at IS NULL))) AS work_count
          FROM personal_lists l
          WHERE l.deleted_at IS NULL
          ORDER BY l.sort_order ASC, l.id ASC",
@@ -550,6 +558,7 @@ pub fn list_personal_lists(conn: &Connection) -> CoreResult<Vec<PersonalListSumm
                 created_at: r.get(7)?,
                 updated_at: r.get(8)?,
                 item_count: r.get(9)?,
+                work_count: r.get(10)?,
             })
         })?
         .collect::<Result<Vec<_>, _>>()?;
@@ -593,6 +602,7 @@ pub fn create_personal_list(
         created_at: now,
         updated_at: now,
         item_count: 0,
+        work_count: 0,
     })
 }
 

@@ -29,11 +29,37 @@ fn is_cjk_or_kana_or_hangul(c: char) -> bool {
         || ('\u{AC00}'..='\u{D7AF}').contains(&c)
 }
 
+/// 将 ASCII 数字或全角数字（`'０'..='９'`）统一归一化为 ASCII 数字字符。
+#[inline]
+fn normalize_decimal_digit(c: char) -> Option<char> {
+    if c.is_ascii_digit() {
+        Some(c)
+    } else if ('\u{FF10}'..='\u{FF19}').contains(&c) {
+        char::from_u32(u32::from('0') + (u32::from(c) - 0xFF10))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_decimal_digit(c: char) -> bool {
+    normalize_decimal_digit(c).is_some()
+}
+
+fn normalize_fullwidth_digits_str(s: &str) -> String {
+    if !s.chars().any(|c| ('\u{FF10}'..='\u{FF19}').contains(&c)) {
+        return s.to_string();
+    }
+    s.chars()
+        .map(|c| normalize_decimal_digit(c).unwrap_or(c))
+        .collect()
+}
+
 fn leading_title_class(s: &str) -> u8 {
     let Some(first) = s.chars().find(|c| c.is_alphanumeric()) else {
         return TITLE_CLASS_OTHER;
     };
-    if first.is_numeric() {
+    if is_decimal_digit(first) || first.is_numeric() {
         return TITLE_CLASS_DIGIT;
     }
     if is_latin_letter(first) {
@@ -56,14 +82,14 @@ fn sort_runs(s: &str) -> Vec<SortRun> {
     let mut current_is_digit: Option<bool> = None;
 
     for (idx, &ch) in chars.iter().enumerate() {
-        // 小数点：仅当前已在数字 run、未出现过小数点、且前后都是数字时保留
+        // 小数点：仅当前已在数字 run、未出现过小数点、且前后都是数字（含全角数字）时保留
         if ch == '.'
             && current_is_digit == Some(true)
             && !current.contains('.')
             && idx > 0
-            && chars[idx - 1].is_ascii_digit()
+            && is_decimal_digit(chars[idx - 1])
             && idx + 1 < chars.len()
-            && chars[idx + 1].is_ascii_digit()
+            && is_decimal_digit(chars[idx + 1])
         {
             current.push(ch);
             continue;
@@ -82,15 +108,16 @@ fn sort_runs(s: &str) -> Vec<SortRun> {
             continue;
         }
 
-        let is_digit = ch.is_ascii_digit();
+        let norm_digit = normalize_decimal_digit(ch);
+        let is_digit = norm_digit.is_some();
         if !current.is_empty() && current_is_digit != Some(is_digit) {
             runs.push(SortRun {
                 is_digit: current_is_digit.unwrap_or(false),
                 text: std::mem::take(&mut current),
             });
         }
-        if is_digit {
-            current.push(ch);
+        if let Some(d) = norm_digit {
+            current.push(d);
         } else {
             for lc in ch.to_lowercase() {
                 current.push(lc);
@@ -465,7 +492,7 @@ fn insert_subtitle_zero_half(raw_body: &str) -> String {
     let head = raw_body[..sub_idx].trim_end();
     let last_alnum = last_alphanumeric_char(head);
     if !head.is_empty()
-        && last_alnum.is_some_and(|c| !c.is_ascii_digit())
+        && last_alnum.is_some_and(|c| !is_decimal_digit(c))
         && !ends_with_roman_word(head)
     {
         format!("{head} 0.5 {}", &raw_body[sub_idx..])
@@ -488,7 +515,7 @@ fn unnumbered_title_key(title: &str) -> String {
             && !body_trimmed
                 .chars()
                 .next_back()
-                .is_some_and(|c| c.is_ascii_digit())
+                .is_some_and(is_decimal_digit)
             && !ends_with_roman_word(body_trimmed)
         {
             return format!("{body_trimmed}0{tail}");
@@ -925,6 +952,8 @@ fn collect_markers(title: &str) -> Vec<SequenceMarker> {
 
 /// 生成对齐手机端 `ChapterTitleSortRules.sortKey` 的篇目排序键。
 pub fn chapter_title_sort_key(title: &str) -> String {
+    let normalized = normalize_fullwidth_digits_str(title);
+    let title = normalized.as_str();
     let candidates = collect_markers(title);
     if candidates.len() != 1 {
         return unnumbered_title_key(title);
@@ -1096,5 +1125,21 @@ mod tests {
             chapter_title_sort_key("括号21！～From Remilia～"),
             "括号21！～From Remilia～0".trim_end_matches('0')
         );
+    }
+
+    #[test]
+    fn fullwidth_digits_sort_numerically_and_match_sequence_markers() {
+        let mut raw = vec!["第１０话", "第２话", "第1话", "第３话"];
+        raw.sort_by(|x, y| {
+            compare_title_natural(&chapter_title_sort_key(x), &chapter_title_sort_key(y))
+        });
+        assert_eq!(raw, vec!["第1话", "第２话", "第３话", "第１０话"]);
+
+        let mut bare = vec!["１０话", "２话", "1话"];
+        bare.sort_by(|x, y| compare_title_natural(x, y));
+        assert_eq!(bare, vec!["1话", "２话", "１０话"]);
+
+        // 全角数字紧接副标题分隔符时不应误插 0.5
+        assert_eq!(chapter_title_sort_key("魔法１～序～"), "魔法1～序～");
     }
 }

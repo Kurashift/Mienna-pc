@@ -1281,7 +1281,7 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
         END AS read_status
     FROM scoped_works sw";
 
-    let work = conn
+    let mut work = conn
         .query_row(sql, [work_id], map_work_row)
         .optional()?
         .ok_or_else(|| CoreError::NotFound(format!("未找到作品 id={work_id}")))?;
@@ -1293,6 +1293,33 @@ pub fn get_work_detail(conn: &Connection, work_id: i64) -> CoreResult<WorkDetail
     )?;
 
     let (chapters, folders) = list_chapters_and_folders_for_work(conn, work_id)?;
+    // 用已按作品自然序/自定义序排好的 chapters 修正首篇与无记录回退续读篇，
+    // 消除 SQL `ORDER BY rel_path ASC LIMIT 1` 把 `10.cbz` 排在 `2.cbz` 前面导致点「开始阅读」跳错话的隐患。
+    if let Some(first_ch) = chapters.first() {
+        work.first_chapter_id = first_ch.id;
+        let latest_unread = chapters
+            .iter()
+            .filter(|c| !c.is_read)
+            .filter_map(|c| {
+                let ts = c.last_opened_at.unwrap_or(0).max(c.last_read_at.unwrap_or(0));
+                (ts > 0).then_some((ts, c.id))
+            })
+            .max_by_key(|(ts, _)| *ts)
+            .map(|(_, id)| id);
+        let first_unread = chapters.iter().find(|c| !c.is_read).map(|c| c.id);
+        let latest_any = chapters
+            .iter()
+            .filter_map(|c| {
+                let ts = c.last_opened_at.unwrap_or(0).max(c.last_read_at.unwrap_or(0));
+                (ts > 0).then_some((ts, c.id))
+            })
+            .max_by_key(|(ts, _)| *ts)
+            .map(|(_, id)| id);
+        work.resume_chapter_id = latest_unread
+            .or(first_unread)
+            .or(latest_any)
+            .unwrap_or(first_ch.id);
+    }
     let tags = list_tags_for_work(conn, work_id)?;
     let collection_ids = list_collection_ids_for_work(conn, work_id)?;
     let work_personal_lists = list_work_personal_list_badges(conn, work_id)?;
@@ -1889,6 +1916,38 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
         ReadStatusFilter::Finished => counts.finished,
     };
 
+    let limit = query.limit.unwrap_or(500).min(2000);
+    let offset = query.offset.unwrap_or(0);
+
+    // 标题排序走统一自然序 + 篇目序号键（chapter_title_sort_key），并尊重 sort_dir（asc/desc），
+    // 不再退回 SQL `ORDER BY LOWER(display_title) ASC` 导致 `10 < 2` 或忽略降序。
+    if query.sort == WorkSort::Title {
+        let sql = format!(
+            "{base_cte}
+             SELECT * FROM scoped_chapters
+             {status_clause}"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut all_items = stmt
+            .query_map(params_from_iter(params_vec.iter()), map_chapter_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        let desc = matches!(query.sort_dir, Some(SortDirection::Desc));
+        all_items.sort_by(|a, b| {
+            let ka = crate::sort::chapter_title_sort_key(&a.display_title);
+            let kb = crate::sort::chapter_title_sort_key(&b.display_title);
+            let base = crate::sort::compare_title_natural(&ka, &kb)
+                .then_with(|| crate::sort::compare_title_natural(&a.display_title, &b.display_title))
+                .then_with(|| a.id.cmp(&b.id));
+            if desc { base.reverse() } else { base }
+        });
+        let items = all_items.into_iter().skip(offset).take(limit).collect();
+        return Ok(ChaptersListResponse {
+            items,
+            total,
+            counts,
+        });
+    }
+
     let order_clause = match query.sort {
         WorkSort::Updated => "ORDER BY updated_at DESC, id DESC",
         WorkSort::LastOpened => {
@@ -1911,10 +1970,8 @@ pub fn list_chapters_flat(conn: &Connection, query: &WorksQuery) -> CoreResult<C
         WorkSort::Rating => "ORDER BY updated_at DESC, id DESC",
     };
 
-    let limit = query.limit.unwrap_or(500).min(2000) as i64;
-    let offset = query.offset.unwrap_or(0) as i64;
-    params_vec.push(Value::Integer(limit));
-    params_vec.push(Value::Integer(offset));
+    params_vec.push(Value::Integer(limit as i64));
+    params_vec.push(Value::Integer(offset as i64));
 
     let sql = format!(
         "{base_cte}
