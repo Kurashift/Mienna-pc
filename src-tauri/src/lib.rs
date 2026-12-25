@@ -343,11 +343,24 @@ fn resolve_api_port() -> u16 {
         .unwrap_or(0)
 }
 
+fn is_tray_arg(arg: &str) -> bool {
+    matches!(arg, "--tray" | "--hidden")
+}
+
+fn should_start_in_tray() -> bool {
+    std::env::args().skip(1).any(|arg| is_tray_arg(&arg))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let start_in_tray = should_start_in_tray();
     let mut builder = tauri::Builder::default();
     if std::env::var("MIENNA_ALLOW_MULTI_INSTANCE").as_deref() != Ok("1") {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // 静默托盘参数再次拉起时，保持隐藏不抢前台焦点
+            if argv.iter().skip(1).any(|arg| is_tray_arg(arg)) {
+                return;
+            }
             if let Some(win) = app.get_webview_window("main") {
                 let _ = win.unminimize();
                 let _ = win.show();
@@ -358,7 +371,7 @@ pub fn run() {
 
     let app = builder
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             let data_dir = resolve_data_dir(app)?;
             std::fs::create_dir_all(&data_dir)?;
 
@@ -444,6 +457,14 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon);
             }
             tray_builder.build(app)?;
+
+            // 主窗口在 tauri.conf.json 中默认 visible: false，避免 --tray 静默启动时闪现
+            if start_in_tray {
+                info!("已按 --tray/--hidden 静默启动至系统托盘");
+            } else if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
 
             Ok(())
         })

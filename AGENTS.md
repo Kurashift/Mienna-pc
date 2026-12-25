@@ -45,7 +45,7 @@ Mienna —— 基于 Tauri v2（Rust + Axum + SQLite）+ React/TypeScript 的 Wi
 - **交付前必跑验证**：
   - Rust 侧改代码必须跑 `cargo test -p mienna-core`（必要时补 `cargo clippy`），针对修过的 Bug 补齐回归单测。
   - 前端侧改代码必须跑 `pnpm typecheck` 与 `pnpm build`。
-- **本机 Release 安装验收**：用户要求部署/修复桌面端实际体验时，执行 `pnpm tauri build --no-bundle` 构建 `target/release/mienna.exe`，停掉旧进程后备份并覆盖 `C:\Users\Cecilia\AppData\Local\Mienna\mienna.exe`，独立拉起新进程并实测受影响的本地 HTTP API（如 `/api/v1/history/unified`）返回状态码、耗时与关键字段，不得「只编译不安装」或仅凭单测宣称已修好。
+- **本机 Release 安装验收**：用户要求部署/修复桌面端实际体验时，执行 `pnpm tauri build --no-bundle` 构建 `target/release/mienna.exe`，停掉旧进程后备份并覆盖 `C:\Users\Cecilia\AppData\Local\Mienna\mienna.exe`，**必须以 `--tray` 静默启动到系统托盘**（严禁直接拉起可见主窗口亮在屏幕上）并实测受影响的本地 HTTP API（如 `/api/v1/history/unified`）返回状态码、耗时与关键字段，不得「只编译不安装」或仅凭单测宣称已修好。
 - **自动提交与推送（默认开启）**：
   - 完成一个编译与测试全部通过、自洽且验收完毕的改动单元后，**自动执行本地 `git commit` 并 `git push` 到远端**，无需反问「要不要提交/推送」；半成品、未验证的中间态、临时插桩严禁提交或推送。
   - **多窗口并行防撞红线**：提交前必须先看 `git status`，**严禁使用 `git add -A` 或 `git add .`**；必须按本轮实际改动的文件路径精确 `git add <file...>`，绝不把其他并行会话未完结的改动扫进自己的提交。若发现同一文件存在交叉冲突或对方未完结改动导致构建失败，暂停推送并向用户说明。
