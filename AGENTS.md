@@ -45,6 +45,9 @@ Mienna —— 基于 Tauri v2（Rust + Axum + SQLite）+ React/TypeScript 的 Wi
 - **交付前必跑验证**：
   - Rust 侧改代码必须跑 `cargo test -p mienna-core`（必要时补 `cargo clippy`），针对修过的 Bug 补齐回归单测。
   - 前端侧改代码必须跑 `pnpm typecheck` 与 `pnpm build`。
+- **双端并行加速与本机错峰**：
+  - 一端在跑 GitHub Actions（PR CI / Release 构建）时，立刻并行推进另一端的代码修改、提 PR、合并或本机编译，不要串行干等；手机端 PR 创完即挂 `gh pr merge --auto`，等待远端 CI 用后台 `gh run watch` 直接唤醒，避免反复定时轮询。
+  - 仅**本机**避免同时跑 Rust（`cargo` / `tauri build`）和 Android Gradle 编译（防 Windows 页面文件 OOM）；「本机编一端 + 云端跑另一端 CI/PR」零冲突，默认并行。
 - **本机 Release 安装验收**：用户要求部署/修复桌面端实际体验时，执行 `pnpm tauri build --no-bundle` 构建 `target/release/mienna.exe`，停掉旧进程后备份并覆盖 `C:\Users\Cecilia\AppData\Local\Mienna\mienna.exe`，**必须以 `--tray` 静默启动到系统托盘**（严禁直接拉起可见主窗口亮在屏幕上）并实测受影响的本地 HTTP API（如 `/api/v1/history/unified`）返回状态码、耗时与关键字段，不得「只编译不安装」或仅凭单测宣称已修好。
 - **自动提交与推送（默认开启）**：
   - 完成一个编译与测试全部通过、自洽且验收完毕的改动单元后，**自动执行本地 `git commit` 并 `git push` 到远端**，无需反问「要不要提交/推送」；半成品、未验证的中间态、临时插桩严禁提交或推送。
