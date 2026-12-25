@@ -455,6 +455,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(sync::get_relay_config_handler).put(sync::update_relay_config_handler),
         )
         .route("/sync/relay/run", post(sync::run_relay_sync_handler))
+        .route("/sync/relay/cancel", post(sync::cancel_relay_sync_handler))
         .route("/sync/relay/status", get(sync::get_relay_status_handler))
         .route("/sync/relay/check", post(sync::check_relay_sync_handler))
         .route(

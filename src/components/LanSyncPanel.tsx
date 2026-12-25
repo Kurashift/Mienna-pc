@@ -26,6 +26,7 @@ import {
   COMPANION_LINKS,
   allowLanFirewall,
   buildCloudSyncShareUri,
+  cancelRelaySync,
   clearPhonePeerConfig,
   deleteCloudRoomDevice,
   fetchCloudRoomDevices,
@@ -501,6 +502,9 @@ export function LanSyncPanel({
   const cloudEnabled = relayMode === "cloud";
   const cloudConfigured =
     cloudUrl.trim().length > 0 && cloudPassphrase.trim().length >= 4;
+  const cloudDraftChanged =
+    cloudUrl.trim() !== (relay?.cloud_url ?? "").trim() ||
+    cloudPassphrase !== (relay?.cloud_passphrase ?? "");
   const cloudShareUri = cloudConfigured
     ? buildCloudSyncShareUri(cloudUrl, cloudPassphrase)
     : "";
@@ -673,7 +677,23 @@ export function LanSyncPanel({
       setRelay(nextRelay);
       onSynced?.();
     } catch (err) {
-      setRelayError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!msg.includes("已取消当前同步")) {
+        setRelayError(msg);
+      }
+    } finally {
+      setRelayBusy(false);
+    }
+  };
+
+  const handleCancelCloudSync = async () => {
+    try {
+      await cancelRelaySync();
+      const nextStatus = await fetchRelayStatus();
+      lanSyncCache.relayStatus = nextStatus;
+      setRelayStatus(nextStatus);
+    } catch {
+      // 忽略取消时的竞态错误
     } finally {
       setRelayBusy(false);
     }
@@ -858,14 +878,24 @@ export function LanSyncPanel({
                     停用
                   </button>
                 )}
-                <button
-                  type="button"
-                  disabled={isCloudSyncing || !cloudConfigured}
-                  onClick={() => void handleCloudSyncNow()}
-                  className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90 disabled:opacity-50"
-                >
-                  立即同步
-                </button>
+                {isCloudSyncing && !cloudDraftChanged ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelCloudSync()}
+                    className="cursor-pointer rounded-full bg-surface-container-high px-4 py-1.5 text-xs font-medium text-on-surface transition-colors hover:bg-surface-container-highest"
+                  >
+                    取消
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!cloudConfigured}
+                    onClick={() => void handleCloudSyncNow()}
+                    className="cursor-pointer rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90 disabled:opacity-50"
+                  >
+                    立即同步
+                  </button>
+                )}
               </div>
             </div>
 

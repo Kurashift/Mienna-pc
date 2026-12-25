@@ -1293,7 +1293,9 @@ pub fn parse_cloud_url_and_pin(raw: &str) -> CoreResult<(String, Option<[u8; 32]
 }
 
 fn build_cloud_http_client(pin: Option<[u8; 32]>) -> CoreResult<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(30));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30));
     if let Some(expected_sha256) = pin {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());

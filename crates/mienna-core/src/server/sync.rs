@@ -241,9 +241,13 @@ pub async fn update_relay_config_handler(
     Json(req): Json<RelayConfigUpdateRequest>,
 ) -> CoreResult<Json<RelayConfig>> {
     let db = state.db.clone();
-    let updated = tokio::task::spawn_blocking(move || {
+    let (updated, endpoint_changed) = tokio::task::spawn_blocking(move || {
         let conn = db.get_conn()?;
         let mut cfg = load_relay_config(&conn)?;
+        let prev_mode = cfg.mode.clone();
+        let prev_cloud_url = cfg.cloud_url.clone();
+        let prev_cloud_pass = cfg.cloud_passphrase.clone();
+        let prev_webdav_url = cfg.webdav_url.clone();
         if let Some(mode) = req.mode {
             cfg.mode = mode;
         }
@@ -271,12 +275,31 @@ pub async fn update_relay_config_handler(
                 cfg.device_name = trimmed.to_string();
             }
         }
+        let changed = cfg.mode != prev_mode
+            || cfg.cloud_url != prev_cloud_url
+            || cfg.cloud_passphrase != prev_cloud_pass
+            || cfg.webdav_url != prev_webdav_url;
+        if changed {
+            cfg.last_error_code = None;
+            cfg.last_error_message = None;
+            cfg.last_error_at = None;
+        }
         save_relay_config(&conn, &cfg)?;
-        Ok::<_, CoreError>(cfg)
+        Ok::<_, CoreError>((cfg, changed))
     })
     .await??;
+    if endpoint_changed {
+        state.sync.cancel_active_sync();
+    }
     state.sync.refresh_from_config(&updated);
     Ok(Json(updated))
+}
+
+pub async fn cancel_relay_sync_handler(
+    State(state): State<Arc<AppState>>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let cancelled = state.sync.cancel_active_sync();
+    Ok(Json(serde_json::json!({ "cancelled": cancelled })))
 }
 
 pub async fn run_relay_sync_handler(

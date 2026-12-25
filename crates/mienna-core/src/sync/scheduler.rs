@@ -71,6 +71,7 @@ pub struct SyncScheduler {
     thumb_cache: ThumbnailCache,
     sync_lock: Arc<AsyncMutex<()>>,
     inner: Mutex<SchedulerInner>,
+    active_cancel: Mutex<Option<Arc<Notify>>>,
     notify: Arc<Notify>,
     stopped: AtomicBool,
 }
@@ -95,9 +96,31 @@ impl SyncScheduler {
                 applied_revision: 0,
                 dirty_seq: if initial_cfg.local_dirty { 1 } else { 0 },
             }),
+            active_cancel: Mutex::new(None),
             notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
         })
+    }
+
+    /// 主动打断当前正在进行的同步请求（如用户切换了服务器地址或手动点击取消）。
+    pub fn cancel_active_sync(&self) -> bool {
+        let cancel_handle = {
+            let mut slot = self
+                .active_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            slot.take()
+        };
+        if let Some(handle) = cancel_handle {
+            handle.notify_waiters();
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.syncing = false;
+            g.next_retry_at = None;
+            info!("已主动取消进行中的中继同步任务");
+            true
+        } else {
+            false
+        }
     }
 
     /// 启动后台防抖与指数退避重试任务（需在 Tokio 运行时内调用）。
@@ -206,29 +229,66 @@ impl SyncScheduler {
             g.dirty_seq
         };
 
-        let result = match cfg.mode {
-            RelayMode::Off => unreachable!(),
-            RelayMode::Cloud => {
-                run_cloud_relay_sync(self.db.clone(), self.thumb_cache.clone(), cfg).await
+        let cancel_notify = Arc::new(Notify::new());
+        {
+            let mut slot = self
+                .active_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *slot = Some(Arc::clone(&cancel_notify));
+        }
+
+        let sync_fut = async {
+            match cfg.mode {
+                RelayMode::Off => unreachable!(),
+                RelayMode::Cloud => {
+                    run_cloud_relay_sync(self.db.clone(), self.thumb_cache.clone(), cfg).await
+                }
+                RelayMode::Folder => {
+                    let db_f = self.db.clone();
+                    let cache_f = self.thumb_cache.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let mut conn = db_f.get_conn()?;
+                        let rep = run_folder_relay_sync(&mut conn, &cache_f, &mut cfg)?;
+                        cfg.local_dirty = false;
+                        cfg.last_error_code = None;
+                        cfg.last_error_message = None;
+                        cfg.last_error_at = None;
+                        save_relay_config(&conn, &cfg)?;
+                        Ok::<_, CoreError>(rep)
+                    })
+                    .await?
+                }
+                RelayMode::Webdav => {
+                    run_webdav_relay_sync(self.db.clone(), self.thumb_cache.clone(), cfg).await
+                }
             }
-            RelayMode::Folder => {
-                let db_f = self.db.clone();
-                let cache_f = self.thumb_cache.clone();
-                tokio::task::spawn_blocking(move || {
-                    let mut conn = db_f.get_conn()?;
-                    let rep = run_folder_relay_sync(&mut conn, &cache_f, &mut cfg)?;
-                    cfg.local_dirty = false;
-                    cfg.last_error_code = None;
-                    cfg.last_error_message = None;
-                    cfg.last_error_at = None;
-                    save_relay_config(&conn, &cfg)?;
-                    Ok::<_, CoreError>(rep)
-                })
-                .await?
+        };
+
+        let result_opt = tokio::select! {
+            biased;
+            _ = cancel_notify.notified() => None,
+            res = sync_fut => Some(res),
+        };
+
+        {
+            let mut slot = self
+                .active_cancel
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &cancel_notify))
+            {
+                *slot = None;
             }
-            RelayMode::Webdav => {
-                run_webdav_relay_sync(self.db.clone(), self.thumb_cache.clone(), cfg).await
-            }
+        }
+
+        let Some(result) = result_opt else {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.syncing = false;
+            g.next_retry_at = None;
+            return Err(CoreError::Sync("已取消当前同步".to_string()));
         };
 
         match result {

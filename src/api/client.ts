@@ -2216,6 +2216,12 @@ export async function runRelaySync(): Promise<RelaySyncReport> {
   }
 }
 
+export async function cancelRelaySync(): Promise<{ cancelled: boolean }> {
+  return apiRequest<{ cancelled: boolean }>("/api/v1/sync/relay/cancel", {
+    method: "POST",
+  });
+}
+
 export function relayReportAppliedTotal(report: RelaySyncReport): number {
   return (
     report.applied_works +
