@@ -56,7 +56,10 @@ interface AxisHoldState {
 }
 
 const REPEAT_DELAY_MS = 230;
-const SINGLE_TAP_SCROLL_MS = 105;
+/** 单按临界阻尼弹簧自然频率（rad/s）：约 240ms 丝滑起止、零起步顿挫、连点速度无缝衔接 */
+const SPRING_OMEGA_TAP = 19;
+/** 长按连发高刚度紧跟频率（rad/s）：高刷顺滑且紧贴焦点不积压蓄力 */
+const SPRING_OMEGA_HOLD = 44;
 
 /** 主机/Steam 式渐进加速节拍：起步稳速可读，长按丝滑提速，松手即停 */
 function computeRepeatIntervalMs(holdAfterDelayMs: number, fast: boolean): number {
@@ -203,12 +206,29 @@ export function useKeyboardGridNav({
   const geomCacheRef = useRef<GridGeometry | null>(null);
   const preferredCxRef = useRef<number | null>(null);
   const scrollAnimRafRef = useRef<number | null>(null);
+  const scrollSpringRef = useRef<{
+    active: boolean;
+    current: number;
+    target: number;
+    velocity: number;
+    omega: number;
+    lastTime: number;
+  }>({
+    active: false,
+    current: 0,
+    target: 0,
+    velocity: 0,
+    omega: SPRING_OMEGA_TAP,
+    lastTime: 0,
+  });
 
   const cancelScrollAnim = useCallback(() => {
     if (scrollAnimRafRef.current !== null) {
       window.cancelAnimationFrame(scrollAnimRafRef.current);
       scrollAnimRafRef.current = null;
     }
+    scrollSpringRef.current.active = false;
+    scrollSpringRef.current.velocity = 0;
   }, []);
 
   const invalidateGeom = useCallback(() => {
@@ -236,11 +256,11 @@ export function useKeyboardGridNav({
     [containerRef, itemCount],
   );
 
-  /** 将指定下标滚入舒适可视区域：长按连发即时紧跟（零蓄力），短按 105ms 轻量平滑滑入 */
+  /** 将指定下标滚入舒适可视区域：基于临界阻尼弹簧，单按柔和起止且连点速度连续，长按高刚度紧跟零蓄力 */
   const ensureIndexVisible = useCallback(
     (
       index: number,
-      instant: boolean,
+      isRepeat: boolean,
       precomputedBounds?: { docTop: number; docBottom: number } | null,
     ) => {
       const container = containerRef.current;
@@ -260,47 +280,81 @@ export function useKeyboardGridNav({
       }
       if (!bounds) return;
 
-      const viewTop = container.scrollTop;
       const viewHeight = container.clientHeight;
       if (viewHeight <= 0) return;
 
+      const s = scrollSpringRef.current;
+      const effectiveViewTop = s.active ? s.target : container.scrollTop;
       const maxScroll = Math.max(0, container.scrollHeight - viewHeight);
       const margin = Math.min(72, Math.floor(viewHeight * 0.14));
 
-      let target = viewTop;
-      if (bounds.docTop < viewTop + margin) {
+      let target = effectiveViewTop;
+      if (bounds.docTop < effectiveViewTop + margin) {
         target = Math.max(0, bounds.docTop - margin);
-      } else if (bounds.docBottom > viewTop + viewHeight - margin) {
+      } else if (bounds.docBottom > effectiveViewTop + viewHeight - margin) {
         target = Math.min(maxScroll, bounds.docBottom - viewHeight + margin);
       }
 
-      if (Math.abs(target - viewTop) < 1) return;
+      if (Math.abs(target - effectiveViewTop) < 1 && !s.active) return;
 
-      cancelScrollAnim();
-
-      if (instant) {
-        container.scrollTop = target;
-        return;
+      const now = performance.now();
+      if (!s.active) {
+        s.active = true;
+        s.current = container.scrollTop;
+        s.velocity = 0;
+        s.lastTime = now;
       }
 
-      const startTop = viewTop;
-      const delta = target - startTop;
-      const startTime = performance.now();
+      s.target = target;
+      s.omega = isRepeat ? SPRING_OMEGA_HOLD : SPRING_OMEGA_TAP;
 
-      const tick = (now: number) => {
-        const t = Math.min(1, (now - startTime) / SINGLE_TAP_SCROLL_MS);
-        const eased = 1 - Math.pow(1 - t, 3);
-        container.scrollTop = startTop + delta * eased;
-        if (t < 1) {
-          scrollAnimRafRef.current = window.requestAnimationFrame(tick);
-        } else {
-          scrollAnimRafRef.current = null;
+      // 长按高速巡航时限制最大追踪滞后，杜绝任何蓄力残留，松手即轻柔稳停在眼前
+      if (isRepeat) {
+        const maxLag = Math.max(160, (bounds.docBottom - bounds.docTop) * 0.65);
+        const lag = s.target - s.current;
+        if (Math.abs(lag) > maxLag) {
+          s.current = s.target - Math.sign(lag) * maxLag;
+          container.scrollTop = s.current;
         }
+      }
+
+      if (scrollAnimRafRef.current !== null) return;
+
+      const tick = (frameNow: number) => {
+        const el = containerRef.current;
+        if (!el || !s.active) {
+          scrollAnimRafRef.current = null;
+          s.active = false;
+          return;
+        }
+        const dt = Math.min(0.05, Math.max(0.001, (frameNow - s.lastTime) / 1000));
+        s.lastTime = frameNow;
+
+        const x = s.current - s.target;
+        const exp = Math.exp(-s.omega * dt);
+        const temp = s.velocity + s.omega * x;
+        const nextX = (x + temp * dt) * exp;
+        const nextV = (s.velocity - temp * s.omega * dt) * exp;
+
+        s.current = s.target + nextX;
+        s.velocity = nextV;
+
+        if (Math.abs(nextX) < 0.5 && Math.abs(nextV) < 8) {
+          el.scrollTop = s.target;
+          s.current = s.target;
+          s.velocity = 0;
+          s.active = false;
+          scrollAnimRafRef.current = null;
+          return;
+        }
+
+        el.scrollTop = s.current;
+        scrollAnimRafRef.current = window.requestAnimationFrame(tick);
       };
 
       scrollAnimRafRef.current = window.requestAnimationFrame(tick);
     },
-    [containerRef, cancelScrollAnim],
+    [containerRef],
   );
 
   /** 在当前滚动视口内挑选最符合直觉的初始落焦卡片（避免滚到下面按方向键跳回顶部） */

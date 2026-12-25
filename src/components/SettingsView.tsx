@@ -240,7 +240,8 @@ export function SettingsView({
   useEffect(() => {
     if (suspended || recordingSlot) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return;
+      // 全局 Tab 防泄漏罩会在更早挂载的 App 监听里先置 defaultPrevented，此处不能把 Tab 误判为已消费
+      if (e.key !== "Tab" && e.defaultPrevented) return;
       if (isEditableElement(e.target)) {
         if (e.key === "Escape" && e.target instanceof HTMLElement) {
           e.preventDefault();
