@@ -11,3 +11,11 @@ members = [
 version = "0.1.5"
 edition = "2021"
 license = "MIT"
+
+# 开发构建瘦身：完整 DWARF 是 target/ 膨胀的主因
+[profile.dev]
+debug = 1                 # 只保留行号表，仍能定位 panic 行
+
+[profile.dev.package."*"]
+debug = false             # 第三方依赖不要调试信息（体积大头）
+
