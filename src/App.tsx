@@ -3,7 +3,7 @@ import { backdropCloseProps } from "./utils/backdropClose";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Minimize2, Power, Upload, X } from "lucide-react";
+import { Minimize2, Power, RefreshCw, Upload, X } from "lucide-react";
 import {
   createRoot,
   exitApp,
@@ -11,6 +11,7 @@ import {
   fetchLanStatus,
   fetchRelayStatus,
   fetchRoots,
+  fetchScanStatus,
   fetchUnifiedHistory,
   getLastKnownPhoneOnline,
   getLibrarySourceMode,
@@ -26,7 +27,6 @@ import {
   subscribePhoneReachability,
   subscribeRelaySyncState,
   toggleAppFullscreen,
-  triggerScan,
   triggerSilentRelaySync,
   type DeleteChapterPagesResponse,
   type LibraryRootItem,
@@ -222,6 +222,13 @@ export function App() {
   const [health, setHealth] = useState<HealthState>({ status: "loading" });
   const [roots, setRoots] = useState<LibraryRootItem[]>([]);
   const [scanning, setScanning] = useState(false);
+  const [backendScan, setBackendScan] = useState<{
+    scanning: boolean;
+    currentRootId: number | null;
+  }>({ scanning: false, currentRootId: null });
+  const [showScanPill, setShowScanPill] = useState(false);
+  const lastSeenScanAtRef = useRef<number | null>(null);
+  const scanStatusBootstrappedRef = useRef(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [sourceMode, setSourceMode] = useState<LibrarySourceMode>(() =>
     getLibrarySourceMode(),
@@ -1002,18 +1009,89 @@ export function App() {
     };
   }, []);
 
-  const handleScanAll = useCallback(async () => {
-    setScanning(true);
-    try {
-      await triggerScan();
-      await loadRoots();
-      bumpRefresh();
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : "扫描失败");
-    } finally {
-      setScanning(false);
+  // 监听后台扫描状态：
+  // 1) 后台文件监听自动扫完且有增删/认领时静默刷新书架；
+  // 2) 扫描持续超过 800ms 才浮出安静的小胶囊，避免短耗时闪屏打扰。
+  useEffect(() => {
+    if (health.status !== "ok") return;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const poll = async () => {
+      if (cancelled) return;
+      if (document.visibilityState === "hidden") {
+        timer = window.setTimeout(() => void poll(), 4000);
+        return;
+      }
+      let nextDelay = 3000;
+      try {
+        const st = await fetchScanStatus();
+        if (cancelled) return;
+        setBackendScan((prev) =>
+          prev.scanning === st.scanning &&
+          prev.currentRootId === st.current_root_id
+            ? prev
+            : { scanning: st.scanning, currentRootId: st.current_root_id },
+        );
+        if (st.scanning) {
+          nextDelay = 1000;
+        }
+        const completedAt = st.last_completed_at ?? null;
+        if (!scanStatusBootstrappedRef.current) {
+          scanStatusBootstrappedRef.current = true;
+          lastSeenScanAtRef.current = completedAt;
+        } else if (
+          completedAt !== null &&
+          completedAt !== lastSeenScanAtRef.current
+        ) {
+          lastSeenScanAtRef.current = completedAt;
+          const rep = st.last_report;
+          if (
+            rep &&
+            rep.chapters_added + rep.chapters_reclaimed + rep.chapters_removed >
+              0
+          ) {
+            void loadRoots();
+            bumpRefresh();
+          }
+        }
+      } catch {
+        // 忽略短暂轮询失败
+      }
+      if (!cancelled) {
+        timer = window.setTimeout(() => void poll(), nextDelay);
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        if (timer !== null) {
+          window.clearTimeout(timer);
+          timer = null;
+        }
+        void poll();
+      }
+    };
+
+    void poll();
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [health.status, loadRoots, bumpRefresh]);
+
+  const anyScanning = scanning || backendScan.scanning;
+
+  useEffect(() => {
+    if (!anyScanning) {
+      setShowScanPill(false);
+      return;
     }
-  }, [loadRoots, bumpRefresh, showNotice]);
+    const timer = window.setTimeout(() => setShowScanPill(true), 800);
+    return () => window.clearTimeout(timer);
+  }, [anyScanning]);
 
   const handleOpenAddRoot = useCallback(async () => {
     if (isTauri()) {
@@ -1735,10 +1813,8 @@ export function App() {
                 >
                   <LibraryView
                     roots={roots}
-                    scanning={scanning}
                     filter={shelfFilter}
                     onChangeFilter={setShelfFilter}
-                    onScanAll={() => void handleScanAll()}
                     onOpenAddRoot={() => void handleOpenAddRoot()}
                     onOpenWork={openWorkDetail}
                     onOpenReader={handleOpenReader}
@@ -1976,6 +2052,30 @@ export function App() {
             </DetailOverlayShell>
           );
         })()}
+
+        {/* 后台长耗时扫描时才在左下角浮出的安静胶囊（阅读器与设置页内不打扰） */}
+        {!readerSession && activeTab !== "settings" && showScanPill && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="pointer-events-none absolute bottom-5 left-5 z-30 flex items-center gap-2 rounded-full border border-outline-variant/50 bg-surface-container-high/95 px-3.5 py-1.5 text-xs text-on-surface-variant shadow-md backdrop-blur-sm"
+          >
+            <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
+            <span>
+              {(() => {
+                if (roots.length > 1 && backendScan.currentRootId !== null) {
+                  const activeRoot = roots.find(
+                    (r) => r.id === backendScan.currentRootId,
+                  );
+                  if (activeRoot) {
+                    return `同步藏库中 · ${activeRoot.name}`;
+                  }
+                }
+                return "同步藏库中…";
+              })()}
+            </span>
+          </div>
+        )}
       </div>
 
       <CoverMorphOverlay />

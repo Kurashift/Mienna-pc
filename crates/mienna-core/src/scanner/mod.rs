@@ -41,6 +41,7 @@ pub struct ScanStatus {
     pub scanning: bool,
     pub current_root_id: Option<i64>,
     pub last_report: Option<ScanReport>,
+    pub last_completed_at: Option<i64>,
     pub last_error: Option<String>,
 }
 
@@ -88,7 +89,10 @@ impl ScanCoordinator {
             st.scanning = false;
             st.current_root_id = None;
             match &result {
-                Ok(report) => st.last_report = Some(report.clone()),
+                Ok(report) => {
+                    st.last_report = Some(report.clone());
+                    st.last_completed_at = Some(now_unix_ms());
+                }
                 Err(err) => st.last_error = Some(err.to_string()),
             }
         }
@@ -133,6 +137,7 @@ impl ScanCoordinator {
                         Ok(report) => {
                             if let Ok(mut st) = self.status.lock() {
                                 st.last_report = Some(report.clone());
+                                st.last_completed_at = Some(now_unix_ms());
                             }
                             reports.push(report);
                         }

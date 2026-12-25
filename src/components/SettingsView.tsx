@@ -36,6 +36,7 @@ import {
   type LibraryRootItem,
   type LibrarySourceMode,
   type SafetySnapshotItem,
+  type ScanReport,
   type TachibkImportReport,
 } from "../api/client";
 import {
@@ -162,6 +163,7 @@ export function SettingsView({
   const [manualPath, setManualPath] = useState("");
   const [busy, setBusy] = useState(false);
   const [scanningId, setScanningId] = useState<number | null>(null);
+  const [scanningAll, setScanningAll] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // 常规：快捷键（左手 / 右手 / 小键盘三槽绑定）与关闭行为
@@ -316,17 +318,64 @@ export function SettingsView({
     }
   };
 
+  const formatScanSummary = (reports: ScanReport[]): string => {
+    if (reports.length === 0) return "扫描完成";
+    const added = reports.reduce((sum, r) => sum + r.chapters_added, 0);
+    const reclaimed = reports.reduce((sum, r) => sum + r.chapters_reclaimed, 0);
+    const removed = reports.reduce((sum, r) => sum + r.chapters_removed, 0);
+    const total = reports.reduce((sum, r) => sum + r.chapters_total, 0);
+    const durationMs = reports.reduce((sum, r) => sum + r.duration_ms, 0);
+    const durationLabel =
+      durationMs < 100 ? "<0.1s" : `${(durationMs / 1000).toFixed(1)}s`;
+
+    const diffs: string[] = [];
+    if (added > 0) diffs.push(`新增 ${added} 篇`);
+    if (reclaimed > 0) diffs.push(`认领 ${reclaimed} 篇`);
+    if (removed > 0) diffs.push(`移除 ${removed} 篇`);
+    if (diffs.length > 0) {
+      return `扫描完成 · ${diffs.join("，")}（${durationLabel}）`;
+    }
+    return `藏库已是最新（共 ${total} 篇，${durationLabel}）`;
+  };
+
+  const formatLastScanHint = (lastScanAt: number | null): string => {
+    if (!lastScanAt) return "立即扫描";
+    const diffSec = Math.max(0, Math.floor((Date.now() - lastScanAt) / 1000));
+    if (diffSec < 60) return "立即扫描（上次：刚刚）";
+    if (diffSec < 3600) {
+      return `立即扫描（上次：${Math.floor(diffSec / 60)} 分钟前）`;
+    }
+    if (diffSec < 86400) {
+      return `立即扫描（上次：${Math.floor(diffSec / 3600)} 小时前）`;
+    }
+    return `立即扫描（上次：${Math.floor(diffSec / 86400)} 天前）`;
+  };
+
   const handleScanRoot = async (rootId: number) => {
     setScanningId(rootId);
     setErrorMsg(null);
     try {
-      await triggerScan(rootId);
+      const { reports } = await triggerScan(rootId);
       onRootsChanged();
-      onNotify("扫描完成");
+      onNotify(formatScanSummary(reports));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
       setScanningId(null);
+    }
+  };
+
+  const handleScanAllRoots = async () => {
+    setScanningAll(true);
+    setErrorMsg(null);
+    try {
+      const { reports } = await triggerScan();
+      onRootsChanged();
+      onNotify(formatScanSummary(reports));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setScanningAll(false);
     }
   };
 
@@ -451,17 +500,34 @@ export function SettingsView({
                 <h2 className="text-base font-semibold text-on-surface">
                   藏库
                 </h2>
-                {isTauri() && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleAddByDialog()}
-                    className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90 disabled:opacity-60"
-                  >
-                    <FolderPlus className="h-3.5 w-3.5" />
-                    添加目录
-                  </button>
-                )}
+                <div className="flex items-center gap-2">
+                  {roots.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={scanningAll || scanningId !== null || busy}
+                      onClick={() => void handleScanAllRoots()}
+                      className="flex cursor-pointer items-center gap-1.5 rounded-full bg-surface-container-high px-3.5 py-1.5 text-xs font-medium text-on-surface transition-colors hover:bg-surface-container-highest disabled:opacity-60"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${
+                          scanningAll ? "animate-spin text-primary" : ""
+                        }`}
+                      />
+                      {scanningAll ? "扫描中…" : "全部扫描"}
+                    </button>
+                  )}
+                  {isTauri() && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleAddByDialog()}
+                      className="flex cursor-pointer items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-medium text-on-primary transition-opacity hover:opacity-90 disabled:opacity-60"
+                    >
+                      <FolderPlus className="h-3.5 w-3.5" />
+                      添加目录
+                    </button>
+                  )}
+                </div>
               </div>
 
               <section className="rounded-2xl bg-surface-container-low p-5">
@@ -528,10 +594,12 @@ export function SettingsView({
                             <div className="flex shrink-0 items-center gap-1.5">
                               <button
                                 type="button"
-                                disabled={scanningId === root.id}
+                                disabled={
+                                  scanningAll || scanningId === root.id
+                                }
                                 onClick={() => void handleScanRoot(root.id)}
-                                title="立即扫描"
-                                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+                                title={formatLastScanHint(root.last_scan_at)}
+                                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface disabled:opacity-60"
                               >
                                 <RefreshCw
                                   className={`h-3.5 w-3.5 ${

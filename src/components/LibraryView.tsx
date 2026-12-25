@@ -16,7 +16,6 @@ import {
   Flag,
   FolderOpen,
   FolderPlus,
-  FolderSync,
   Hash,
   Heart,
   History,
@@ -128,12 +127,10 @@ export interface ShelfFilterState {
 
 interface LibraryViewProps {
   roots: LibraryRootItem[];
-  scanning: boolean;
   filter: ShelfFilterState;
   onChangeFilter: (
     updater: (prev: ShelfFilterState) => ShelfFilterState,
   ) => void;
-  onScanAll: () => void;
   onOpenAddRoot: () => void;
   onOpenWork: (workId: number, markFilter?: MarkFilterMode) => void;
   onOpenReader: (
@@ -328,10 +325,8 @@ function buildWorksCacheKey(params: {
 
 export function LibraryView({
   roots,
-  scanning,
   filter,
   onChangeFilter,
-  onScanAll,
   onOpenAddRoot,
   onOpenWork,
   onOpenReader,
@@ -1770,7 +1765,7 @@ export function LibraryView({
             )}
           </div>
 
-          {/* 右侧：随机分组胶囊 | 视图布局下拉 + 扫描本地藏库 */}
+          {/* 右侧：随机分组胶囊 | 视图布局下拉 */}
           <div className="flex shrink-0 items-center gap-1.5">
             {/* 合并的随机 Split Pill（左：按当前筛选随机 | 右：珍藏随机） */}
             <div className="flex h-8 items-center rounded-full bg-primary text-on-primary">
@@ -1860,27 +1855,6 @@ export function LibraryView({
                 </div>
               )}
             </div>
-
-            <button
-              type="button"
-              onClick={onScanAll}
-              disabled={scanning}
-              title={
-                scanning
-                  ? "正在扫描本地藏库…"
-                  : "扫描本地藏库（检查新增或变动文件）"
-              }
-              aria-label="扫描本地藏库"
-              className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full transition-colors disabled:opacity-70 ${
-                scanning
-                  ? "bg-primary-container/60 text-primary"
-                  : "bg-surface-container-high text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
-              }`}
-            >
-              <FolderSync
-                className={`h-3.5 w-3.5 ${scanning ? "animate-pulse" : ""}`}
-              />
-            </button>
           </div>
         </div>
 

@@ -58,6 +58,7 @@ export interface ScanStatus {
   scanning: boolean;
   current_root_id: number | null;
   last_report: ScanReport | null;
+  last_completed_at?: number | null;
   last_error: string | null;
 }
 
