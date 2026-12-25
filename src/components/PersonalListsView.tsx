@@ -118,9 +118,6 @@ interface PersonalListsViewProps {
   refreshSignal: number;
   returnAnchor?: ReturnAnchorSignal | null;
   suspended?: boolean;
-  onFocusRail?: () => void;
-  enterFocusSignal?: number;
-  clearFocusSignal?: number;
   onBackToLibrary?: () => void;
 }
 
@@ -315,9 +312,6 @@ export function PersonalListsView({
   refreshSignal,
   returnAnchor = null,
   suspended = false,
-  onFocusRail,
-  enterFocusSignal = 0,
-  clearFocusSignal = 0,
   onBackToLibrary,
 }: PersonalListsViewProps) {
   const { shortcuts } = useShortcuts();
@@ -803,9 +797,6 @@ export function PersonalListsView({
     disabled: suspended || hasListOverlayOpen || marquee.selectionMode,
     layout: viewMode === "list" ? "list" : "grid",
     resetKey: `${activeTab.kind}-${activeTab.kind === "list" ? activeTab.listId : ""}-${viewMode}-${sortMode}-${granularity}-${debouncedQuery}`,
-    onBoundaryLeft: onFocusRail,
-    enterFocusSignal,
-    clearFocusSignal,
     onConfirm: (idx) => {
       if (activeTab.kind === "list") {
         const node = visibleListNodesFlat[idx];
@@ -2515,8 +2506,20 @@ export function PersonalListsView({
                 type="text"
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" || e.key === "Tab") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.currentTarget.blur();
+                  } else if (e.key === "Enter" || e.key === "ArrowDown") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.currentTarget.blur();
+                    kbNav.activateFirstVisible();
+                  }
+                }}
                 placeholder={`筛选名称或备注 (${formatShortcutLabel(shortcuts.focusSearch)})`}
-                className="h-8 w-full rounded-full bg-surface-container-high pr-7 pl-8 text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:outline-none"
+                className="h-8 w-full rounded-full bg-surface-container-high pr-7 pl-8 text-xs text-on-surface transition-shadow placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:ring-2 focus:ring-primary/70 focus:outline-none"
               />
               {queryText && (
                 <button

@@ -43,7 +43,9 @@ import {
   SHORTCUT_DEFS,
   SHORTCUT_GROUPS,
   formatShortcutLabel,
+  isEditableElement,
   keyboardEventToBinding,
+  matchesShortcut,
   useCloseBehavior,
   useShortcuts,
   type CloseBehavior,
@@ -91,6 +93,7 @@ interface SettingsViewProps {
   onOpenLibrary: () => void;
   onNotify: (msg: string) => void;
   refreshSignal: number;
+  suspended?: boolean;
   initialNavigation?: SettingsNavigationTarget | null;
 }
 
@@ -137,6 +140,7 @@ export function SettingsView({
   onOpenImport,
   onOpenLibrary,
   onNotify,
+  suspended = false,
   initialNavigation,
 }: SettingsViewProps) {
   const [category, setCategory] = useState<SettingsCategory>(
@@ -231,6 +235,38 @@ export function SettingsView({
     window.addEventListener("keydown", onCaptureKey, true);
     return () => window.removeEventListener("keydown", onCaptureKey, true);
   }, [recordingSlot, updateShortcut, onNotify]);
+
+  // 设置页逐层安全返回：数据子页 → 数据总览 → 藏库主库（录制快捷键或输入表单时放行）
+  useEffect(() => {
+    if (suspended || recordingSlot) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (isEditableElement(e.target)) {
+        if (e.key === "Escape" && e.target instanceof HTMLElement) {
+          e.preventDefault();
+          e.target.blur();
+        }
+        return;
+      }
+      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
+        e.preventDefault();
+        if (category === "data" && dataSubPage !== "index") {
+          setDataSubPage("index");
+        } else {
+          onOpenLibrary();
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    suspended,
+    recordingSlot,
+    shortcuts.goBack,
+    category,
+    dataSubPage,
+    onOpenLibrary,
+  ]);
 
   const handleSelectCategory = (next: SettingsCategory) => {
     setCategory(next);

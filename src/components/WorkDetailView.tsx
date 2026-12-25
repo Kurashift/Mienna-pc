@@ -152,9 +152,6 @@ interface WorkDetailViewProps {
   refreshSignal: number;
   resumeSignal?: number;
   suspended?: boolean;
-  onFocusRail?: () => void;
-  enterFocusSignal?: number;
-  clearFocusSignal?: number;
 }
 
 const CHAPTER_VIEW_KEY = "mienna.detail.chapterView";
@@ -299,9 +296,6 @@ export function WorkDetailView({
   refreshSignal,
   resumeSignal = 0,
   suspended = false,
-  onFocusRail,
-  enterFocusSignal = 0,
-  clearFocusSignal = 0,
 }: WorkDetailViewProps) {
   const { shortcuts } = useShortcuts();
   const initialCachedDetail = getCachedWorkDetail(workId);
@@ -476,15 +470,19 @@ export function WorkDetailView({
       setPrefsOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setPrefsOpen(false);
+      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPrefsOpen(false);
+      }
     };
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
-  }, [prefsOpen]);
+  }, [prefsOpen, shortcuts.goBack]);
 
   const updateChapterView = (next: ChapterViewMode) => {
     setChapterView(next);
@@ -1085,9 +1083,6 @@ export function WorkDetailView({
     layout: chapterView === "list" ? "list" : "grid",
     resetKey: `${workId}-${activeFolderRelPath ?? "top"}-${chapterView}-${readFilter}-${scopeFilter.kind}`,
     ignoreSpaceConfirm: true,
-    onBoundaryLeft: onFocusRail,
-    enterFocusSignal,
-    clearFocusSignal,
     onConfirm: (idx) => confirmDetailIndexRef.current(idx),
   });
 

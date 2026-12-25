@@ -151,9 +151,6 @@ interface LibraryViewProps {
   locateWorkSignal?: { workId: number | null; token: number } | null;
   returnAnchor?: ReturnAnchorSignal | null;
   suspended?: boolean;
-  onFocusRail?: () => void;
-  enterFocusSignal?: number;
-  clearFocusSignal?: number;
   sourceMode?: LibrarySourceMode;
   phoneOnline?: boolean;
   phoneDeviceName?: string;
@@ -348,14 +345,12 @@ export function LibraryView({
   locateWorkSignal = null,
   returnAnchor = null,
   suspended = false,
-  onFocusRail,
-  enterFocusSignal = 0,
-  clearFocusSignal = 0,
   sourceMode = "local",
   phoneOnline = false,
   phoneDeviceName = "",
   onSwitchSourceMode,
 }: LibraryViewProps) {
+  const { shortcuts } = useShortcuts();
   const [displayMode, setDisplayMode] =
     useState<ShelfDisplayMode>(loadDisplayMode);
   const [debouncedQuery, setDebouncedQuery] = useState(
@@ -468,18 +463,20 @@ export function LibraryView({
       setSortMenuSubpage("root");
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
+        e.preventDefault();
+        e.stopPropagation();
         setOpenMenu(null);
         setSortMenuSubpage("root");
       }
     };
     window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKey);
+    window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("keydown", onKey, true);
     };
-  }, [openMenu]);
+  }, [openMenu, shortcuts.goBack]);
 
   const initialCache = ensureLibraryCacheMode();
   const initialWorksKey = buildWorksCacheKey({
@@ -668,7 +665,6 @@ export function LibraryView({
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const galleryScrollRef = useRef<HTMLDivElement>(null);
-  const { shortcuts } = useShortcuts();
 
   const orderedWorkIds = useMemo(() => works.map((w) => w.id), [works]);
   const parseNumericId = useCallback((raw: string) => {
@@ -858,9 +854,6 @@ export function LibraryView({
     disabled: suspended || hasModalOpen || marquee.selectionMode,
     layout: displayMode === "list" ? "list" : "grid",
     resetKey: `${selectedRootId ?? "all"}-${selectedCategoryId ?? "all"}-${selectedPersonalListId ?? "all"}-${statusFilter}-${markMode}-${debouncedQuery}-${displayMode}`,
-    onBoundaryLeft: onFocusRail,
-    enterFocusSignal,
-    clearFocusSignal,
     onConfirm: (idx) => {
       const work = navOrderedWorks[idx];
       if (work) {
@@ -901,21 +894,26 @@ export function LibraryView({
         return;
       }
       if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
+        e.preventDefault();
+        if (openMenu) {
+          setOpenMenu(null);
+          setSortMenuSubpage("root");
+          return;
+        }
         if (marquee.selectionMode) {
-          e.preventDefault();
           marquee.clearSelection();
           return;
         }
         if (kbNav.keyboardActive) {
-          e.preventDefault();
           kbNav.setKeyboardActive(false);
           return;
         }
         if (queryText) {
-          e.preventDefault();
           setQueryText("");
           return;
         }
+        // 已在藏库主库终点，安全吞掉不乱跳也不回滚
+        return;
       }
       if (hasModalOpen) return;
       if (
@@ -949,6 +947,7 @@ export function LibraryView({
   }, [
     suspended,
     hasModalOpen,
+    openMenu,
     shortcuts,
     marquee,
     kbNav,
@@ -1276,8 +1275,20 @@ export function LibraryView({
                 type="text"
                 value={queryText}
                 onChange={(e) => setQueryText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" || e.key === "Tab") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.currentTarget.blur();
+                  } else if (e.key === "Enter" || e.key === "ArrowDown") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.currentTarget.blur();
+                    kbNav.activateFirstVisible();
+                  }
+                }}
                 placeholder={`搜索作者、篇目 (${formatShortcutLabel(shortcuts.focusSearch)})`}
-                className="h-8 w-full rounded-full bg-surface-container-high pr-7 pl-8 text-xs text-on-surface placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:outline-none"
+                className="h-8 w-full rounded-full bg-surface-container-high pr-7 pl-8 text-xs text-on-surface transition-shadow placeholder:text-on-surface-variant/70 focus:bg-surface-container-highest focus:ring-2 focus:ring-primary/70 focus:outline-none"
               />
               {queryText && (
                 <button
@@ -1984,7 +1995,7 @@ export function LibraryView({
                         isSelected
                           ? SELECTED_LIST_ROW_CLASS
                           : isKbFocused
-                            ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
+                            ? "bg-secondary-container/50 ring-2 ring-inset ring-primary/85"
                             : "hover:bg-surface-container-high"
                       }`}
                     >

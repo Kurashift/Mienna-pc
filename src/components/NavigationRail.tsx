@@ -25,8 +25,6 @@ interface NavigationRailProps {
   onSelectTab: (tab: NavTab) => void;
   onGoHome: () => void;
   libraryActionMode?: LibraryRailActionMode;
-  railFocused?: boolean;
-  railFocusIndex?: number;
   isDark: boolean;
   onToggleTheme: () => void;
   syncIndicator: SyncIndicatorState;
@@ -50,8 +48,6 @@ export function NavigationRail({
   onSelectTab,
   onGoHome,
   libraryActionMode = "default",
-  railFocused = false,
-  railFocusIndex = 0,
   isDark,
   onToggleTheme,
   syncIndicator,
@@ -80,7 +76,6 @@ export function NavigationRail({
             const isResume = isLibrary && libraryActionMode === "resume";
             const isLocate = isLibrary && libraryActionMode === "locate";
             const active = activeTab === id || isResume;
-            const isKbFocused = railFocused && railFocusIndex === idx;
             const itemTitle = isResume
               ? "快速回到该作者上次读到的篇目与页码（返回藏库：点左上角 ← / 鼠标侧键 / Esc）"
               : isLocate
@@ -98,10 +93,6 @@ export function NavigationRail({
               >
                 <span
                   className={`relative flex h-8 w-14 items-center justify-center rounded-full transition-all duration-200 ${
-                    isKbFocused
-                      ? "ring-2 ring-primary ring-offset-2 ring-offset-surface-container"
-                      : ""
-                  } ${
                     isResume
                       ? "animate-rail-breathe bg-primary text-on-primary shadow-md group-hover:brightness-105"
                       : isLocate

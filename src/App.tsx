@@ -40,7 +40,6 @@ import {
   isEditableElement,
   loadCloseBehavior,
   matchesShortcut,
-  resolveNavDirection,
   saveCloseBehavior,
   useShortcuts,
 } from "./shortcuts";
@@ -417,11 +416,6 @@ export function App() {
   const lastReadingPosStaleRef = useRef<boolean>(false);
   const lastReadingScopeRef = useRef<RandomPickRequest | undefined>(undefined);
   const readerFlushExitRef = useRef<(() => Promise<void>) | null>(null);
-  const [railFocused, setRailFocused] = useState(false);
-  const [railFocusIndex, setRailFocusIndex] = useState(0);
-  const [contentEnterFocusSignal, setContentEnterFocusSignal] = useState(0);
-  const [contentClearFocusSignal, setContentClearFocusSignal] = useState(0);
-  const railMouseRef = useRef<{ x: number; y: number } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [committedPageDeletion, setCommittedPageDeletion] = useState<{
     chapterId: number;
@@ -1084,7 +1078,6 @@ export function App() {
       if (randomScope?.anchor_work_id) {
         rememberVisitedWork(randomScope.anchor_work_id);
       }
-      setRailFocused(false);
       setRandomStack([]);
       lastReadingScopeRef.current = mergedScope;
       lastReadingPosRef.current = {
@@ -1152,7 +1145,6 @@ export function App() {
     async (scope: RandomPickRequest) => {
       try {
         const picked = await pickRandomChapter(scope);
-        setRailFocused(false);
         setRandomStack([]);
         rememberVisitedWork(picked.work_id);
         // 锁定进入阅读器时的藏库筛选上下文作为阅读器内随机对象池（对齐手机端 LocalReadingFilter）
@@ -1325,7 +1317,6 @@ export function App() {
     const shouldReturnDetail = selectedWork !== null;
     const cached = lastReadingPosRef.current;
     if (cached && cached.chapterId > 0) {
-      setRailFocused(false);
       if (cached.workId > 0) {
         rememberVisitedWork(cached.workId);
       }
@@ -1355,7 +1346,6 @@ export function App() {
       }
       const ch = latestLocal.chapter;
       const scope = buildActiveShelfRandomScope(ch.work_id);
-      setRailFocused(false);
       rememberVisitedWork(ch.work_id);
       lastReadingScopeRef.current = scope;
       lastReadingPosRef.current = {
@@ -1566,7 +1556,6 @@ export function App() {
   }, [clearExitTimers]);
 
   const handleSelectTab = (tab: NavTab) => {
-    setRailFocused(false);
     if (tab === "library") {
       if (selectedWork !== null) {
         // 详情页中点击已变形的「续读」胶囊：直接回到该作者上次读到的篇目与页码
@@ -1595,40 +1584,40 @@ export function App() {
     setActiveTab(tab);
   };
 
-  const RAIL_TABS: NavTab[] = ["library", "lists", "history", "settings"];
-
-  const handleFocusRail = useCallback(() => {
-    const idx = RAIL_TABS.indexOf(activeTab);
-    setRailFocusIndex(idx >= 0 ? idx : 0);
-    setRailFocused(true);
-    setContentClearFocusSignal((n) => n + 1);
-  }, [activeTab]);
-
-  // 左侧导航栏焦点态下，移动鼠标 > 10px 自动退出键盘焦点
+  // 全站防呆焦点隔离：
+  // 1) 非输入框区域彻底拦截浏览器原生 Tab 遍历（避免乱跳左栏/顶栏按钮或莫名滚页）；
+  // 2) 鼠标点击非输入按钮后自动清掉原生按钮焦点残留，杜绝随后按空格/回车误重按。
   useEffect(() => {
-    if (!railFocused) return;
-    const onMouseMove = (e: MouseEvent) => {
-      const prev = railMouseRef.current;
-      if (!prev) {
-        railMouseRef.current = { x: e.clientX, y: e.clientY };
-        return;
-      }
-      if (Math.hypot(e.clientX - prev.x, e.clientY - prev.y) > 10) {
-        railMouseRef.current = null;
-        setRailFocused(false);
+    const onGlobalTabShield = (e: KeyboardEvent) => {
+      if (e.key === "Tab" && !isEditableElement(e.target)) {
+        e.preventDefault();
       }
     };
-    window.addEventListener("mousemove", onMouseMove, { passive: true });
+    const onMouseClickBlurButton = (e: MouseEvent) => {
+      if (e.detail <= 0) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || isEditableElement(target)) return;
+      const btn = target.closest("button");
+      if (btn) {
+        window.requestAnimationFrame(() => {
+          const active = document.activeElement;
+          if (active instanceof HTMLButtonElement) {
+            active.blur();
+          }
+        });
+      }
+    };
+    window.addEventListener("keydown", onGlobalTabShield);
+    window.addEventListener("click", onMouseClickBlurButton);
     return () => {
-      window.removeEventListener("mousemove", onMouseMove);
-      railMouseRef.current = null;
+      window.removeEventListener("keydown", onGlobalTabShield);
+      window.removeEventListener("click", onMouseClickBlurButton);
     };
-  }, [railFocused]);
+  }, []);
 
   // 全局非阅读态键盘导航：
   // 1) C / / / Num. 一键续读最近阅读；
-  // 2) 1 / 2 / 3 / 4 直达 藏库 / 清单 / 历史 / 设置；
-  // 3) 左侧导航栏焦点态 W/S 切页、D/Space 交还焦点给右侧内容区、Esc/Tab 退出。
+  // 2) 1 / 2 / 3 / 4 直达 藏库 / 清单 / 历史 / 设置（主内容区与左栏彻底隔离）。
   useEffect(() => {
     if (readerSession !== null || closeModalOpen || importModalPaths !== null) {
       return;
@@ -1653,7 +1642,6 @@ export function App() {
         if (targetTab) {
           e.preventDefault();
           openWorkSeqRef.current++;
-          setRailFocused(false);
           clearExitTimers();
           coverMorphController.cancel();
           setExitingWork(null);
@@ -1663,38 +1651,6 @@ export function App() {
           return;
         }
       }
-
-      // 3) 左侧导航栏焦点接管
-      if (!railFocused) return;
-
-      const dir = resolveNavDirection(e);
-      if (dir === "up" || dir === "down") {
-        e.preventDefault();
-        openWorkSeqRef.current++;
-        const delta = dir === "up" ? -1 : 1;
-        const nextIdx = (railFocusIndex + delta + RAIL_TABS.length) % RAIL_TABS.length;
-        const nextTab = RAIL_TABS[nextIdx];
-        setRailFocusIndex(nextIdx);
-        clearExitTimers();
-        coverMorphController.cancel();
-        setExitingWork(null);
-        setDetailEnterFade(false);
-        setSelectedWork(null);
-        setActiveTab(nextTab);
-        return;
-      }
-      if (dir === "right" || matchesShortcut(e, shortcuts.confirm)) {
-        e.preventDefault();
-        setRailFocused(false);
-        if (activeTab !== "settings") {
-          setContentEnterFocusSignal((n) => n + 1);
-        }
-        return;
-      }
-      if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
-        e.preventDefault();
-        setRailFocused(false);
-      }
     };
     window.addEventListener("keydown", onGlobalNavKeyDown);
     return () => window.removeEventListener("keydown", onGlobalNavKeyDown);
@@ -1703,11 +1659,7 @@ export function App() {
     closeModalOpen,
     importModalPaths,
     shortcuts.randomBack,
-    shortcuts.confirm,
-    shortcuts.goBack,
-    railFocused,
-    railFocusIndex,
-    activeTab,
+    clearExitTimers,
     handleResumeLastReading,
   ]);
 
@@ -1739,8 +1691,6 @@ export function App() {
               ? "locate"
               : "default"
         }
-        railFocused={railFocused}
-        railFocusIndex={railFocusIndex}
         isDark={appearance.isDark}
         onToggleTheme={appearance.toggleQuickDarkLight}
         syncIndicator={syncIndicator}
@@ -1765,7 +1715,6 @@ export function App() {
           }
           const baseSuspended =
             selectedWork !== null ||
-            railFocused ||
             Boolean(readerSession) ||
             importModalPaths !== null ||
             closeModalOpen;
@@ -1810,9 +1759,6 @@ export function App() {
                       returnAnchor?.tab === "library" ? returnAnchor : null
                     }
                     suspended={activeTab !== "library" || baseSuspended}
-                    onFocusRail={handleFocusRail}
-                    enterFocusSignal={contentEnterFocusSignal}
-                    clearFocusSignal={contentClearFocusSignal}
                     sourceMode={sourceMode}
                     phoneOnline={phoneOnline}
                     phoneDeviceName={phoneDeviceName}
@@ -1852,9 +1798,6 @@ export function App() {
                       returnAnchor?.tab === "lists" ? returnAnchor : null
                     }
                     suspended={activeTab !== "lists" || baseSuspended}
-                    onFocusRail={handleFocusRail}
-                    enterFocusSignal={contentEnterFocusSignal}
-                    clearFocusSignal={contentClearFocusSignal}
                     onBackToLibrary={() => {
                       openWorkSeqRef.current++;
                       clearExitTimers();
@@ -1887,9 +1830,6 @@ export function App() {
                       returnAnchor?.tab === "history" ? returnAnchor : null
                     }
                     suspended={activeTab !== "history" || baseSuspended}
-                    onFocusRail={handleFocusRail}
-                    enterFocusSignal={contentEnterFocusSignal}
-                    clearFocusSignal={contentClearFocusSignal}
                     onBackToLibrary={() => {
                       openWorkSeqRef.current++;
                       clearExitTimers();
@@ -1915,6 +1855,11 @@ export function App() {
                     onOpenLibrary={() => setActiveTab("library")}
                     onNotify={showNotice}
                     refreshSignal={refreshSignal}
+                    suspended={
+                      Boolean(readerSession) ||
+                      importModalPaths !== null ||
+                      closeModalOpen
+                    }
                     initialNavigation={settingsNav}
                   />
                 </div>
@@ -1939,14 +1884,10 @@ export function App() {
                 initialMarkFilter={panelWork.markFilter}
                 suspended={
                   isExiting ||
-                  railFocused ||
                   Boolean(readerSession) ||
                   importModalPaths !== null ||
                   closeModalOpen
                 }
-                onFocusRail={handleFocusRail}
-                enterFocusSignal={contentEnterFocusSignal}
-                clearFocusSignal={contentClearFocusSignal}
                 onBack={() => {
                   if (!selectedWork) return;
                   openWorkSeqRef.current++;
