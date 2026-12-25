@@ -1598,7 +1598,10 @@ export function PersonalListsView({
               : ""
         }`}
       >
-        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+        <div
+          data-cover-anchor="true"
+          className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container"
+        >
           <CoverImage
             src={coverSrc}
             alt={title}
@@ -1802,7 +1805,10 @@ export function PersonalListsView({
               : ""
         }`}
       >
-        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+        <div
+          data-cover-anchor="true"
+          className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container"
+        >
           <CoverImage
             src={chapterCoverUrl(ch.id, ch.cover_version)}
             alt={ch.display_title}
@@ -2023,7 +2029,10 @@ export function PersonalListsView({
               : ""
         }`}
       >
-        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+        <div
+          data-cover-anchor="true"
+          className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container"
+        >
           <CoverImage
             src={coverSrc}
             alt={node.folderTitle}
@@ -2188,7 +2197,10 @@ export function PersonalListsView({
               : ""
         }`}
       >
-        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+        <div
+          data-cover-anchor="true"
+          className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container"
+        >
           <CoverImage
             src={coverSrc}
             alt={node.folderTitle}

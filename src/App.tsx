@@ -142,7 +142,7 @@ function DetailOverlayShell({
 
   return (
     <div
-      className={`absolute inset-0 z-20 flex min-h-0 flex-col overflow-hidden bg-background transition-opacity duration-150 ease-out will-change-[opacity] ${
+      className={`absolute inset-0 z-20 flex min-h-0 flex-col overflow-hidden bg-background transition-opacity duration-200 ease-out will-change-[opacity] ${
         exiting ? "pointer-events-none" : ""
       } ${visible ? "opacity-100" : "opacity-0"}`}
     >
@@ -1821,14 +1821,14 @@ export function App() {
                   exitUnmountTimerRef.current = window.setTimeout(() => {
                     exitUnmountTimerRef.current = null;
                     setExitingWork(null);
-                  }, 160);
+                  }, 240);
 
                   // 将退回后的列表保底刷新延后到过渡结束，避免飞行中途重排/重渲染 500+ 卡片
                   deferredExitRefreshTimerRef.current = window.setTimeout(() => {
                     deferredExitRefreshTimerRef.current = null;
                     void loadRoots();
                     bumpRefresh();
-                  }, 260);
+                  }, 340);
                 }}
                 onOpenReader={handleOpenReader}
                 onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}

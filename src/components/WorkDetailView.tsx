@@ -3181,7 +3181,7 @@ export function WorkDetailView({
                 onDrop={(e) =>
                   handleHtmlCoverDrop(e, { kind: "work", id: work.id })
                 }
-                className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl shadow-lg ring-1 ring-outline-variant/30 transition-all lg:mx-auto lg:w-full lg:max-w-[204px] ${
+                className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl shadow-lg ring-1 ring-outline-variant/30 transition-[transform,box-shadow] lg:mx-auto lg:w-full lg:max-w-[204px] ${
                   isWorkCoverHover
                     ? "scale-[1.02] ring-2 ring-primary ring-offset-2 ring-offset-background"
                     : isChapterDragging

@@ -28,10 +28,11 @@ interface ActiveMorphSession extends CoverMorphRequest {
   id: number;
 }
 
-const ENTER_DURATION_MS = 195;
-const EXIT_DURATION_MS = 190;
-const ENTER_WAIT_ANCHOR_MS = 220;
-const MORPH_EASING = "cubic-bezier(0.22, 1, 0.36, 1)";
+// Apple iOS/macOS 相册缩放同源节奏与曲线：起飞顺滑可见，落地有分量不瞬移
+const ENTER_DURATION_MS = 280;
+const EXIT_DURATION_MS = 280;
+const ENTER_WAIT_ANCHOR_MS = 240;
+const MORPH_EASING = "cubic-bezier(0.32, 0.72, 0, 1)";
 
 function prefersReducedMotion(): boolean {
   try {
@@ -39,11 +40,6 @@ function prefersReducedMotion(): boolean {
   } catch {
     return false;
   }
-}
-
-function parsePx(value: string, fallback = 6): number {
-  const n = Number.parseFloat(value);
-  return Number.isFinite(n) ? n : fallback;
 }
 
 type Listener = (session: ActiveMorphSession | null) => void;
@@ -66,8 +62,7 @@ class CoverMorphController {
   }
 
   /**
-   * 若同一作品正在半空中飞行，直接读取它此刻屏幕上真实的实时矩形，
-   * 支持频繁进出时从半空丝滑反向接力，杜绝瞬移与跳闪。
+   * 频繁进出中途折返时读取半空实时矩形，平滑反向接力。
    */
   getLiveRect(workId: number): { rect: CoverRect; src: string } | null {
     if (!this.current || this.current.workId !== workId) return null;
@@ -108,11 +103,10 @@ class CoverMorphController {
 export const coverMorphController = new CoverMorphController();
 
 /**
- * 独立于 App 状态树的纯 GPU 合成层（FLIP translate3d + scale）双向共享封面过渡层：
- * - 启动与结束完全由 coverMorphController 驱动，不触发 App / 500+ 卡片藏库重渲染；
- * - 不抠书架卡片灰洞、不盖黑幕，退回时真实详情页直接 150ms 原地淡出；
- * - 详情页主封面交接采用「先显实图、延 1 帧再撤浮层」的重叠策略，杜绝 1 帧空白闪屏；
- * - 频繁进出中途打断时读取半空实时坐标平滑反向接力。
+ * 100% 纯 GPU 合成层（仅动画化 transform 与 opacity，绝不在关键帧动 borderRadius/boxShadow/clipPath）：
+ * - 避免 WebView2 合成层升降级导致的中途丢帧隐身；
+ * - 详情页主封面采用 0ms 瞬时 visibility 切换 + 1 帧重叠交接，彻底消灭归位闪一下；
+ * - 280ms + cubic-bezier(0.32, 0.72, 0, 1) 清晰呈现封面飞入与收回轨迹。
  */
 export function CoverMorphOverlay() {
   const [session, setSession] = useState<ActiveMorphSession | null>(null);
@@ -132,21 +126,22 @@ export function CoverMorphOverlay() {
     let handoffRafId: number | null = null;
     let anim: Animation | null = null;
     let hiddenDetailEl: HTMLElement | null = null;
-    let prevDetailOpacity = "";
+    let prevDetailVisibility = "";
 
     const hideDetailAnchor = (el: HTMLElement) => {
       if (hiddenDetailEl === el) return;
       if (hiddenDetailEl) {
-        hiddenDetailEl.style.opacity = prevDetailOpacity;
+        hiddenDetailEl.style.visibility = prevDetailVisibility;
       }
       hiddenDetailEl = el;
-      prevDetailOpacity = el.style.opacity;
-      el.style.opacity = "0";
+      prevDetailVisibility = el.style.visibility;
+      // visibility 0ms 立即生效，绝不被任何 CSS transition 拖成半透明闪烁
+      el.style.visibility = "hidden";
     };
 
     const restoreDetailAnchor = () => {
       if (hiddenDetailEl) {
-        hiddenDetailEl.style.opacity = prevDetailOpacity;
+        hiddenDetailEl.style.visibility = prevDetailVisibility;
         hiddenDetailEl = null;
       }
     };
@@ -156,7 +151,6 @@ export function CoverMorphOverlay() {
       finished = true;
       restoreDetailAnchor();
       if (overlapOneFrame) {
-        // 先让真实封面在本帧绘制出来，下一帧再撤浮层，彻底消灭 1 帧空白闪烁
         handoffRafId = window.requestAnimationFrame(() => {
           coverMorphController.finish(session.id);
         });
@@ -181,7 +175,6 @@ export function CoverMorphOverlay() {
         return;
       }
 
-      // 退回期间仅隐藏正在淡出的详情页左侧封面，底层书架卡片始终保持完整不抠灰洞
       const detailAnchor = document.querySelector<HTMLElement>(
         `[data-detail-cover-anchor="${session.workId}"]`,
       );
@@ -208,54 +201,29 @@ export function CoverMorphOverlay() {
       const sx = Math.max(0.05, from.width / to.width);
       const sy = Math.max(0.05, from.height / to.height);
 
-      let endClip = "inset(0px 0px 0px 0px)";
-      if (scrollContainer && scrollContainer.isConnected) {
-        const cRect = scrollContainer.getBoundingClientRect();
-        const clipTop = Math.max(0, Math.round(cRect.top - to.top));
-        const clipBottom = Math.max(
-          0,
-          Math.round(to.top + to.height - cRect.bottom),
-        );
-        if (clipTop > 0 || clipBottom > 0) {
-          endClip = `inset(${clipTop}px 0px ${clipBottom}px 0px)`;
-        }
-      }
-
-      const fromRadiusPx = parsePx(from.borderRadius, 12);
-      const toRadiusPx = parsePx(to.borderRadius, 4);
-      const scaledStartRadius = `${Math.round((fromRadiusPx / sx) * 10) / 10}px`;
-      const endRadius = `${toRadiusPx}px`;
-
+      // 圆角与阴影保持静态常量，关键帧里只动 GPU 合成属性 transform / opacity
       box.style.left = `${to.left - offsetLeft}px`;
       box.style.top = `${to.top - offsetTop}px`;
       box.style.width = `${to.width}px`;
       box.style.height = `${to.height}px`;
+      box.style.borderRadius = to.borderRadius || "4px";
+      box.style.boxShadow = "0 10px 26px rgba(0, 0, 0, 0.32)";
       box.style.transformOrigin = "top left";
 
       anim = box.animate(
         [
           {
             transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`,
-            borderRadius: scaledStartRadius,
-            boxShadow: "0 12px 28px rgba(0, 0, 0, 0.36)",
-            clipPath: "inset(0px 0px 0px 0px)",
             opacity: 1,
             offset: 0,
           },
           {
             transform: "translate3d(0, 0, 0) scale(1, 1)",
-            borderRadius: endRadius,
-            boxShadow: "0 2px 6px rgba(0, 0, 0, 0.12)",
-            clipPath: endClip,
             opacity: 1,
-            offset: 0.85,
+            offset: 0.92,
           },
           {
-            // 末段 15% 丝滑融回底层原卡片封面（无缝合体，无任何瞬切闪烁）
             transform: "translate3d(0, 0, 0) scale(1, 1)",
-            borderRadius: endRadius,
-            boxShadow: "0 0 0 rgba(0, 0, 0, 0)",
-            clipPath: endClip,
             opacity: 0,
             offset: 1,
           },
@@ -281,12 +249,13 @@ export function CoverMorphOverlay() {
       };
     }
 
-    // Enter 方向：起点就位，等详情页主封面挂载后（命中缓存 0 帧）平滑飞入，落地后 1 帧重叠交接
+    // Enter 方向：先精确停在起点，捕获详情页主封面后纯 GPU transform 飞入并 1 帧重叠交接
     box.style.left = `${from.left - offsetLeft}px`;
     box.style.top = `${from.top - offsetTop}px`;
     box.style.width = `${from.width}px`;
     box.style.height = `${from.height}px`;
-    box.style.borderRadius = from.borderRadius;
+    box.style.borderRadius = from.borderRadius || "6px";
+    box.style.boxShadow = "0 10px 26px rgba(0, 0, 0, 0.32)";
     box.style.transformOrigin = "top left";
 
     const startTime = performance.now();
@@ -300,27 +269,19 @@ export function CoverMorphOverlay() {
       const sx = Math.max(0.05, from.width / to.width);
       const sy = Math.max(0.05, from.height / to.height);
 
-      const fromRadiusPx = parsePx(from.borderRadius, 4);
-      const toRadiusPx = parsePx(to.borderRadius, 12);
-      const scaledStartRadius = `${Math.round((fromRadiusPx / sx) * 10) / 10}px`;
-      const endRadius = `${toRadiusPx}px`;
-
       box.style.left = `${to.left - offsetLeft}px`;
       box.style.top = `${to.top - offsetTop}px`;
       box.style.width = `${to.width}px`;
       box.style.height = `${to.height}px`;
+      box.style.borderRadius = to.borderRadius || "12px";
 
       anim = box.animate(
         [
           {
             transform: `translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`,
-            borderRadius: scaledStartRadius,
-            boxShadow: "0 4px 12px rgba(0, 0, 0, 0.22)",
           },
           {
             transform: "translate3d(0, 0, 0) scale(1, 1)",
-            borderRadius: endRadius,
-            boxShadow: "0 12px 28px rgba(0, 0, 0, 0.36)",
           },
         ],
         {
@@ -344,7 +305,7 @@ export function CoverMorphOverlay() {
       }
       if (performance.now() - startTime >= ENTER_WAIT_ANCHOR_MS) {
         anim = box.animate([{ opacity: 1 }, { opacity: 0 }], {
-          duration: 90,
+          duration: 100,
           easing: "ease-out",
           fill: "forwards",
         });
@@ -386,6 +347,7 @@ export function CoverMorphOverlay() {
       }`}
     >
       <div
+        key={session.id}
         ref={coverBoxRef}
         className="absolute overflow-hidden will-change-transform"
       >

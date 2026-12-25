@@ -2150,7 +2150,10 @@ export function LibraryView({
                           className="animate-locate-focus pointer-events-none absolute -inset-1 z-20 rounded-md"
                         />
                       )}
-                      <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+                      <div
+                        data-cover-anchor="true"
+                        className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container"
+                      >
                         <CoverImage
                           src={workCoverUrl(work.id, work.cover_version)}
                           alt={work.display_title}
