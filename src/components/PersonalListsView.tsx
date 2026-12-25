@@ -58,6 +58,11 @@ import {
 } from "../api/client";
 import { useGridDensity } from "../hooks/useGridDensity";
 import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
+import {
+  useReturnAnchor,
+  useScrollPersistence,
+  type ReturnAnchorSignal,
+} from "../hooks/useReturnAnchor";
 import type { ShowUndoFn } from "../hooks/useUndoPill";
 import { computeChapterProgressUi } from "../reader/readingSession";
 import {
@@ -109,6 +114,7 @@ interface PersonalListsViewProps {
   onNotify: (msg: string) => void;
   onShowUndo: ShowUndoFn;
   refreshSignal: number;
+  returnAnchor?: ReturnAnchorSignal | null;
   suspended?: boolean;
   onFocusRail?: () => void;
   enterFocusSignal?: number;
@@ -305,6 +311,7 @@ export function PersonalListsView({
   onNotify,
   onShowUndo,
   refreshSignal,
+  returnAnchor = null,
   suspended = false,
   onFocusRail,
   enterFocusSignal = 0,
@@ -834,6 +841,60 @@ export function PersonalListsView({
         onOpenWork(node.kind === "chapter" ? node.chapter.work_id : node.workId);
       }
     },
+  });
+
+  const scrollScopeKey = `lists:${getLibrarySourceMode()}:${personalListTabCacheKey(activeTab)}:${debouncedQuery}:${granularity}:${sortMode}:${viewMode}`;
+  useScrollPersistence(scrollRef, scrollScopeKey, orderedSelectableIds.length > 0);
+
+  const returnHighlight = useReturnAnchor({
+    containerRef: scrollRef,
+    signal: returnAnchor,
+    ready: orderedSelectableIds.length > 0,
+    resolveTarget: (sig) => {
+      let matchedKey: string | null = null;
+      if (activeTab.kind === "list") {
+        if (sig.chapterId != null) {
+          const hit = visibleListNodesFlat.find((n) =>
+            n.kind === "entry"
+              ? n.entry.chapter_id === sig.chapterId
+              : n.entries.some((e) => e.chapter_id === sig.chapterId),
+          );
+          if (hit) matchedKey = listNodeSelectKey(hit);
+        }
+        if (!matchedKey && sig.workId != null) {
+          const hit = visibleListNodesFlat.find((n) =>
+            n.kind === "entry"
+              ? n.entry.work_id === sig.workId
+              : n.workId === sig.workId,
+          );
+          if (hit) matchedKey = listNodeSelectKey(hit);
+        }
+      } else {
+        if (sig.chapterId != null) {
+          const hit = visibleChapterNodesFlat.find((n) =>
+            n.kind === "chapter"
+              ? n.chapter.id === sig.chapterId
+              : n.chapters.some((c) => c.id === sig.chapterId),
+          );
+          if (hit) matchedKey = chapterNodeSelectKey(hit);
+        }
+        if (!matchedKey && sig.workId != null) {
+          const hit = visibleChapterNodesFlat.find((n) =>
+            n.kind === "chapter"
+              ? n.chapter.work_id === sig.workId
+              : n.workId === sig.workId,
+          );
+          if (hit) matchedKey = chapterNodeSelectKey(hit);
+        }
+      }
+      if (!matchedKey) return null;
+      return {
+        highlightKey: matchedKey,
+        selector: `[data-selectable-id="${CSS.escape(matchedKey)}"]`,
+        navIndex: navIndexByKey.get(matchedKey),
+      };
+    },
+    onSyncKbFocus: (idx) => kbNav.setFocusedIndex(idx),
   });
 
   // 清单页快捷键：Ctrl+F 搜索、Q/E 循环切换顶部子清单标签、Z/X 随手随机、Tab/Esc 逐层关闭或退回藏库
@@ -1496,6 +1557,13 @@ export function PersonalListsView({
               : ""
         }`}
       >
+        {returnHighlight?.key === selKey && (
+          <span
+            key={`ret-${returnHighlight.seq}`}
+            aria-hidden="true"
+            className="animate-return-pulse pointer-events-none absolute -inset-1 z-20 rounded-md"
+          />
+        )}
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
           <CoverImage
             src={coverSrc}
@@ -1614,7 +1682,7 @@ export function PersonalListsView({
           e.preventDefault();
           setEntryMenu({ x: e.clientX, y: e.clientY, entry });
         }}
-        className={`group flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
+        className={`group relative flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
             : isKbFocused
@@ -1622,6 +1690,13 @@ export function PersonalListsView({
               : "hover:bg-surface-container-high"
         }`}
       >
+        {returnHighlight?.key === selKey && (
+          <span
+            key={`ret-${returnHighlight.seq}`}
+            aria-hidden="true"
+            className="animate-return-pulse pointer-events-none absolute inset-0 z-20 rounded"
+          />
+        )}
         {marquee.selectionMode && (
           <span
             className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
@@ -1703,6 +1778,13 @@ export function PersonalListsView({
               : ""
         }`}
       >
+        {returnHighlight?.key === selKey && (
+          <span
+            key={`ret-${returnHighlight.seq}`}
+            aria-hidden="true"
+            className="animate-return-pulse pointer-events-none absolute -inset-1 z-20 rounded-md"
+          />
+        )}
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
           <CoverImage
             src={chapterCoverUrl(ch.id, ch.cover_version)}
@@ -1818,7 +1900,7 @@ export function PersonalListsView({
           e.preventDefault();
           setChapterMenu({ x: e.clientX, y: e.clientY, chapter: ch });
         }}
-        className={`flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
+        className={`relative flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
             : isKbFocused
@@ -1826,6 +1908,13 @@ export function PersonalListsView({
               : "hover:bg-surface-container-high"
         }`}
       >
+        {returnHighlight?.key === selKey && (
+          <span
+            key={`ret-${returnHighlight.seq}`}
+            aria-hidden="true"
+            className="animate-return-pulse pointer-events-none absolute inset-0 z-20 rounded"
+          />
+        )}
         {marquee.selectionMode && (
           <span
             className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
@@ -1924,6 +2013,13 @@ export function PersonalListsView({
               : ""
         }`}
       >
+        {returnHighlight?.key === node.key && (
+          <span
+            key={`ret-${returnHighlight.seq}`}
+            aria-hidden="true"
+            className="animate-return-pulse pointer-events-none absolute -inset-1 z-20 rounded-md"
+          />
+        )}
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
           <CoverImage
             src={coverSrc}
@@ -2004,7 +2100,7 @@ export function PersonalListsView({
             node,
           });
         }}
-        className={`group flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
+        className={`group relative flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
             : isKbFocused
@@ -2012,6 +2108,13 @@ export function PersonalListsView({
               : "hover:bg-surface-container-high"
         }`}
       >
+        {returnHighlight?.key === node.key && (
+          <span
+            key={`ret-${returnHighlight.seq}`}
+            aria-hidden="true"
+            className="animate-return-pulse pointer-events-none absolute inset-0 z-20 rounded"
+          />
+        )}
         {marquee.selectionMode && (
           <span
             className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${
@@ -2089,6 +2192,13 @@ export function PersonalListsView({
               : ""
         }`}
       >
+        {returnHighlight?.key === node.key && (
+          <span
+            key={`ret-${returnHighlight.seq}`}
+            aria-hidden="true"
+            className="animate-return-pulse pointer-events-none absolute -inset-1 z-20 rounded-md"
+          />
+        )}
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
           <CoverImage
             src={coverSrc}
@@ -2168,7 +2278,7 @@ export function PersonalListsView({
             node,
           });
         }}
-        className={`flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
+        className={`relative flex shrink-0 cursor-pointer items-center gap-4 px-4 py-3 transition-colors select-none ${
           isSelected
             ? SELECTED_LIST_ROW_CLASS
             : isKbFocused
@@ -2176,6 +2286,13 @@ export function PersonalListsView({
               : "hover:bg-surface-container-high"
         }`}
       >
+        {returnHighlight?.key === node.key && (
+          <span
+            key={`ret-${returnHighlight.seq}`}
+            aria-hidden="true"
+            className="animate-return-pulse pointer-events-none absolute inset-0 z-20 rounded"
+          />
+        )}
         {marquee.selectionMode && (
           <span
             className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full border ${

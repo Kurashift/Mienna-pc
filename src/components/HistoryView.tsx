@@ -30,6 +30,11 @@ import {
   type UnifiedHistoryEntry,
 } from "../api/client";
 import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
+import {
+  useReturnAnchor,
+  useScrollPersistence,
+  type ReturnAnchorSignal,
+} from "../hooks/useReturnAnchor";
 import type { ShowUndoFn } from "../hooks/useUndoPill";
 import { computeChapterProgressUi } from "../reader/readingSession";
 import {
@@ -52,6 +57,7 @@ interface HistoryViewProps {
   onNotify: (msg: string) => void;
   onShowUndo: ShowUndoFn;
   refreshSignal: number;
+  returnAnchor?: ReturnAnchorSignal | null;
   suspended?: boolean;
   onFocusRail?: () => void;
   enterFocusSignal?: number;
@@ -150,6 +156,7 @@ export function HistoryView({
   onNotify,
   onShowUndo,
   refreshSignal,
+  returnAnchor = null,
   suspended = false,
   onFocusRail,
   enterFocusSignal = 0,
@@ -291,6 +298,33 @@ export function HistoryView({
         onNotify("该记录来自手机，本机暂无对应作品");
       }
     },
+  });
+
+  const scrollScopeKey = `history:${getLibrarySourceMode()}:${groupMode}:${debouncedQuery}`;
+  useScrollPersistence(scrollRef, scrollScopeKey, flatEntries.length > 0);
+
+  const returnHighlight = useReturnAnchor({
+    containerRef: scrollRef,
+    signal: returnAnchor,
+    ready: flatEntries.length > 0,
+    resolveTarget: (sig) => {
+      let matched: UnifiedHistoryEntry | undefined;
+      if (sig.chapterId != null) {
+        matched = flatEntries.find((e) => e.chapter?.id === sig.chapterId);
+      }
+      if (!matched && sig.workId != null) {
+        matched = flatEntries.find(
+          (e) => (e.chapter?.work_id ?? e.work_id) === sig.workId,
+        );
+      }
+      if (!matched) return null;
+      return {
+        highlightKey: matched.entry_key,
+        selector: `[data-history-key="${CSS.escape(matched.entry_key)}"]`,
+        navIndex: entryIndexMap.get(matched.entry_key),
+      };
+    },
+    onSyncKbFocus: (idx) => kbNav.setFocusedIndex(idx),
   });
 
   // 历史页快捷键：Ctrl+F 搜索、Q/E 切换「按作品/按篇目」、Tab/Esc 逐层关闭或退回藏库
@@ -609,6 +643,10 @@ export function HistoryView({
                     const navIdx = entryIndexMap.get(entry.entry_key) ?? -1;
                     const isKbFocused =
                       navIdx >= 0 && kbNav.activeFocusIndex === navIdx;
+                    const returnSeq =
+                      returnHighlight?.key === entry.entry_key
+                        ? returnHighlight.seq
+                        : null;
                     const prog = ch
                       ? computeChapterProgressUi(
                           ch.read_page,
@@ -621,6 +659,7 @@ export function HistoryView({
                     return (
                       <div
                         key={entry.entry_key}
+                        data-history-key={entry.entry_key}
                         data-kb-nav-index={navIdx >= 0 ? navIdx : undefined}
                         onClick={() => {
                           if (ch) {
@@ -635,7 +674,7 @@ export function HistoryView({
                             entry,
                           });
                         }}
-                        className={`group flex shrink-0 items-center gap-4 px-4 py-3 transition-colors ${
+                        className={`group relative flex shrink-0 items-center gap-4 px-4 py-3 transition-colors ${
                           isKbFocused
                             ? "bg-surface-container-high ring-2 ring-inset ring-primary/80"
                             : ""
@@ -645,6 +684,13 @@ export function HistoryView({
                             : "cursor-default hover:bg-surface-container/70"
                         }`}
                       >
+                        {returnSeq !== null && (
+                          <span
+                            key={`ret-${returnSeq}`}
+                            aria-hidden="true"
+                            className="animate-return-pulse pointer-events-none absolute inset-0 z-20 rounded"
+                          />
+                        )}
                         {ch ? (
                           <CoverImage
                             src={chapterCoverUrl(ch.id, ch.cover_version)}

@@ -257,7 +257,11 @@ export function useKeyboardGridNav({
     const moveByDirection = (dir: NavDirection, fast: boolean) => {
       const current = focusedRef.current;
       if (!activeRef.current || current === null) {
-        const startIdx = Math.min(Math.max(0, initialIndex), itemCount - 1);
+        const anchor =
+          current !== null && current >= 0 && current < itemCount
+            ? current
+            : initialIndex;
+        const startIdx = Math.min(Math.max(0, anchor), itemCount - 1);
         setFocusedIndex(startIdx);
         setKeyboardActive(true);
         requestAnimationFrame(() => scrollIndexIntoView(startIdx));

@@ -64,6 +64,11 @@ import {
 } from "../api/client";
 import { useGridDensity } from "../hooks/useGridDensity";
 import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
+import {
+  useReturnAnchor,
+  useScrollPersistence,
+  type ReturnAnchorSignal,
+} from "../hooks/useReturnAnchor";
 import type { ShowUndoFn } from "../hooks/useUndoPill";
 import {
   dateAxisFullLabel,
@@ -142,6 +147,7 @@ interface LibraryViewProps {
   onLibraryChanged: () => void;
   refreshSignal: number;
   locateWorkSignal?: { workId: number | null; token: number } | null;
+  returnAnchor?: ReturnAnchorSignal | null;
   suspended?: boolean;
   onFocusRail?: () => void;
   enterFocusSignal?: number;
@@ -293,6 +299,7 @@ export function LibraryView({
   onLibraryChanged,
   refreshSignal,
   locateWorkSignal = null,
+  returnAnchor = null,
   suspended = false,
   onFocusRail,
   enterFocusSignal = 0,
@@ -837,6 +844,25 @@ export function LibraryView({
         onOpenWork(work.id, markMode !== "none" ? markMode : undefined);
       }
     },
+  });
+
+  const scrollScopeKey = `library:${sourceMode}:${initialWorksKey}`;
+  useScrollPersistence(galleryScrollRef, scrollScopeKey, works.length > 0);
+
+  const returnHighlight = useReturnAnchor({
+    containerRef: galleryScrollRef,
+    signal: returnAnchor,
+    ready: works.length > 0,
+    resolveTarget: (sig) => {
+      if (sig.workId === null) return null;
+      if (!works.some((w) => w.id === sig.workId)) return null;
+      return {
+        highlightKey: String(sig.workId),
+        selector: `[data-selectable-id="${sig.workId}"]`,
+        navIndex: navIndexMap.get(sig.workId),
+      };
+    },
+    onSyncKbFocus: (idx) => kbNav.setFocusedIndex(idx),
   });
 
   // 书架快捷键（与设置中的自定义绑定实时同步；阅读器/弹窗覆盖时自动暂停）
@@ -1887,6 +1913,11 @@ export function LibraryView({
                     locateHighlight?.workId === work.id
                       ? locateHighlight.seq
                       : null;
+                  const returnSeq =
+                    locatedSeq === null &&
+                    returnHighlight?.key === String(work.id)
+                      ? returnHighlight.seq
+                      : null;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
                   const navIdx = navIndexMap.get(work.id) ?? idx;
@@ -1924,6 +1955,13 @@ export function LibraryView({
                           key={locatedSeq}
                           aria-hidden="true"
                           className="animate-locate-pulse pointer-events-none absolute inset-0 z-20 rounded"
+                        />
+                      )}
+                      {returnSeq !== null && (
+                        <span
+                          key={`ret-${returnSeq}`}
+                          aria-hidden="true"
+                          className="animate-return-pulse pointer-events-none absolute inset-0 z-20 rounded"
                         />
                       )}
                       {marquee.selectionMode && (
@@ -2048,6 +2086,11 @@ export function LibraryView({
                     locateHighlight?.workId === work.id
                       ? locateHighlight.seq
                       : null;
+                  const returnSeq =
+                    locatedSeq === null &&
+                    returnHighlight?.key === String(work.id)
+                      ? returnHighlight.seq
+                      : null;
                   const isFinished = work.read_status === "finished";
                   const isSelected = marquee.selectedIds.has(work.id);
                   const navIdx = navIndexMap.get(work.id) ?? idx;
@@ -2079,6 +2122,13 @@ export function LibraryView({
                           key={locatedSeq}
                           aria-hidden="true"
                           className="animate-locate-pulse pointer-events-none absolute -inset-1 z-20 rounded-md"
+                        />
+                      )}
+                      {returnSeq !== null && (
+                        <span
+                          key={`ret-${returnSeq}`}
+                          aria-hidden="true"
+                          className="animate-return-pulse pointer-events-none absolute -inset-1 z-20 rounded-md"
                         />
                       )}
                       <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">

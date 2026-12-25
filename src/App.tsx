@@ -77,6 +77,7 @@ import { UpdateBanner } from "./components/UpdateBanner";
 import { WorkDetailView } from "./components/WorkDetailView";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 import { usePageDeletionQueue } from "./hooks/usePageDeletionQueue";
+import type { ReturnAnchorSignal } from "./hooks/useReturnAnchor";
 import { useUndoPill } from "./hooks/useUndoPill";
 
 interface ReaderSession {
@@ -203,6 +204,12 @@ export function App() {
     workId: number | null;
     token: number;
   } | null>(null);
+  const [returnAnchor, setReturnAnchor] = useState<
+    (ReturnAnchorSignal & { tab: NavTab }) | null
+  >(null);
+  const [viewTransitionDir, setViewTransitionDir] = useState<
+    "forward" | "back" | null
+  >(null);
   const [resumeInDetailSignal, setResumeInDetailSignal] = useState(0);
   const rememberVisitedWork = useCallback((workId: number) => {
     setLastVisitedWorkId(workId);
@@ -222,6 +229,7 @@ export function App() {
   const openWorkDetail = useCallback(
     (workId: number, markFilter?: MarkFilterMode) => {
       rememberVisitedWork(workId);
+      setViewTransitionDir("forward");
       setSelectedWork({
         workId,
         markFilter,
@@ -878,7 +886,7 @@ export function App() {
         initialPage,
         entryDirection: "direct",
         randomScope: mergedScope,
-        returnToWorkDetail: true,
+        returnToWorkDetail: selectedWork !== null,
         returnTab: resolveOriginTab(),
       });
     },
@@ -886,6 +894,7 @@ export function App() {
       buildActiveShelfRandomScope,
       rememberVisitedWork,
       resolveOriginTab,
+      selectedWork,
     ],
   );
 
@@ -919,12 +928,12 @@ export function App() {
           initialPage,
           entryDirection,
           randomScope: nextScope,
-          returnToWorkDetail: true,
+          returnToWorkDetail: prev?.returnToWorkDetail ?? selectedWork !== null,
           returnTab: prev?.returnTab ?? resolveOriginTab(),
         };
       });
     },
-    [buildActiveShelfRandomScope, resolveOriginTab],
+    [buildActiveShelfRandomScope, resolveOriginTab, selectedWork],
   );
 
   const handleRandomPickFromShelf = useCallback(
@@ -961,7 +970,7 @@ export function App() {
           initialPage: undefined,
           entryDirection: "direct",
           randomScope: readerScope,
-          returnToWorkDetail: true,
+          returnToWorkDetail: selectedWork !== null,
           returnTab: resolveOriginTab(),
         });
         if (picked.cooldown_reset) {
@@ -975,6 +984,7 @@ export function App() {
       buildActiveShelfRandomScope,
       rememberVisitedWork,
       resolveOriginTab,
+      selectedWork,
       showNotice,
     ],
   );
@@ -1039,7 +1049,8 @@ export function App() {
           initialPage: undefined,
           entryDirection: "direct",
           randomScope: nextScope,
-          returnToWorkDetail: true,
+          returnToWorkDetail:
+            readerSession?.returnToWorkDetail ?? selectedWork !== null,
           returnTab: readerSession?.returnTab ?? resolveOriginTab(),
         });
         if (picked.cooldown_reset) {
@@ -1065,6 +1076,8 @@ export function App() {
       readerSession,
       buildActiveShelfRandomScope,
       rememberVisitedWork,
+      resolveOriginTab,
+      selectedWork,
       shelfFilter.selectedRootId,
       showNotice,
     ],
@@ -1087,16 +1100,17 @@ export function App() {
           curr?.randomScope ??
           lastReadingScopeRef.current ??
           buildActiveShelfRandomScope(),
-        returnToWorkDetail: true,
+        returnToWorkDetail: curr?.returnToWorkDetail ?? selectedWork !== null,
         returnTab: curr?.returnTab ?? resolveOriginTab(),
       }));
       return prev.slice(0, -1);
     });
-  }, [buildActiveShelfRandomScope, rememberVisitedWork, resolveOriginTab]);
+  }, [buildActiveShelfRandomScope, rememberVisitedWork, resolveOriginTab, selectedWork]);
 
   /** 阅读器外全局按 C / / / Num.：一键续读最近阅读（误退出不丢本轮回退栈；冷启动兜底读历史最新篇目）。 */
   const handleResumeLastReading = useCallback(async () => {
     const originTab = resolveOriginTab();
+    const shouldReturnDetail = selectedWork !== null;
     const cached = lastReadingPosRef.current;
     if (cached && cached.chapterId > 0) {
       setRailFocused(false);
@@ -1113,7 +1127,7 @@ export function App() {
           buildActiveShelfRandomScope(
             cached.workId > 0 ? cached.workId : undefined,
           ),
-        returnToWorkDetail: true,
+        returnToWorkDetail: shouldReturnDetail,
         returnTab: originTab,
       });
       return;
@@ -1143,7 +1157,7 @@ export function App() {
         initialPage: resumePage,
         entryDirection: "direct",
         randomScope: scope,
-        returnToWorkDetail: true,
+        returnToWorkDetail: shouldReturnDetail,
         returnTab: originTab,
       });
     } catch {
@@ -1153,15 +1167,17 @@ export function App() {
     buildActiveShelfRandomScope,
     rememberVisitedWork,
     resolveOriginTab,
+    selectedWork,
     showNotice,
   ]);
 
   const handleCloseReader = useCallback(
     (closedWorkId?: number, lastPos?: RandomHistoryEntry) => {
       const targetWorkId = closedWorkId ?? lastPos?.workId ?? readerSession?.workId;
+      const targetChapterId = lastPos?.chapterId ?? readerSession?.chapterId ?? null;
       const originTab = readerSession?.returnTab ?? resolveOriginTab();
       const shouldReturnToWork = Boolean(
-        (readerSession?.returnToWorkDetail ?? true) && targetWorkId,
+        readerSession?.returnToWorkDetail && targetWorkId,
       );
       if (lastPos && lastPos.chapterId > 0) {
         lastReadingPosRef.current = lastPos;
@@ -1178,11 +1194,24 @@ export function App() {
       setReaderSession(null);
       // 保留 randomStack：误退回主页后再按 C 秒回时，仍可继续回退本轮上一本
       if (shouldReturnToWork && targetWorkId) {
+        setViewTransitionDir(null);
         setSelectedWork((prev) =>
           prev?.workId === targetWorkId
             ? { ...prev, returnTab: prev.returnTab ?? originTab }
             : { workId: targetWorkId, returnTab: originTab },
         );
+      } else {
+        setViewTransitionDir(null);
+        setSelectedWork(null);
+        setActiveTab(originTab);
+        if (targetWorkId || targetChapterId) {
+          setReturnAnchor({
+            tab: originTab,
+            workId: targetWorkId ?? null,
+            chapterId: targetChapterId,
+            token: Date.now(),
+          });
+        }
       }
       bumpRefresh();
       // 退出阅读器后在后台静默推送最新阅读进度（仅在启用云同步/离线中转时生效）
@@ -1200,6 +1229,7 @@ export function App() {
         lastReadingPosRef.current = lastPos;
       }
       setReaderSession(null);
+      setViewTransitionDir(null);
       rememberVisitedWork(workId);
       setSelectedWork({ workId, returnTab: originTab });
       bumpRefresh();
@@ -1211,6 +1241,7 @@ export function App() {
   );
 
   const handleGoHome = useCallback(() => {
+    setViewTransitionDir(null);
     setSelectedWork(null);
     setActiveTab("library");
     setActiveTagFilter(null);
@@ -1231,9 +1262,11 @@ export function App() {
         setLocateWorkSignal({ workId: lastVisitedWorkId, token: Date.now() });
         return;
       }
+      setViewTransitionDir(null);
       setActiveTab("library");
       return;
     }
+    setViewTransitionDir(null);
     setSelectedWork(null);
     setActiveTab(tab);
   };
@@ -1296,6 +1329,7 @@ export function App() {
         if (targetTab) {
           e.preventDefault();
           setRailFocused(false);
+          setViewTransitionDir(null);
           setSelectedWork(null);
           setActiveTab(targetTab);
           return;
@@ -1312,6 +1346,7 @@ export function App() {
         const nextIdx = (railFocusIndex + delta + RAIL_TABS.length) % RAIL_TABS.length;
         const nextTab = RAIL_TABS[nextIdx];
         setRailFocusIndex(nextIdx);
+        setViewTransitionDir(null);
         setSelectedWork(null);
         setActiveTab(nextTab);
         return;
@@ -1378,120 +1413,176 @@ export function App() {
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {selectedWork !== null ? (
-          <WorkDetailView
-            workId={selectedWork.workId}
-            initialMarkFilter={selectedWork.markFilter}
-            suspended={
-              railFocused ||
-              Boolean(readerSession) ||
-              importModalPaths !== null ||
-              closeModalOpen
-            }
-            onFocusRail={handleFocusRail}
-            enterFocusSignal={contentEnterFocusSignal}
-            clearFocusSignal={contentClearFocusSignal}
-            onBack={() => {
-              const targetTab = selectedWork?.returnTab ?? "library";
-              setSelectedWork(null);
-              setActiveTab(targetTab);
-              void loadRoots();
-              bumpRefresh();
-            }}
-            onOpenReader={handleOpenReader}
-            onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
-            onFilterByTag={(tag) => {
-              setActiveTagFilter(tag);
-              setSelectedWork(null);
-              setActiveTab("library");
-            }}
-            onNotify={showNotice}
-            onShowUndo={undoPill.show}
-            refreshSignal={refreshSignal}
-            resumeSignal={resumeInDetailSignal}
-          />
+          <div
+            key={`work-detail-${selectedWork.workId}`}
+            className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
+              viewTransitionDir === "forward" ? "animate-view-enter-forward" : ""
+            }`}
+          >
+            <WorkDetailView
+              workId={selectedWork.workId}
+              initialMarkFilter={selectedWork.markFilter}
+              suspended={
+                railFocused ||
+                Boolean(readerSession) ||
+                importModalPaths !== null ||
+                closeModalOpen
+              }
+              onFocusRail={handleFocusRail}
+              enterFocusSignal={contentEnterFocusSignal}
+              clearFocusSignal={contentClearFocusSignal}
+              onBack={() => {
+                const leavingWorkId = selectedWork.workId;
+                const targetTab = selectedWork.returnTab ?? "library";
+                const matchedChapterId =
+                  lastReadingPosRef.current?.workId === leavingWorkId
+                    ? lastReadingPosRef.current.chapterId
+                    : null;
+                setViewTransitionDir("back");
+                setReturnAnchor({
+                  tab: targetTab,
+                  workId: leavingWorkId,
+                  chapterId: matchedChapterId,
+                  token: Date.now(),
+                });
+                setSelectedWork(null);
+                setActiveTab(targetTab);
+                void loadRoots();
+                bumpRefresh();
+              }}
+              onOpenReader={handleOpenReader}
+              onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
+              onFilterByTag={(tag) => {
+                setViewTransitionDir(null);
+                setActiveTagFilter(tag);
+                setSelectedWork(null);
+                setActiveTab("library");
+              }}
+              onNotify={showNotice}
+              onShowUndo={undoPill.show}
+              refreshSignal={refreshSignal}
+              resumeSignal={resumeInDetailSignal}
+            />
+          </div>
         ) : activeTab === "library" ? (
-          <LibraryView
-            roots={roots}
-            scanning={scanning}
-            filter={shelfFilter}
-            onChangeFilter={setShelfFilter}
-            onScanAll={() => void handleScanAll()}
-            onOpenAddRoot={() => void handleOpenAddRoot()}
-            onOpenWork={openWorkDetail}
-            onOpenReader={handleOpenReader}
-            onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
-            activeTagFilter={activeTagFilter}
-            onClearTagFilter={() => setActiveTagFilter(null)}
-            onNotify={showNotice}
-            onShowUndo={undoPill.show}
-            onLibraryChanged={() => {
-              void loadRoots();
-              bumpRefresh();
-            }}
-            refreshSignal={refreshSignal}
-            locateWorkSignal={locateWorkSignal}
-            suspended={
-              railFocused ||
-              Boolean(readerSession) ||
-              importModalPaths !== null ||
-              closeModalOpen
-            }
-            onFocusRail={handleFocusRail}
-            enterFocusSignal={contentEnterFocusSignal}
-            clearFocusSignal={contentClearFocusSignal}
-            sourceMode={sourceMode}
-            phoneOnline={phoneOnline}
-            phoneDeviceName={phoneDeviceName}
-            onSwitchSourceMode={(next) => {
-              setLibrarySourceMode(next);
-              showNotice(
-                next === "remote"
-                  ? `已切换至手机主库（${phoneDeviceName || "Mihon"}）`
-                  : "已切回电脑本机书库",
-              );
-            }}
-          />
+          <div
+            key="tab-library"
+            className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
+              viewTransitionDir === "back" ? "animate-view-enter-back" : ""
+            }`}
+          >
+            <LibraryView
+              roots={roots}
+              scanning={scanning}
+              filter={shelfFilter}
+              onChangeFilter={setShelfFilter}
+              onScanAll={() => void handleScanAll()}
+              onOpenAddRoot={() => void handleOpenAddRoot()}
+              onOpenWork={openWorkDetail}
+              onOpenReader={handleOpenReader}
+              onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
+              activeTagFilter={activeTagFilter}
+              onClearTagFilter={() => setActiveTagFilter(null)}
+              onNotify={showNotice}
+              onShowUndo={undoPill.show}
+              onLibraryChanged={() => {
+                void loadRoots();
+                bumpRefresh();
+              }}
+              refreshSignal={refreshSignal}
+              locateWorkSignal={locateWorkSignal}
+              returnAnchor={
+                returnAnchor?.tab === "library" ? returnAnchor : null
+              }
+              suspended={
+                railFocused ||
+                Boolean(readerSession) ||
+                importModalPaths !== null ||
+                closeModalOpen
+              }
+              onFocusRail={handleFocusRail}
+              enterFocusSignal={contentEnterFocusSignal}
+              clearFocusSignal={contentClearFocusSignal}
+              sourceMode={sourceMode}
+              phoneOnline={phoneOnline}
+              phoneDeviceName={phoneDeviceName}
+              onSwitchSourceMode={(next) => {
+                setLibrarySourceMode(next);
+                showNotice(
+                  next === "remote"
+                    ? `已切换至手机主库（${phoneDeviceName || "Mihon"}）`
+                    : "已切回电脑本机书库",
+                );
+              }}
+            />
+          </div>
         ) : activeTab === "lists" ? (
-          <PersonalListsView
-            onOpenReader={(chapterId, page) =>
-              handleOpenReader(chapterId, page)
-            }
-            onOpenWork={(workId) => openWorkDetail(workId)}
-            onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
-            onNotify={showNotice}
-            onShowUndo={undoPill.show}
-            refreshSignal={refreshSignal}
-            suspended={
-              railFocused ||
-              Boolean(readerSession) ||
-              importModalPaths !== null ||
-              closeModalOpen
-            }
-            onFocusRail={handleFocusRail}
-            enterFocusSignal={contentEnterFocusSignal}
-            clearFocusSignal={contentClearFocusSignal}
-            onBackToLibrary={() => setActiveTab("library")}
-          />
+          <div
+            key="tab-lists"
+            className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
+              viewTransitionDir === "back" ? "animate-view-enter-back" : ""
+            }`}
+          >
+            <PersonalListsView
+              onOpenReader={(chapterId, page) =>
+                handleOpenReader(chapterId, page)
+              }
+              onOpenWork={(workId) => openWorkDetail(workId)}
+              onRandomPick={(scope) => void handleRandomPickFromShelf(scope)}
+              onNotify={showNotice}
+              onShowUndo={undoPill.show}
+              refreshSignal={refreshSignal}
+              returnAnchor={
+                returnAnchor?.tab === "lists" ? returnAnchor : null
+              }
+              suspended={
+                railFocused ||
+                Boolean(readerSession) ||
+                importModalPaths !== null ||
+                closeModalOpen
+              }
+              onFocusRail={handleFocusRail}
+              enterFocusSignal={contentEnterFocusSignal}
+              clearFocusSignal={contentClearFocusSignal}
+              onBackToLibrary={() => {
+                setViewTransitionDir(null);
+                setActiveTab("library");
+              }}
+            />
+          </div>
         ) : activeTab === "history" ? (
-          <HistoryView
-            onOpenReader={(chapterId, page) =>
-              handleOpenReader(chapterId, page)
-            }
-            onOpenWork={(workId) => openWorkDetail(workId)}
-            onNotify={showNotice}
-            onShowUndo={undoPill.show}
-            refreshSignal={refreshSignal}
-            suspended={
-              railFocused ||
-              Boolean(readerSession) ||
-              importModalPaths !== null ||
-              closeModalOpen
-            }
-            onFocusRail={handleFocusRail}
-            enterFocusSignal={contentEnterFocusSignal}
-            clearFocusSignal={contentClearFocusSignal}
-            onBackToLibrary={() => setActiveTab("library")}
-          />
+          <div
+            key="tab-history"
+            className={`flex min-h-0 flex-1 flex-col overflow-hidden ${
+              viewTransitionDir === "back" ? "animate-view-enter-back" : ""
+            }`}
+          >
+            <HistoryView
+              onOpenReader={(chapterId, page) =>
+                handleOpenReader(chapterId, page)
+              }
+              onOpenWork={(workId) => openWorkDetail(workId)}
+              onNotify={showNotice}
+              onShowUndo={undoPill.show}
+              refreshSignal={refreshSignal}
+              returnAnchor={
+                returnAnchor?.tab === "history" ? returnAnchor : null
+              }
+              suspended={
+                railFocused ||
+                Boolean(readerSession) ||
+                importModalPaths !== null ||
+                closeModalOpen
+              }
+              onFocusRail={handleFocusRail}
+              enterFocusSignal={contentEnterFocusSignal}
+              clearFocusSignal={contentClearFocusSignal}
+              onBackToLibrary={() => {
+                setViewTransitionDir(null);
+                setActiveTab("library");
+              }}
+            />
+          </div>
         ) : (
           <SettingsView
             roots={roots}

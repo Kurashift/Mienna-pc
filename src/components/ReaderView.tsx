@@ -1511,7 +1511,13 @@ export function ReaderView({
     [skipRead, workChapters],
   );
 
+  const [closing, setClosing] = useState(false);
+  const closingRef = useRef(false);
+
   const handleCloseSafely = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    setClosing(true);
     const wid = payload?.chapter.work_id;
     const lastPos: RandomHistoryEntry | undefined =
       wid !== undefined
@@ -1521,20 +1527,40 @@ export function ReaderView({
             pageIndex: latestReportedPageRef.current,
           }
         : undefined;
-    void flushExitProgress().finally(() => {
+    const fadeDelay = window.matchMedia("(prefers-reduced-motion: reduce)")
+      .matches
+      ? 0
+      : 115;
+    void Promise.all([
+      flushExitProgress(),
+      fadeDelay > 0
+        ? new Promise<void>((resolve) => window.setTimeout(resolve, fadeDelay))
+        : Promise.resolve(),
+    ]).finally(() => {
       onClose(wid, lastPos);
     });
   }, [chapterId, flushExitProgress, onClose, payload]);
 
   const handleOpenWorkDetailSafely = useCallback(() => {
-    if (!payload) return;
+    if (!payload || closingRef.current) return;
+    closingRef.current = true;
+    setClosing(true);
     const wid = payload.chapter.work_id;
     const lastPos: RandomHistoryEntry = {
       workId: wid,
       chapterId,
       pageIndex: latestReportedPageRef.current,
     };
-    void flushExitProgress().finally(() => {
+    const fadeDelay = window.matchMedia("(prefers-reduced-motion: reduce)")
+      .matches
+      ? 0
+      : 115;
+    void Promise.all([
+      flushExitProgress(),
+      fadeDelay > 0
+        ? new Promise<void>((resolve) => window.setTimeout(resolve, fadeDelay))
+        : Promise.resolve(),
+    ]).finally(() => {
       onOpenWorkDetail(wid, lastPos);
     });
   }, [chapterId, payload, flushExitProgress, onOpenWorkDetail]);
@@ -2902,7 +2928,9 @@ export function ReaderView({
 
   return (
     <div
-      className={`fixed inset-0 z-50 flex flex-col overflow-hidden text-on-surface select-none ${bgClass}`}
+      className={`animate-reader-enter fixed inset-0 z-50 flex flex-col overflow-hidden text-on-surface select-none transition-opacity duration-[120ms] ease-out ${bgClass} ${
+        closing ? "pointer-events-none opacity-0" : "opacity-100"
+      }`}
       style={
         bgMode === "adaptive" && adaptiveColor
           ? {
