@@ -96,6 +96,7 @@ import {
 import { useChapterGestures } from "../hooks/useChapterGestures";
 import { useGridDensity } from "../hooks/useGridDensity";
 import { useKeyboardGridNav } from "../hooks/useKeyboardGridNav";
+import { useKeyboardReorder } from "../hooks/useKeyboardReorder";
 import type { ShowUndoFn } from "../hooks/useUndoPill";
 import {
   isEditableElement,
@@ -962,9 +963,50 @@ export function WorkDetailView({
     onDropOnFolderCover: handleDropOnActiveFolderCover,
   });
 
-  // 拖拽重排时的实时预览列表（优先拖拽态 → 松手乐观锁定态 → 后端序）
+  const detailNavCount = activeFolder
+    ? displayedChapters.length
+    : topEntries.length;
+
+  const confirmDetailIndexRef = useRef<(idx: number) => void>(() => {});
+
+  const detailKbNav = useKeyboardGridNav({
+    containerRef: chapterScrollRef,
+    itemCount: detailNavCount,
+    shortcuts,
+    disabled: suspended || hasDetailModalOpen || marquee.selectionMode,
+    layout: chapterView === "list" ? "list" : "grid",
+    resetKey: `${workId}-${activeFolderRelPath ?? "top"}-${chapterView}-${readFilter}-${scopeFilter.kind}`,
+    ignoreSpaceConfirm: true,
+    onBoundaryLeft: onFocusRail,
+    enterFocusSignal,
+    clearFocusSignal,
+    onConfirm: (idx) => confirmDetailIndexRef.current(idx),
+  });
+
+  // 键盘党长按空格抓起 + 方向键移位 + 松手保存（短按空格照常打开）
+  const kbReorder = useKeyboardReorder({
+    containerRef: chapterScrollRef,
+    orderedIds: visibleGestureIds,
+    activeFocusIndex: detailKbNav.activeFocusIndex,
+    layout: chapterView === "list" ? "list" : "grid",
+    shortcuts,
+    disabled:
+      suspended ||
+      hasDetailModalOpen ||
+      marquee.selectionMode ||
+      gestures.reorderState !== null,
+    onShortPressConfirm: (idx) => confirmDetailIndexRef.current(idx),
+    onFocusIndexChange: (idx) => {
+      detailKbNav.setFocusedIndex(idx);
+      detailKbNav.setKeyboardActive(true);
+    },
+    onCommitOrder: handleCommitChapterOrder,
+  });
+
+  // 拖拽/键盘重排时的实时预览列表（优先指针拖拽态 → 键盘抓起态 → 松手乐观锁定态 → 后端序）
   const activePreviewIds =
     gestures.reorderState?.previewIds ??
+    kbReorder.reorderState?.previewIds ??
     (optimisticOrder?.scopeKey === orderScopeKey ? optimisticOrder.ids : null);
 
   const renderedChapters = useMemo(() => {
@@ -988,43 +1030,28 @@ export function WorkDetailView({
     return out.length === topEntries.length ? out : topEntries;
   }, [activeFolder, activePreviewIds, topEntries, topEntryMap]);
 
-  const detailNavCount = activeFolder
-    ? renderedChapters.length
-    : renderedTopEntries.length;
-
-  const detailKbNav = useKeyboardGridNav({
-    containerRef: chapterScrollRef,
-    itemCount: detailNavCount,
-    shortcuts,
-    disabled: suspended || hasDetailModalOpen || marquee.selectionMode,
-    layout: chapterView === "list" ? "list" : "grid",
-    resetKey: `${workId}-${activeFolderRelPath ?? "top"}-${chapterView}-${readFilter}-${scopeFilter.kind}`,
-    onBoundaryLeft: onFocusRail,
-    enterFocusSignal,
-    clearFocusSignal,
-    onConfirm: (idx) => {
-      if (!detail) return;
-      if (activeFolder) {
-        const ch = renderedChapters[idx];
-        if (ch) {
-          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
-            anchor_work_id: detail.work.id,
-          });
-        }
-      } else {
-        const entry = renderedTopEntries[idx];
-        if (!entry) return;
-        if (entry.kind === "folder") {
-          openFolder(entry.folder.rel_path);
-        } else {
-          const ch = entry.chapter;
-          onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
-            anchor_work_id: detail.work.id,
-          });
-        }
+  confirmDetailIndexRef.current = (idx: number) => {
+    if (!detail) return;
+    if (activeFolder) {
+      const ch = renderedChapters[idx];
+      if (ch) {
+        onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
+          anchor_work_id: detail.work.id,
+        });
       }
-    },
-  });
+    } else {
+      const entry = renderedTopEntries[idx];
+      if (!entry) return;
+      if (entry.kind === "folder") {
+        openFolder(entry.folder.rel_path);
+      } else {
+        const ch = entry.chapter;
+        onOpenReader(ch.id, ch.is_read ? 0 : ch.read_page, {
+          anchor_work_id: detail.work.id,
+        });
+      }
+    }
+  };
 
   const renderedOrderSig = useMemo(
     () =>
@@ -1833,6 +1860,7 @@ export function WorkDetailView({
     const swipe =
       gestures.swipeState?.id === ch.id ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === ch.id;
+    const isKbGrabbed = kbReorder.reorderState?.grabbedId === ch.id;
     const isChCoverHover =
       coverHoverTarget?.kind === "chapter" && coverHoverTarget.id === ch.id;
 
@@ -1872,16 +1900,18 @@ export function WorkDetailView({
             chapter: ch,
           });
         }}
-        className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow] duration-150 select-none will-change-transform ${
+        className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow,scale] duration-150 select-none will-change-transform ${
           isDragged
             ? "rounded-lg border-2 border-dashed border-primary/55 bg-primary/8 opacity-40"
-            : isSelected
-              ? SELECTED_GRID_CARD_CLASS
-              : isKbFocused
-                ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                : isChCoverHover
-                  ? "ring-2 ring-primary"
-                  : ""
+            : isKbGrabbed
+              ? "z-20 scale-[1.035] rounded-lg ring-2 ring-primary ring-offset-2 ring-offset-background shadow-[0_12px_28px_rgba(0,0,0,0.48)]"
+              : isSelected
+                ? SELECTED_GRID_CARD_CLASS
+                : isKbFocused
+                  ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+                  : isChCoverHover
+                    ? "ring-2 ring-primary"
+                    : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -2032,6 +2062,7 @@ export function WorkDetailView({
     const isSelected = marquee.selectedIds.has(gid);
     const swipe = gestures.swipeState?.id === gid ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === gid;
+    const isKbGrabbed = kbReorder.reorderState?.grabbedId === gid;
     const isKbFocused = detailKbNav.activeFocusIndex === idx;
     const isCoverHover =
       coverHoverTarget?.kind === "folder" && coverHoverTarget.id === folder.id;
@@ -2071,14 +2102,16 @@ export function WorkDetailView({
             chapters: eps,
           });
         }}
-        className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow] duration-150 select-none will-change-transform ${
+        className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow,scale] duration-150 select-none will-change-transform ${
           isDragged
             ? "rounded-lg border-2 border-dashed border-primary/55 bg-primary/8 opacity-40"
-            : isSelected
-              ? SELECTED_GRID_CARD_CLASS
-              : isCoverHover || isKbFocused
-                ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                : ""
+            : isKbGrabbed
+              ? "z-20 scale-[1.035] rounded-lg ring-2 ring-primary ring-offset-2 ring-offset-background shadow-[0_12px_28px_rgba(0,0,0,0.48)]"
+              : isSelected
+                ? SELECTED_GRID_CARD_CLASS
+                : isCoverHover || isKbFocused
+                  ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+                  : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -2205,6 +2238,7 @@ export function WorkDetailView({
     const swipe =
       gestures.swipeState?.id === ch.id ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === ch.id;
+    const isKbGrabbed = kbReorder.reorderState?.grabbedId === ch.id;
 
     const isKbFocused = detailKbNav.activeFocusIndex === idx;
 
@@ -2244,12 +2278,14 @@ export function WorkDetailView({
             chapter: ch,
           });
         }}
-        className={`relative shrink-0 overflow-hidden transition-opacity duration-150 select-none will-change-transform ${
+        className={`relative shrink-0 overflow-hidden transition-[opacity,box-shadow,background-color] duration-150 select-none will-change-transform ${
           isDragged
             ? "border-y border-dashed border-primary/60 bg-primary/10 opacity-40"
-            : isKbFocused
-              ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
-              : ""
+            : isKbGrabbed
+              ? "z-20 bg-primary/15 ring-2 ring-inset ring-primary shadow-md"
+              : isKbFocused
+                ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
+                : ""
         }`}
       >
         {swipe && swipe.dx !== 0 && (
@@ -2429,6 +2465,7 @@ export function WorkDetailView({
     const isSelected = marquee.selectedIds.has(gid);
     const swipe = gestures.swipeState?.id === gid ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === gid;
+    const isKbGrabbed = kbReorder.reorderState?.grabbedId === gid;
 
     const isKbFocused = detailKbNav.activeFocusIndex === idx;
 
@@ -2467,12 +2504,14 @@ export function WorkDetailView({
             chapters: eps,
           });
         }}
-        className={`relative shrink-0 overflow-hidden transition-opacity duration-150 select-none will-change-transform ${
+        className={`relative shrink-0 overflow-hidden transition-[opacity,box-shadow,background-color] duration-150 select-none will-change-transform ${
           isDragged
             ? "border-y border-dashed border-primary/60 bg-primary/10 opacity-40"
-            : isKbFocused
-              ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
-              : ""
+            : isKbGrabbed
+              ? "z-20 bg-primary/15 ring-2 ring-inset ring-primary shadow-md"
+              : isKbFocused
+                ? "bg-secondary-container/45 ring-1 ring-inset ring-primary/80"
+                : ""
         }`}
       >
         {swipe && swipe.dx !== 0 && (
@@ -4078,6 +4117,13 @@ export function WorkDetailView({
               </button>
             </div>
           </div>
+        </div>
+      )}
+      {/* 键盘长按空格抓起排序时的极简底部状态胶囊（松手即消） */}
+      {kbReorder.isGrabbing && (
+        <div className="pointer-events-none fixed bottom-6 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border border-primary/40 bg-surface-container-highest/95 px-4 py-1.5 text-xs font-medium text-on-surface shadow-lg backdrop-blur-sm">
+          <span className="h-2 w-2 rounded-full bg-primary" />
+          <span>方向键移位 · 松开空格保存 · Esc 取消</span>
         </div>
       )}
     </div>

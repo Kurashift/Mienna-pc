@@ -35,6 +35,8 @@ interface UseKeyboardGridNavOptions {
   clearFocusSignal?: number;
   /** 任意条目重置信号（例如切换筛选或目录时重置焦点） */
   resetKey?: string | number;
+  /** 将裸 Space 的确认行为交由外部（例如长按空格抓起排序）仲裁，Enter/Numpad5 仍正常即时确认 */
+  ignoreSpaceConfirm?: boolean;
 }
 
 interface CardRect {
@@ -145,6 +147,7 @@ export function useKeyboardGridNav({
   enterFocusSignal = 0,
   clearFocusSignal = 0,
   resetKey,
+  ignoreSpaceConfirm = false,
 }: UseKeyboardGridNavOptions) {
   const [focusedIndex, setFocusedIndex] = useState<number | null>(
     initiallyActive && itemCount > 0
@@ -337,6 +340,16 @@ export function useKeyboardGridNav({
           return;
         }
         if (matchesShortcut(e, shortcuts.confirm)) {
+          if (
+            ignoreSpaceConfirm &&
+            e.code === "Space" &&
+            !e.ctrlKey &&
+            !e.altKey &&
+            !e.metaKey &&
+            !e.shiftKey
+          ) {
+            return;
+          }
           e.preventDefault();
           onConfirmRef.current(focusedRef.current);
         }
@@ -351,6 +364,7 @@ export function useKeyboardGridNav({
     layout,
     initialIndex,
     shortcuts.confirm,
+    ignoreSpaceConfirm,
     containerRef,
     scrollIndexIntoView,
   ]);
