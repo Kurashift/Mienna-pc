@@ -1920,6 +1920,7 @@ export interface TachibkImportReport {
 
 export const COMPANION_LINKS = {
   githubRepo: "https://github.com/Kurashift/Mienna-pc",
+  mihonViennaRepo: "https://github.com/Kurashift/mihon-vienna",
   mihonViennaReleases: "https://github.com/Kurashift/mihon-vienna/releases",
   miennaReleases: "https://github.com/Kurashift/Mienna-pc/releases",
   relayDeployGuide: "https://github.com/Kurashift/Mienna-pc/tree/main/deploy/relay",

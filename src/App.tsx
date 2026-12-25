@@ -74,6 +74,7 @@ import {
   type SettingsNavigationTarget,
 } from "./components/SettingsView";
 import { UpdateBanner } from "./components/UpdateBanner";
+import { UpdateModal } from "./components/UpdateModal";
 import { WorkDetailView } from "./components/WorkDetailView";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 import { usePageDeletionQueue } from "./hooks/usePageDeletionQueue";
@@ -270,6 +271,7 @@ export function App() {
 
   const { shortcuts } = useShortcuts();
   const updater = useAppUpdater(health.status === "ok");
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
 
   const bumpRefresh = useCallback(() => {
     setRefreshSignal((n) => n + 1);
@@ -1710,15 +1712,19 @@ export function App() {
       )}
 
       {/* 仅在非阅读态与非设置页显示克制浮层更新提示；阅读器内永不打扰 */}
-      {!readerSession && activeTab !== "settings" && (
+      {!readerSession && activeTab !== "settings" && !updateModalOpen && (
         <UpdateBanner
           updater={updater}
           onNotify={showNotice}
-          onOpenDetails={() => {
-            setSelectedWork(null);
-            setSettingsNav({ category: "about", token: Date.now() });
-            setActiveTab("settings");
-          }}
+          onOpenDetails={() => setUpdateModalOpen(true)}
+        />
+      )}
+
+      {updateModalOpen && (
+        <UpdateModal
+          updater={updater}
+          onNotify={showNotice}
+          onClose={() => setUpdateModalOpen(false)}
         />
       )}
 

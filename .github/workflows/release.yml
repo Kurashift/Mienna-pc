@@ -138,10 +138,29 @@ jobs:
           TAG_NAME: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
           ls -lh release-assets/
+          POST_FILE="docs/release-post-${TAG_NAME}.md"
+          NOTES_FILE="/tmp/release-notes.md"
+          if [ -f "$POST_FILE" ]; then
+            python3 - "$POST_FILE" "$NOTES_FILE" << 'PY'
+          import sys, pathlib
+          lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8-sig").splitlines()
+          if lines and lines[0].lstrip().startswith("# "):
+              lines = lines[1:]
+              while lines and not lines[0].strip():
+                  lines = lines[1:]
+          pathlib.Path(sys.argv[2]).write_text("\n".join(lines).strip() + "\n", encoding="utf-8")
+          PY
+          else
+            printf '%s\n' "包含 Windows 客户端安装包（如已勾选）以及独立静态编译的 Linux x86_64 免注册云中继服务 \`mienna-relay-linux-x86_64\`。" > "$NOTES_FILE"
+          fi
+
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" release-assets/* --clobber
+            if [ -f "$POST_FILE" ]; then
+              gh release edit "$TAG_NAME" --notes-file "$NOTES_FILE"
+            fi
           else
             gh release create "$TAG_NAME" release-assets/* \
               --title "Mienna $TAG_NAME" \
-              --notes "包含 Windows 客户端安装包（如已勾选）以及独立静态编译的 Linux x86_64 免注册云中继服务 \`mienna-relay-linux-x86_64\`。"
+              --notes-file "$NOTES_FILE"
           fi

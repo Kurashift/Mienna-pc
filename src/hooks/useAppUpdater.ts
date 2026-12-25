@@ -13,6 +13,7 @@ export interface AppUpdaterController {
   snapshot: UpdaterSnapshot | null;
   checking: boolean;
   error: string | null;
+  isBusy: boolean;
   hasUnignoredUpdate: boolean;
   shouldShowBanner: boolean;
   checkNow: (opts?: { silent?: boolean }) => Promise<UpdaterSnapshot | null>;
@@ -22,6 +23,7 @@ export interface AppUpdaterController {
   skipThisSession: () => void;
   ignoreVersion: (version: string) => Promise<void>;
   clearIgnored: () => Promise<void>;
+  setAutoCheck: (enabled: boolean) => Promise<void>;
 }
 
 export function useAppUpdater(backendReady: boolean): AppUpdaterController {
@@ -48,7 +50,7 @@ export function useAppUpdater(backendReady: boolean): AppUpdaterController {
     }
   }, []);
 
-  // 后端就绪后读取初始更新状态，并延后静默检测（不拖慢首屏）
+  // 后端就绪后读取初始更新状态，仅在开启 auto_check 时延后静默检测（不拖慢首屏）
   useEffect(() => {
     if (!backendReady) return;
     let cancelled = false;
@@ -58,7 +60,7 @@ export function useAppUpdater(backendReady: boolean): AppUpdaterController {
       .then((initial) => {
         if (cancelled) return;
         setSnapshot(initial);
-        if (!autoCheckedRef.current) {
+        if (!autoCheckedRef.current && initial.auto_check) {
           autoCheckedRef.current = true;
           timerId = window.setTimeout(() => {
             if (!cancelled) {
@@ -78,19 +80,19 @@ export function useAppUpdater(backendReady: boolean): AppUpdaterController {
   }, [backendReady, checkNow]);
 
   // 仅在下载或校验进行中轮询状态（250ms），完成后立即停止
-  const isDownloading =
+  const isBusy =
     snapshot?.download.status === "downloading" ||
     snapshot?.download.status === "verifying";
 
   useEffect(() => {
-    if (!isDownloading) return;
+    if (!isBusy) return;
     const id = window.setInterval(() => {
       void fetchUpdaterState()
         .then((next) => setSnapshot(next))
         .catch(() => {});
     }, 250);
     return () => window.clearInterval(id);
-  }, [isDownloading]);
+  }, [isBusy]);
 
   const startDownload = useCallback(async () => {
     setError(null);
@@ -147,20 +149,41 @@ export function useAppUpdater(backendReady: boolean): AppUpdaterController {
     }
   }, []);
 
+  const setAutoCheck = useCallback(async (enabled: boolean) => {
+    setError(null);
+    try {
+      const next = await updateUpdaterPrefs({
+        auto_check: enabled,
+        ...(enabled ? { ignored_version: "" } : {}),
+      });
+      setSnapshot(next);
+      if (enabled) {
+        setSkippedVersion(null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
   const hasUnignoredUpdate = Boolean(
     snapshot?.update_available && !snapshot.is_ignored,
   );
   const latestVersion = snapshot?.latest_release?.version ?? null;
+  const downloadActive =
+    isBusy || snapshot?.download.status === "ready";
   const shouldShowBanner = Boolean(
-    hasUnignoredUpdate &&
-      latestVersion &&
-      skippedVersion !== latestVersion,
+    latestVersion &&
+      (downloadActive ||
+        (snapshot?.auto_check &&
+          hasUnignoredUpdate &&
+          skippedVersion !== latestVersion)),
   );
 
   return {
     snapshot,
     checking,
     error,
+    isBusy,
     hasUnignoredUpdate,
     shouldShowBanner,
     checkNow,
@@ -170,5 +193,6 @@ export function useAppUpdater(backendReady: boolean): AppUpdaterController {
     skipThisSession,
     ignoreVersion,
     clearIgnored,
+    setAutoCheck,
   };
 }

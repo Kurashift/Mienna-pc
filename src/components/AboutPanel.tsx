@@ -13,6 +13,7 @@ import {
 } from "../api/client";
 import type { AppUpdaterController } from "../hooks/useAppUpdater";
 import { MiennaLogo } from "./MiennaLogo";
+import { ReleaseNotesView } from "./ReleaseNotesView";
 
 interface AboutPanelProps {
   updater: AppUpdaterController;
@@ -42,6 +43,8 @@ export function AboutPanel({ updater, onNotify }: AboutPanelProps) {
   const download = snapshot?.download ?? { status: "idle" as const };
   const updateAvailable = Boolean(snapshot?.update_available && release);
   const isIgnored = Boolean(snapshot?.is_ignored);
+  const autoCheck = snapshot?.auto_check ?? true;
+  const promptSwitchOn = autoCheck && !isIgnored;
   const repoUrl = snapshot?.repo_url ?? COMPANION_LINKS.githubRepo;
   const releasesUrl = snapshot?.releases_url ?? COMPANION_LINKS.miennaReleases;
 
@@ -140,6 +143,25 @@ export function AboutPanel({ updater, onNotify }: AboutPanelProps) {
           <p className="text-xs text-error">{error}</p>
         )}
 
+        <div className="flex items-center justify-between gap-4">
+          <span className="text-sm text-on-surface">启动时提示新版本</span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={promptSwitchOn}
+            onClick={() => void updater.setAutoCheck(!promptSwitchOn)}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors ${
+              promptSwitchOn ? "bg-primary" : "bg-surface-container-highest"
+            }`}
+          >
+            <span
+              className={`inline-block h-4 w-4 rounded-full bg-on-primary shadow-sm transition-transform ${
+                promptSwitchOn ? "translate-x-6" : "translate-x-1"
+              }`}
+            />
+          </button>
+        </div>
+
         {/* 新版本展开卡：留白、细线、聚焦核心动作 */}
         {updateAvailable && release && (
           <div className="flex flex-col gap-5 rounded-2xl border border-outline-variant/40 bg-surface-container-low/70 p-6">
@@ -162,8 +184,8 @@ export function AboutPanel({ updater, onNotify }: AboutPanelProps) {
             </div>
 
             {release.body && (
-              <div className="max-h-36 overflow-y-auto whitespace-pre-wrap text-xs leading-relaxed text-on-surface-variant">
-                {release.body}
+              <div className="max-h-56 overflow-y-auto pr-1">
+                <ReleaseNotesView body={release.body} />
               </div>
             )}
 
@@ -335,6 +357,18 @@ export function AboutPanel({ updater, onNotify }: AboutPanelProps) {
 
       {/* 外部链接：极简行，无冗余描述 */}
       <section className="flex flex-col gap-1">
+        <button
+          type="button"
+          onClick={() => void openExternalUrl(COMPANION_LINKS.mihonViennaRepo)}
+          className="group -mx-3 flex cursor-pointer items-center justify-between rounded-xl px-3 py-3 text-left transition-colors hover:bg-surface-container-low"
+        >
+          <span className="text-sm text-on-surface">Mihon Vienna 手机版</span>
+          <span className="flex items-center gap-1.5 font-mono text-xs text-on-surface-variant transition-colors group-hover:text-on-surface">
+            Kurashift/mihon-vienna
+            <ArrowUpRight className="h-3.5 w-3.5" />
+          </span>
+        </button>
+
         <button
           type="button"
           onClick={() => void openExternalUrl(repoUrl)}
