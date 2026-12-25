@@ -7,6 +7,8 @@
 
 use std::cmp::Ordering;
 
+use pinyin::ToPinyin;
+
 const TITLE_CLASS_LATIN: u8 = 0;
 const TITLE_CLASS_OTHER: u8 = 1;
 const TITLE_CLASS_DIGIT: u8 = 2;
@@ -167,6 +169,58 @@ fn compare_numeric_runs(first: &str, second: &str) -> Ordering {
     compare_integer_runs(first, second)
 }
 
+/// 比较两个非数字文字段（已在 `sort_runs` 中转小写）：
+/// - 拉丁字母排在前面（group 0）
+/// - 假名/韩文等非汉字字符居中（group 1）
+/// - 汉字按无声调拼音排序，同拼音再按原字符码点决胜（group 2），对齐 Android 中文 Collator(PRIMARY)。
+fn compare_text_runs(a: &str, b: &str) -> Ordering {
+    let mut a_chars = a.chars();
+    let mut b_chars = b.chars();
+    loop {
+        match (a_chars.next(), b_chars.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ca), Some(cb)) => {
+                if ca == cb {
+                    continue;
+                }
+                let ord = compare_text_char(ca, cb);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn compare_text_char(a: char, b: char) -> Ordering {
+    let ga = text_char_group(a);
+    let gb = text_char_group(b);
+    if ga != gb {
+        return ga.cmp(&gb);
+    }
+    if ga == 2 {
+        let pa = a.to_pinyin().map(|p| p.plain()).unwrap_or("");
+        let pb = b.to_pinyin().map(|p| p.plain()).unwrap_or("");
+        pa.cmp(pb).then_with(|| a.cmp(&b))
+    } else {
+        a.cmp(&b)
+    }
+}
+
+#[inline]
+fn text_char_group(c: char) -> u8 {
+    if is_latin_letter(c) {
+        0
+    } else if c.to_pinyin().is_some() {
+        2
+    } else {
+        1
+    }
+}
+
 /// 大小写不敏感的自然标题比较（1:1 对齐手机端 `compareToCaseInsensitiveNaturalOrder`）。
 pub fn compare_title_natural(a: &str, b: &str) -> Ordering {
     let class_cmp = leading_title_class(a).cmp(&leading_title_class(b));
@@ -192,7 +246,7 @@ pub fn compare_title_natural(a: &str, b: &str) -> Ordering {
         let cmp = if ra.is_digit {
             compare_numeric_runs(&ra.text, &rb.text)
         } else {
-            ra.text.cmp(&rb.text)
+            compare_text_runs(&ra.text, &rb.text)
         };
         if cmp != Ordering::Equal {
             return cmp;
@@ -1010,6 +1064,17 @@ mod tests {
     }
 
     #[test]
+    fn chinese_titles_sort_by_pinyin_after_latin_and_before_digits() {
+        // Unicode 码点上：中(4E2D) < 白(767D) < 阿(963F)；按拼音应为 阿(a) < 白(bai) < 中(zhong)
+        let mut items = vec!["999 作品", "中篇合集", "阿猫", "白狐", "Beta", "Alpha"];
+        items.sort_by(|a, b| compare_title_natural(a, b));
+        assert_eq!(
+            items,
+            vec!["Alpha", "Beta", "阿猫", "白狐", "中篇合集", "999 作品"]
+        );
+    }
+
+    #[test]
     fn chapter_title_sort_rules_match_mobile_regression_cases() {
         // #130：末尾数字不再乘十
         let mut a = vec!["小女孩 14 [无修]", "小女孩 7 [无修]"];
@@ -1089,7 +1154,7 @@ mod tests {
             ]
         );
 
-        // 纯本篇 + 多篇副标题不倒挂
+        // 纯本篇 + 多篇副标题不倒挂（副标题按中文拼音序：婚纱 hun < 体操服 ti）
         let mut illya = vec![
             "笼中的伊莉雅酱 ～体操服～ (魔法少女☆伊莉雅)",
             "笼中的伊莉雅酱 (魔法少女☆伊莉雅)",
@@ -1100,8 +1165,8 @@ mod tests {
             illya,
             vec![
                 "笼中的伊莉雅酱 (魔法少女☆伊莉雅)",
-                "笼中的伊莉雅酱 ～体操服～ (魔法少女☆伊莉雅)",
                 "笼中的伊莉雅酱 ～婚纱～ (魔法少女☆伊莉雅)",
+                "笼中的伊莉雅酱 ～体操服～ (魔法少女☆伊莉雅)",
             ]
         );
 

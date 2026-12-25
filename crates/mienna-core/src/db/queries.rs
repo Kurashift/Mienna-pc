@@ -907,7 +907,7 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
         all_cnt += 1;
         if w.read_status == "finished" {
             finished_cnt += 1;
-        } else {
+        } else if w.chapter_count > 0 {
             remaining_cnt += 1;
             if w.read_status == "in_progress" {
                 in_progress_cnt += 1;
@@ -985,7 +985,7 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
         ReadStatusFilter::All => scoped_all,
         ReadStatusFilter::Remaining => scoped_all
             .into_iter()
-            .filter(|w| w.read_status != "finished")
+            .filter(|w| w.chapter_count > 0 && w.read_status != "finished")
             .collect(),
         ReadStatusFilter::InProgress => scoped_all
             .into_iter()
@@ -1000,7 +1000,7 @@ pub fn list_works(conn: &Connection, query: &WorksQuery) -> CoreResult<WorksList
     let dir = query.sort_dir.unwrap_or_else(|| query.sort.default_direction());
 
     let cmp_title = |a: &WorkSummary, b: &WorkSummary| -> std::cmp::Ordering {
-        let base = crate::sort::compare_title_natural(&a.display_title, &b.display_title)
+        let base = crate::sort::compare_title_natural(&a.original_title, &b.original_title)
             .then_with(|| a.id.cmp(&b.id));
         match dir {
             SortDirection::Asc => base,
@@ -5453,6 +5453,93 @@ mod tests {
             .map(|w| w.display_title.as_str())
             .collect();
         assert_eq!(imported_titles, vec!["Ouma Tokiichi", "Oouso", "123 Author"]);
+    }
+
+    #[test]
+    fn list_works_sorts_by_original_title_pinyin_and_excludes_empty_from_remaining() {
+        let tmp = tempdir().unwrap();
+        let db = Database::open(tmp.path().join("mienna.db")).unwrap();
+        let conn = db.get_conn().unwrap();
+        let now = now_unix_ms();
+
+        conn.execute(
+            "INSERT INTO library_roots (path, name, watch_enabled, created_at, updated_at)
+             VALUES ('D:/Test', 'Test', 1, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        let rid = conn.last_insert_rowid();
+
+        // 故意给原名配上顺序相反的译名，验证排序使用 original_title 而非 translated_title，且中文按拼音排序
+        for (orig, trans, ch_count) in [
+            ("中篇集", Some("AAA 译名"), 2usize),
+            ("阿猫集", Some("ZZZ 译名"), 2usize),
+            ("白狐集", Some("MMM 译名"), 2usize),
+            ("空作品", None, 0usize),
+        ] {
+            conn.execute(
+                "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, translated_title, date_added, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, 0, ?3, ?4, ?5, ?5, ?5)",
+                params![new_sync_uid(), rid, orig, trans, now],
+            )
+            .unwrap();
+            let wid = conn.last_insert_rowid();
+            for i in 0..ch_count {
+                conn.execute(
+                    "INSERT INTO chapters (sync_uid, work_id, rel_path, source_type, original_title, page_count, read_page, is_read, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'zip', ?4, 20, 0, 0, ?5, ?5)",
+                    params![
+                        new_sync_uid(),
+                        wid,
+                        format!("{orig}/ep{i}.cbz"),
+                        format!("ep{i}"),
+                        now
+                    ],
+                )
+                .unwrap();
+            }
+        }
+
+        // 0 篇空作品被排除，剩余与全部计数同源
+        let all = list_works(&conn, &WorksQuery::default()).unwrap();
+        assert_eq!(all.counts.all, 3);
+        assert_eq!(all.counts.remaining, 3);
+
+        let rem_desc = list_works(
+            &conn,
+            &WorksQuery {
+                status: ReadStatusFilter::Remaining,
+                sort: WorkSort::Chapters,
+                sort_dir: Some(SortDirection::Desc),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rem_origs: Vec<&str> = rem_desc
+            .items
+            .iter()
+            .map(|w| w.original_title.as_str())
+            .collect();
+        // 篇数倒序下，同篇数按拼音反转：中(zhong) -> 白(bai) -> 阿(a)，且不含「空作品」
+        assert_eq!(rem_origs, vec!["中篇集", "白狐集", "阿猫集"]);
+
+        // 标题正序：按原名拼音正排，不受 translated_title 影响
+        let title_asc = list_works(
+            &conn,
+            &WorksQuery {
+                status: ReadStatusFilter::Remaining,
+                sort: WorkSort::Title,
+                sort_dir: Some(SortDirection::Asc),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let asc_origs: Vec<&str> = title_asc
+            .items
+            .iter()
+            .map(|w| w.original_title.as_str())
+            .collect();
+        assert_eq!(asc_origs, vec!["阿猫集", "白狐集", "中篇集"]);
     }
 
     #[test]
