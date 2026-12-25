@@ -145,7 +145,7 @@ BEGIN
       VALUE "FileVersion", "{pkg_version}"
       VALUE "InternalName", "mienna-setup"
       VALUE "LegalCopyright", "Copyright (C) 2026 Kurashift"
-      VALUE "OriginalFilename", "Mienna_{pkg_version}_x64-setup.exe"
+      VALUE "OriginalFilename", "Mienna-{pkg_version}-windows-x64-setup.exe"
       VALUE "ProductName", "Mienna"
       VALUE "ProductVersion", "{pkg_version}"
     END

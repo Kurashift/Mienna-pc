@@ -96,7 +96,7 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content -Raw "package.json" | ConvertFrom-Json).version
-          $assetName = "Mienna_${version}_x64-setup.exe"
+          $assetName = "Mienna-${version}-windows-x64-setup.exe"
           New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
           $dest = Join-Path "dist-windows" $assetName
           Copy-Item "target\release\mienna-setup.exe" -Destination $dest
