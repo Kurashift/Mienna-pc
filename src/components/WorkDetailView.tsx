@@ -63,6 +63,8 @@ import {
   resetWorkChapterOrder,
   resetWorkCover,
   restoreChaptersSnapshot,
+  restoreFolderCover,
+  restoreWorkCover,
   revealInExplorer,
   setChapterGoodDoujin,
   setFolderCoverFromChapter,
@@ -1022,29 +1024,45 @@ export function WorkDetailView({
         gid < 0 ? folderByIdMap.get(-gid)?.first_chapter_id : gid;
       if (!targetChapterId) return;
       void setWorkCoverFromChapter(workId, targetChapterId)
-        .then(() => {
-          onNotify("已设为作品主封面");
+        .then((res) => {
           void load();
+          if (res.undo_token) {
+            const token = res.undo_token;
+            onShowUndo("已设为作品主封面", async () => {
+              await restoreWorkCover(workId, token);
+              await load();
+            });
+          } else {
+            onNotify("已设为作品主封面");
+          }
         })
         .catch((err) =>
           onNotify(err instanceof Error ? err.message : "设置主封面失败"),
         );
     },
-    [workId, folderByIdMap, load, onNotify],
+    [workId, folderByIdMap, load, onNotify, onShowUndo],
   );
 
   const handleSetFolderCoverFromChapter = useCallback(
     (folderId: number, chapterId: number) => {
       void setFolderCoverFromChapter(folderId, chapterId)
-        .then(() => {
-          onNotify("已设为合集封面");
+        .then((res) => {
           void load();
+          if (res.undo_token) {
+            const token = res.undo_token;
+            onShowUndo("已设为合集封面", async () => {
+              await restoreFolderCover(folderId, token);
+              await load();
+            });
+          } else {
+            onNotify("已设为合集封面");
+          }
         })
         .catch((err) =>
           onNotify(err instanceof Error ? err.message : "设置合集封面失败"),
         );
     },
-    [load, onNotify],
+    [load, onNotify, onShowUndo],
   );
 
   const handleDropOnActiveFolderCover = useCallback(
@@ -1489,6 +1507,42 @@ export function WorkDetailView({
       onNotify(err instanceof Error ? err.message : "移动失败");
     }
   };
+
+  const isChapterDragging = Boolean(gestures.reorderState);
+  const [inlineCoverVisible, setInlineCoverVisible] = useState(true);
+  useEffect(() => {
+    if (!isChapterDragging || !detail) {
+      setInlineCoverVisible(true);
+      return;
+    }
+    const checkVisible = () => {
+      const selector = activeFolder
+        ? `[data-inline-cover-drop-folder="${activeFolder.id}"]`
+        : `[data-detail-cover-anchor="${detail.work.id}"]`;
+      const el = document.querySelector<HTMLElement>(selector);
+      if (!el) {
+        setInlineCoverVisible(false);
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      const topBoundary =
+        outerScrollRef.current?.getBoundingClientRect().top ?? 0;
+      const minVisible = Math.min(36, r.height * 0.35);
+      setInlineCoverVisible(
+        r.height > 0 &&
+          r.bottom > topBoundary + minVisible &&
+          r.top < window.innerHeight - minVisible,
+      );
+    };
+    checkVisible();
+    const outer = outerScrollRef.current;
+    outer?.addEventListener("scroll", checkVisible, { passive: true });
+    window.addEventListener("resize", checkVisible);
+    return () => {
+      outer?.removeEventListener("scroll", checkVisible);
+      window.removeEventListener("resize", checkVisible);
+    };
+  }, [isChapterDragging, activeFolder, detail]);
 
   if (loading && !detail) {
     return (
@@ -2768,13 +2822,13 @@ export function WorkDetailView({
     );
   };
 
-  const isChapterDragging = Boolean(gestures.reorderState);
   const isChapterHoveringWorkCover = Boolean(
     gestures.reorderState?.hoveringWorkCover,
   );
   const isChapterHoveringFolderCover = Boolean(
     gestures.reorderState?.hoveringFolderCover,
   );
+  const showFloatingCoverDock = isChapterDragging && !inlineCoverVisible;
   const isWorkCoverHover =
     (coverHoverTarget?.kind === "work" && coverHoverTarget.id === work.id) ||
     isChapterHoveringWorkCover;
@@ -3177,6 +3231,51 @@ export function WorkDetailView({
         </div>
       </header>
 
+      {/* 窄屏滚动导致主封面/合集封面离屏时，顶栏下方按需浮出迷你封面磁吸槽（与手机端对齐） */}
+      {showFloatingCoverDock && (
+        <div className="pointer-events-none fixed inset-x-0 top-14 z-40 flex justify-center px-4">
+          <div
+            {...(activeFolder
+              ? { "data-cover-drop-folder-panel": activeFolder.id }
+              : { "data-cover-drop-work": work.id })}
+            className={`pointer-events-auto flex items-center gap-2.5 rounded-2xl border px-3 py-1.5 shadow-xl backdrop-blur-md transition-all duration-150 ${
+              (activeFolder ? isChapterHoveringFolderCover : isChapterHoveringWorkCover)
+                ? "scale-105 border-primary bg-primary-container/96 text-on-primary-container ring-2 ring-primary"
+                : "border-outline-variant/60 bg-surface-container-high/96 text-on-surface"
+            }`}
+          >
+            <div className="aspect-[2/3] w-7 shrink-0 overflow-hidden rounded bg-surface-container-highest">
+              <CoverImage
+                src={
+                  activeFolder
+                    ? folderCoverUrl(activeFolder.id, activeFolder.cover_version)
+                    : workCoverUrl(work.id, work.cover_version)
+                }
+                alt=""
+                eager
+                className="h-full w-full"
+              />
+            </div>
+            <ImageIcon
+              className={`h-4 w-4 shrink-0 ${
+                (activeFolder ? isChapterHoveringFolderCover : isChapterHoveringWorkCover)
+                  ? "text-primary"
+                  : "text-on-surface-variant"
+              }`}
+            />
+            <span className="text-xs font-medium whitespace-nowrap">
+              {activeFolder
+                ? isChapterHoveringFolderCover
+                  ? "松手设为合集封面"
+                  : "设为合集封面"
+                : isChapterHoveringWorkCover
+                  ? "松手设为作品主封面"
+                  : "设为作品主封面"}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* 主体区：宽屏 ≥1024px 左信息栏 + 右独立滚动篇目画廊；窄屏自然纵向堆叠 */}
       <div
         ref={outerScrollRef}
@@ -3470,6 +3569,7 @@ export function WorkDetailView({
                 <div
                   data-cover-drop-folder={activeFolder.id}
                   data-cover-drop-folder-panel={activeFolder.id}
+                  data-inline-cover-drop-folder={activeFolder.id}
                   onDragOver={(e) => {
                     e.preventDefault();
                     setCoverHoverTarget({ kind: "folder", id: activeFolder.id });

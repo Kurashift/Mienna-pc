@@ -1,4 +1,10 @@
-use std::sync::Arc;
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+};
 
 use axum::{
     body::Bytes,
@@ -20,6 +26,71 @@ use crate::{
     now_unix_ms,
     server::AppState,
 };
+
+const MAX_COVER_UNDO_ENTRIES: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoverUndoTarget {
+    Work(i64),
+    Folder(i64),
+}
+
+#[derive(Debug, Clone)]
+pub struct CoverUndoSnapshot {
+    pub target: CoverUndoTarget,
+    pub custom_cover_hash: Option<String>,
+    pub custom_cover_path: Option<String>,
+    pub cover_source_chapter_rel: Option<String>,
+    pub cover_source_page_index: Option<i64>,
+    pub local_cover_bytes: Option<Vec<u8>>,
+    pub prev_custom_cover_updated_at: i64,
+}
+
+/// 进程内封面替换撤销快照池（FIFO 上限 20 条），支撑「拖卡片换封面」一键无损撤销。
+pub struct CoverUndoStore {
+    seq: AtomicU64,
+    entries: Mutex<VecDeque<(String, CoverUndoSnapshot)>>,
+}
+
+impl Default for CoverUndoStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CoverUndoStore {
+    pub fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(1),
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn insert(&self, snapshot: CoverUndoSnapshot) -> String {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        let token = format!("cu-{}-{id}", now_unix_ms());
+        if let Ok(mut guard) = self.entries.lock() {
+            while guard.len() >= MAX_COVER_UNDO_ENTRIES {
+                guard.pop_front();
+            }
+            guard.push_back((token.clone(), snapshot));
+        }
+        token
+    }
+
+    pub fn take(&self, token: &str, expected: CoverUndoTarget) -> Option<CoverUndoSnapshot> {
+        let mut guard = self.entries.lock().ok()?;
+        let pos = guard
+            .iter()
+            .position(|(t, snap)| t == token && snap.target == expected)?;
+        guard.remove(pos).map(|(_, snap)| snap)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RestoreCoverRequest {
+    pub undo_token: String,
+}
 
 #[derive(Debug, Serialize)]
 pub struct PageItemResponse {
@@ -838,7 +909,7 @@ pub async fn set_work_cover_from_chapter_handler(
     let st = Arc::clone(&state);
     let chapter_id = req.chapter_id;
     let result = tokio::task::spawn_blocking(move || {
-        let (loc, ch_info, work_dir) = {
+        let (loc, ch_info, work_dir, prev_snapshot) = {
             let conn = st.db.get_conn()?;
             let loc = queries::get_chapter_disk_location(&conn, chapter_id)?;
             if loc.work_id != work_id {
@@ -848,7 +919,34 @@ pub async fn set_work_cover_from_chapter_handler(
             }
             let ch_info = queries::get_chapter_cover_info(&conn, chapter_id)?;
             let work_dir = queries::get_work_cover_dir(&conn, work_id)?;
-            (loc, ch_info, work_dir)
+            let prev_row: (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+                i64,
+            ) = conn.query_row(
+                "SELECT custom_cover_hash, custom_cover_path, cover_source_chapter_rel,
+                        cover_source_page_index, COALESCE(custom_cover_updated_at, 0)
+                 FROM works WHERE id = ?1 AND deleted_at IS NULL",
+                [work_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            let prev_local_bytes = work_dir
+                .as_ref()
+                .and_then(|dir| local_cover::find_work_local_cover(dir))
+                .and_then(|(p, _)| std::fs::read(p).ok())
+                .filter(|b| !b.is_empty());
+            let prev_snapshot = CoverUndoSnapshot {
+                target: CoverUndoTarget::Work(work_id),
+                custom_cover_hash: prev_row.0,
+                custom_cover_path: prev_row.1,
+                cover_source_chapter_rel: prev_row.2,
+                cover_source_page_index: prev_row.3,
+                local_cover_bytes: prev_local_bytes,
+                prev_custom_cover_updated_at: prev_row.4,
+            };
+            (loc, ch_info, work_dir, prev_snapshot)
         };
 
         // 沿用篇目 5 级封面解析优先级（自定义哈希 / 页指针 / 历史自定义 / 默认首图）
@@ -893,7 +991,7 @@ pub async fn set_work_cover_from_chapter_handler(
             None => None,
         };
 
-        let now = now_unix_ms();
+        let now = now_unix_ms().max(prev_snapshot.prev_custom_cover_updated_at + 1);
         let conn = st.db.get_conn()?;
         let affected = if let Some((ref cover_path, cover_mtime)) = local_written {
             conn.execute(
@@ -933,6 +1031,7 @@ pub async fn set_work_cover_from_chapter_handler(
         if affected == 0 {
             return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
         }
+        let undo_token = st.cover_undo.insert(prev_snapshot);
         st.sync.mark_dirty();
         Ok::<_, CoreError>(serde_json::json!({
             "target": "work",
@@ -940,6 +1039,89 @@ pub async fn set_work_cover_from_chapter_handler(
             "chapter_id": chapter_id,
             "cover_hash": hash,
             "local_cover_written": local_written.is_some(),
+            "undo_token": undo_token,
+            "updated_at": now
+        }))
+    })
+    .await??;
+    Ok(Json(result))
+}
+
+/// 撤销刚执行的作品主封面替换：精准恢复换之前的自定义封面或还原回默认封面，并单调推进 LWW 时间戳。
+pub async fn restore_work_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    Json(req): Json<RestoreCoverRequest>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let undo_token = req.undo_token;
+    let result = tokio::task::spawn_blocking(move || {
+        let snapshot = st
+            .cover_undo
+            .take(&undo_token, CoverUndoTarget::Work(work_id))
+            .ok_or_else(|| CoreError::NotFound("封面撤销快照已过期或不存在".to_string()))?;
+
+        let (work_dir, current_updated_at) = {
+            let conn = st.db.get_conn()?;
+            let dir = queries::get_work_cover_dir(&conn, work_id)?;
+            let cur_ts: i64 = conn.query_row(
+                "SELECT COALESCE(custom_cover_updated_at, 0) FROM works WHERE id = ?1 AND deleted_at IS NULL",
+                [work_id],
+                |r| r.get(0),
+            )?;
+            (dir, cur_ts)
+        };
+
+        let restored_local = match (&work_dir, &snapshot.local_cover_bytes) {
+            (Some(dir), Some(bytes)) => {
+                let (p, mtime) = local_cover::write_work_local_cover(dir, bytes)?;
+                Some((p.display().to_string(), mtime))
+            }
+            (Some(dir), None) => {
+                let _ = local_cover::remove_work_local_cover(dir);
+                None
+            }
+            (None, _) => None,
+        };
+
+        let now = now_unix_ms()
+            .max(current_updated_at + 1)
+            .max(snapshot.prev_custom_cover_updated_at + 1);
+        let conn = st.db.get_conn()?;
+        let (local_path, local_mtime) = match restored_local {
+            Some((p, m)) => (Some(p), m),
+            None => (None, 0i64),
+        };
+        let affected = conn.execute(
+            "UPDATE works
+             SET custom_cover_hash = ?1,
+                 custom_cover_path = ?2,
+                 cover_source_chapter_rel = ?3,
+                 cover_source_page_index = ?4,
+                 local_cover_path = ?5,
+                 local_cover_mtime = ?6,
+                 custom_cover_updated_at = ?7,
+                 updated_at = ?7
+             WHERE id = ?8 AND deleted_at IS NULL",
+            rusqlite::params![
+                snapshot.custom_cover_hash,
+                snapshot.custom_cover_path,
+                snapshot.cover_source_chapter_rel,
+                snapshot.cover_source_page_index,
+                local_path,
+                local_mtime,
+                now,
+                work_id,
+            ],
+        )?;
+        if affected == 0 {
+            return Err(CoreError::NotFound(format!("未找到作品 id={work_id}")));
+        }
+        st.sync.mark_dirty();
+        Ok::<_, CoreError>(serde_json::json!({
+            "target": "work",
+            "work_id": work_id,
+            "restored": true,
             "updated_at": now
         }))
     })
@@ -1418,7 +1600,7 @@ pub async fn set_folder_cover_from_chapter_handler(
     let st = Arc::clone(&state);
     let chapter_id = req.chapter_id;
     let result = tokio::task::spawn_blocking(move || {
-        let (loc, ch_info, folder_dir) = {
+        let (loc, ch_info, folder_dir, prev_snapshot) = {
             let conn = st.db.get_conn()?;
             let ch_item = queries::get_chapter_item(&conn, chapter_id)?;
             if ch_item.folder_id != Some(folder_id) {
@@ -1429,7 +1611,34 @@ pub async fn set_folder_cover_from_chapter_handler(
             let loc = queries::get_chapter_disk_location(&conn, chapter_id)?;
             let ch_info = queries::get_chapter_cover_info(&conn, chapter_id)?;
             let folder_dir = queries::get_folder_cover_dir(&conn, folder_id)?;
-            (loc, ch_info, folder_dir)
+            let prev_row: (
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                Option<i64>,
+                i64,
+            ) = conn.query_row(
+                "SELECT custom_cover_hash, custom_cover_path, cover_source_chapter_rel,
+                        cover_source_page_index, COALESCE(custom_cover_updated_at, 0)
+                 FROM chapter_folders WHERE id = ?1 AND deleted_at IS NULL",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            let prev_local_bytes = folder_dir
+                .as_ref()
+                .and_then(|dir| local_cover::find_work_local_cover(dir))
+                .and_then(|(p, _)| std::fs::read(p).ok())
+                .filter(|b| !b.is_empty());
+            let prev_snapshot = CoverUndoSnapshot {
+                target: CoverUndoTarget::Folder(folder_id),
+                custom_cover_hash: prev_row.0,
+                custom_cover_path: prev_row.1,
+                cover_source_chapter_rel: prev_row.2,
+                cover_source_page_index: prev_row.3,
+                local_cover_bytes: prev_local_bytes,
+                prev_custom_cover_updated_at: prev_row.4,
+            };
+            (loc, ch_info, folder_dir, prev_snapshot)
         };
 
         let webp = load_chapter_cover_webp(&st, chapter_id)?;
@@ -1470,9 +1679,9 @@ pub async fn set_folder_cover_from_chapter_handler(
             None => None,
         };
 
-        let now = now_unix_ms();
+        let now = now_unix_ms().max(prev_snapshot.prev_custom_cover_updated_at + 1);
         let conn = st.db.get_conn()?;
-        if let Some((ref cover_path, cover_mtime)) = local_written {
+        let affected = if let Some((ref cover_path, cover_mtime)) = local_written {
             conn.execute(
                 "UPDATE chapter_folders
                  SET custom_cover_hash = ?1,
@@ -1493,7 +1702,7 @@ pub async fn set_folder_cover_from_chapter_handler(
                     now,
                     folder_id
                 ],
-            )?;
+            )?
         } else {
             conn.execute(
                 "UPDATE chapter_folders
@@ -1505,8 +1714,12 @@ pub async fn set_folder_cover_from_chapter_handler(
                      updated_at = ?4
                  WHERE id = ?5 AND deleted_at IS NULL",
                 rusqlite::params![&hash, source_rel, source_page, now, folder_id],
-            )?;
+            )?
+        };
+        if affected == 0 {
+            return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}")));
         }
+        let undo_token = st.cover_undo.insert(prev_snapshot);
         st.sync.mark_dirty();
         Ok::<_, CoreError>(serde_json::json!({
             "target": "folder",
@@ -1514,6 +1727,89 @@ pub async fn set_folder_cover_from_chapter_handler(
             "chapter_id": chapter_id,
             "cover_hash": hash,
             "local_cover_written": local_written.is_some(),
+            "undo_token": undo_token,
+            "updated_at": now
+        }))
+    })
+    .await??;
+    Ok(Json(result))
+}
+
+/// 撤销刚执行的合集封面替换：精准恢复换之前的自定义封面或还原默认封面，并单调推进 LWW 时间戳。
+pub async fn restore_folder_cover_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    Json(req): Json<RestoreCoverRequest>,
+) -> CoreResult<Json<serde_json::Value>> {
+    let st = Arc::clone(&state);
+    let undo_token = req.undo_token;
+    let result = tokio::task::spawn_blocking(move || {
+        let snapshot = st
+            .cover_undo
+            .take(&undo_token, CoverUndoTarget::Folder(folder_id))
+            .ok_or_else(|| CoreError::NotFound("合集封面撤销快照已过期或不存在".to_string()))?;
+
+        let (folder_dir, current_updated_at) = {
+            let conn = st.db.get_conn()?;
+            let dir = queries::get_folder_cover_dir(&conn, folder_id)?;
+            let cur_ts: i64 = conn.query_row(
+                "SELECT COALESCE(custom_cover_updated_at, 0) FROM chapter_folders WHERE id = ?1 AND deleted_at IS NULL",
+                [folder_id],
+                |r| r.get(0),
+            )?;
+            (dir, cur_ts)
+        };
+
+        let restored_local = match (&folder_dir, &snapshot.local_cover_bytes) {
+            (Some(dir), Some(bytes)) => {
+                let (p, mtime) = local_cover::write_work_local_cover(dir, bytes)?;
+                Some((p.display().to_string(), mtime))
+            }
+            (Some(dir), None) => {
+                let _ = local_cover::remove_work_local_cover(dir);
+                None
+            }
+            (None, _) => None,
+        };
+
+        let now = now_unix_ms()
+            .max(current_updated_at + 1)
+            .max(snapshot.prev_custom_cover_updated_at + 1);
+        let conn = st.db.get_conn()?;
+        let (local_path, local_mtime) = match restored_local {
+            Some((p, m)) => (Some(p), m),
+            None => (None, 0i64),
+        };
+        let affected = conn.execute(
+            "UPDATE chapter_folders
+             SET custom_cover_hash = ?1,
+                 custom_cover_path = ?2,
+                 cover_source_chapter_rel = ?3,
+                 cover_source_page_index = ?4,
+                 local_cover_path = ?5,
+                 local_cover_mtime = ?6,
+                 custom_cover_updated_at = ?7,
+                 updated_at = ?7
+             WHERE id = ?8 AND deleted_at IS NULL",
+            rusqlite::params![
+                snapshot.custom_cover_hash,
+                snapshot.custom_cover_path,
+                snapshot.cover_source_chapter_rel,
+                snapshot.cover_source_page_index,
+                local_path,
+                local_mtime,
+                now,
+                folder_id,
+            ],
+        )?;
+        if affected == 0 {
+            return Err(CoreError::NotFound(format!("未找到文件夹 id={folder_id}")));
+        }
+        st.sync.mark_dirty();
+        Ok::<_, CoreError>(serde_json::json!({
+            "target": "folder",
+            "folder_id": folder_id,
+            "restored": true,
             "updated_at": now
         }))
     })

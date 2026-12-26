@@ -52,6 +52,7 @@ pub struct AppState {
     pub lan: Arc<LanRuntime>,
     pub sync: Arc<SyncScheduler>,
     pub updater: Arc<UpdaterRuntime>,
+    pub cover_undo: reader::CoverUndoStore,
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +179,10 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
             "/works/{id}/cover/from-chapter",
             post(reader::set_work_cover_from_chapter_handler),
         )
+        .route(
+            "/works/{id}/cover/restore",
+            post(reader::restore_work_cover_handler),
+        )
         .route("/works/{id}/cover", delete(reader::reset_work_cover_handler))
         .route(
             "/works/{id}/read-state",
@@ -213,6 +218,10 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
         .route(
             "/folders/{id}/cover/from-chapter",
             post(reader::set_folder_cover_from_chapter_handler),
+        )
+        .route(
+            "/folders/{id}/cover/restore",
+            post(reader::restore_folder_cover_handler),
         )
         .route(
             "/folders/{id}/cover",
@@ -586,6 +595,7 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
         lan: lan_runtime,
         sync: sync_scheduler,
         updater: updater_runtime,
+        cover_undo: reader::CoverUndoStore::new(),
     });
     let app = build_router(Arc::clone(&state));
 
@@ -672,6 +682,7 @@ mod tests {
             lan: Arc::new(LanRuntime::new(lan_settings)),
             sync: sync_scheduler,
             updater: Arc::new(UpdaterRuntime::new(dir.join("updates"), updater_prefs)),
+            cover_undo: reader::CoverUndoStore::new(),
         })
     }
 
@@ -680,6 +691,18 @@ mod tests {
         let mut cursor = std::io::Cursor::new(Vec::new());
         img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
         cursor.into_inner()
+    }
+
+    fn make_cbz(path: &std::path::Path, pages: &[(&str, [u8; 3])]) {
+        let file = std::fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for (entry_name, rgb) in pages {
+            zip.start_file(*entry_name, opts).unwrap();
+            zip.write_all(&make_png(400, 600, *rgb)).unwrap();
+        }
+        zip.finish().unwrap();
     }
 
     #[tokio::test]
@@ -1400,5 +1423,308 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn cover_undo_work_restores_default_and_previous_custom_cover() {
+        let dir = tempdir().unwrap();
+        let lib = dir.path().join("library");
+        let work_dir = lib.join("AuthorUndo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        make_cbz(&work_dir.join("ch01.cbz"), &[("01.png", [210, 40, 40])]);
+        make_cbz(&work_dir.join("ch02.cbz"), &[("01.png", [40, 180, 70])]);
+
+        let state = make_test_state(dir.path());
+        let app = build_router(Arc::clone(&state));
+        let root_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/roots")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "path": lib.display().to_string(),
+                            "name": "undo",
+                            "watch_enabled": false,
+                            "scan_immediately": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(root_resp.status(), axum::http::StatusCode::OK);
+
+        let works_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/v1/works").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let works_json: serde_json::Value =
+            serde_json::from_slice(&works_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let work_id = works_json["items"][0]["id"].as_i64().unwrap();
+
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/works/{work_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail_json: serde_json::Value =
+            serde_json::from_slice(&detail_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let chapters = detail_json["chapters"].as_array().unwrap();
+        let ch1_id = chapters
+            .iter()
+            .find(|c| c["rel_path"].as_str().unwrap().ends_with("ch01.cbz"))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let ch2_id = chapters
+            .iter()
+            .find(|c| c["rel_path"].as_str().unwrap().ends_with("ch02.cbz"))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        // 1) 从默认封面替换成 ch02 后撤销，应清除 cover.jpg 并恢复 custom_cover_hash=NULL，同时推进 LWW 时间戳
+        let set_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_id}/cover/from-chapter"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"chapter_id":{ch2_id}}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_resp.status(), axum::http::StatusCode::OK);
+        let set_json: serde_json::Value =
+            serde_json::from_slice(&set_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let token_default = set_json["undo_token"].as_str().unwrap().to_string();
+        let ts_after_set = set_json["updated_at"].as_i64().unwrap();
+        assert!(work_dir.join("cover.jpg").exists());
+
+        let undo_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_id}/cover/restore"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "undo_token": token_default }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undo_resp.status(), axum::http::StatusCode::OK);
+        let undo_json: serde_json::Value =
+            serde_json::from_slice(&undo_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(undo_json["updated_at"].as_i64().unwrap() > ts_after_set);
+        assert!(!work_dir.join("cover.jpg").exists());
+        {
+            let conn = state.db.get_conn().unwrap();
+            let db_hash: Option<String> = conn
+                .query_row(
+                    "SELECT custom_cover_hash FROM works WHERE id = ?1",
+                    [work_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(db_hash.is_none());
+        }
+
+        // 2) 先设 ch01 再改设 ch02，撤销第二次后应精确回到 ch01 的封面与哈希
+        let set1_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_id}/cover/from-chapter"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"chapter_id":{ch1_id}}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let set1_json: serde_json::Value =
+            serde_json::from_slice(&set1_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let hash1 = set1_json["cover_hash"].as_str().unwrap().to_string();
+        let bytes1 = std::fs::read(work_dir.join("cover.jpg")).unwrap();
+
+        let set2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_id}/cover/from-chapter"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"chapter_id":{ch2_id}}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let set2_json: serde_json::Value =
+            serde_json::from_slice(&set2_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let token2 = set2_json["undo_token"].as_str().unwrap().to_string();
+
+        let undo2_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/works/{work_id}/cover/restore"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "undo_token": token2 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undo2_resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(std::fs::read(work_dir.join("cover.jpg")).unwrap(), bytes1);
+        {
+            let conn = state.db.get_conn().unwrap();
+            let (db_hash, db_rel): (Option<String>, Option<String>) = conn
+                .query_row(
+                    "SELECT custom_cover_hash, cover_source_chapter_rel FROM works WHERE id = ?1",
+                    [work_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(db_hash.as_deref(), Some(hash1.as_str()));
+            assert!(db_rel.as_deref().unwrap().ends_with("ch01.cbz"));
+        }
+    }
+
+    #[tokio::test]
+    async fn cover_undo_folder_restores_default_and_previous_custom_cover() {
+        let dir = tempdir().unwrap();
+        let lib = dir.path().join("library");
+        let folder_dir = lib.join("AuthorFolderUndo").join("SeriesA");
+        std::fs::create_dir_all(&folder_dir).unwrap();
+        make_cbz(&folder_dir.join("ep01.cbz"), &[("01.png", [220, 120, 30])]);
+        make_cbz(&folder_dir.join("ep02.cbz"), &[("01.png", [30, 120, 220])]);
+
+        let state = make_test_state(dir.path());
+        let app = build_router(Arc::clone(&state));
+        let root_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/roots")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "path": lib.display().to_string(),
+                            "name": "f-undo",
+                            "watch_enabled": false,
+                            "scan_immediately": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(root_resp.status(), axum::http::StatusCode::OK);
+
+        let works_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/v1/works").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let works_json: serde_json::Value =
+            serde_json::from_slice(&works_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let work_id = works_json["items"][0]["id"].as_i64().unwrap();
+
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v1/works/{work_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail_json: serde_json::Value =
+            serde_json::from_slice(&detail_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let folder_id = detail_json["folders"][0]["id"].as_i64().unwrap();
+        let ep2_id = detail_json["chapters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["rel_path"].as_str().unwrap().ends_with("ep02.cbz"))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        let set_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/folders/{folder_id}/cover/from-chapter"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"chapter_id":{ep2_id}}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_resp.status(), axum::http::StatusCode::OK);
+        let set_json: serde_json::Value =
+            serde_json::from_slice(&set_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let token = set_json["undo_token"].as_str().unwrap().to_string();
+        assert!(folder_dir.join("cover.jpg").exists());
+
+        let undo_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/folders/{folder_id}/cover/restore"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "undo_token": token }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(undo_resp.status(), axum::http::StatusCode::OK);
+        assert!(!folder_dir.join("cover.jpg").exists());
+        {
+            let conn = state.db.get_conn().unwrap();
+            let db_hash: Option<String> = conn
+                .query_row(
+                    "SELECT custom_cover_hash FROM chapter_folders WHERE id = ?1",
+                    [folder_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(db_hash.is_none());
+        }
     }
 }

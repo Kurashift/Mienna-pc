@@ -1651,11 +1651,22 @@ export function setWorkCoverFromChapter(
   work_id: number;
   chapter_id: number;
   cover_hash: string;
+  undo_token?: string;
   updated_at: number;
 }> {
   return apiRequest(`/api/v1/works/${workId}/cover/from-chapter`, {
     method: "POST",
     body: JSON.stringify({ chapter_id: chapterId }),
+  });
+}
+
+export function restoreWorkCover(
+  workId: number,
+  undoToken: string,
+): Promise<{ target: string; work_id: number; restored: boolean; updated_at: number }> {
+  return apiRequest(`/api/v1/works/${workId}/cover/restore`, {
+    method: "POST",
+    body: JSON.stringify({ undo_token: undoToken }),
   });
 }
 
@@ -1709,11 +1720,22 @@ export function setFolderCoverFromChapter(
   folder_id: number;
   chapter_id: number;
   cover_hash: string;
+  undo_token?: string;
   updated_at: number;
 }> {
   return apiRequest(`/api/v1/folders/${folderId}/cover/from-chapter`, {
     method: "POST",
     body: JSON.stringify({ chapter_id: chapterId }),
+  });
+}
+
+export function restoreFolderCover(
+  folderId: number,
+  undoToken: string,
+): Promise<{ target: string; folder_id: number; restored: boolean; updated_at: number }> {
+  return apiRequest(`/api/v1/folders/${folderId}/cover/restore`, {
+    method: "POST",
+    body: JSON.stringify({ undo_token: undoToken }),
   });
 }
 

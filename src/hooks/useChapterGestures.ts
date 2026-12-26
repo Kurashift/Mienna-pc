@@ -186,18 +186,23 @@ export function useChapterGestures({
         clientY: number,
       ): boolean => {
         if (!coverDropEnabled) return false;
-        const coverEl = document.querySelector<HTMLElement>(selector);
-        if (!coverEl) return false;
-        const r = coverEl.getBoundingClientRect();
-        if (r.width === 0 || r.height === 0) return false;
-        // 略微放宽 8px 命中缓冲区，让拖到封面边缘也轻松吸附
+        const nodes = document.querySelectorAll<HTMLElement>(selector);
+        // 略微放宽 8px 命中缓冲区，让拖到封面边缘或离屏悬浮槽也轻松吸附
         const pad = 8;
-        return (
-          clientX >= r.left - pad &&
-          clientX <= r.right + pad &&
-          clientY >= r.top - pad &&
-          clientY <= r.bottom + pad
-        );
+        for (const coverEl of nodes) {
+          const r = coverEl.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (r.bottom <= 0 || r.top >= window.innerHeight) continue;
+          if (
+            clientX >= r.left - pad &&
+            clientX <= r.right + pad &&
+            clientY >= r.top - pad &&
+            clientY <= r.bottom + pad
+          ) {
+            return true;
+          }
+        }
+        return false;
       };
 
       const isOverWorkCover = (clientX: number, clientY: number): boolean =>
