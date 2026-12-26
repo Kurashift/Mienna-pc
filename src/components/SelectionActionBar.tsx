@@ -160,8 +160,28 @@ export function SelectionActionBar({
         );
       })}
 
-      {/* 折叠操作菜单（如阅读状态） */}
+      {/* 折叠操作菜单（仅 1 项时直接退化为一键直点按钮，不弹只有一行的废菜单） */}
       {menus.map((menu) => {
+        if (menu.options.length === 0) return null;
+        if (menu.options.length === 1) {
+          const single = menu.options[0];
+          return (
+            <button
+              key={menu.id}
+              type="button"
+              disabled={busy || menu.disabled || single.disabled}
+              onClick={() => {
+                setOpenMenuId(null);
+                single.onClick();
+              }}
+              title={single.label}
+              className="flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 font-medium text-on-surface transition-colors hover:bg-surface-container-highest disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {single.icon ?? menu.icon}
+              <span>{single.label}</span>
+            </button>
+          );
+        }
         const isOpen = openMenuId === menu.id;
         return (
           <div key={menu.id} className="relative shrink-0">
