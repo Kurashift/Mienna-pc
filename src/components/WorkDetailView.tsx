@@ -23,7 +23,9 @@ import {
   Flag,
   Folder,
   FolderInput,
+  FolderMinus,
   FolderOpen,
+  FolderPlus,
   Heart,
   Image as ImageIcon,
   LayoutGrid,
@@ -339,6 +341,9 @@ export function WorkDetailView({
     initialScopeFromMark(initialMarkFilter),
   );
   const [readFilter, setReadFilter] = useState<ChapterReadFilter>("all");
+  const [searchBarOpen, setSearchBarOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [activeFolderRelPath, setActiveFolderRelPath] = useState<string | null>(
     null,
@@ -346,6 +351,10 @@ export function WorkDetailView({
 
   // 各种弹窗与右键菜单
   const [moreMenuPos, setMoreMenuPos] = useState<{
+    x: number;
+    y: number;
+  } | null>(null);
+  const [batchMenu, setBatchMenu] = useState<{
     x: number;
     y: number;
   } | null>(null);
@@ -360,20 +369,26 @@ export function WorkDetailView({
     folder: ChapterFolderItem;
     chapters: ChapterItem[];
   } | null>(null);
+  const [folderPickerAction, setFolderPickerAction] = useState<{
+    title: string;
+    chapterIds: number[];
+    excludeFolderIds: number[];
+    fromActiveFolder: boolean;
+  } | null>(null);
   const [promptAction, setPromptAction] = useState<
     | { kind: "rename_work"; initial: string }
     | { kind: "translate_chapter"; chapter: ChapterItem }
     | { kind: "translate_folder"; folder: ChapterFolderItem }
-      | {
-          kind: "create_folder";
-          chapterIds: number[];
-          draggedIds: number[];
-          targetChapterId: number;
-          standbyOrder: number[];
-          initial: string;
-          targetCustomOrder?: number;
-        }
-      | null
+    | {
+        kind: "create_folder";
+        chapterIds: number[];
+        draggedIds: number[];
+        targetChapterId: number | null;
+        standbyOrder: number[] | null;
+        initial: string;
+        targetCustomOrder?: number;
+      }
+    | null
   >(null);
 
   // 移出/移入/确认新建合集异步 I/O 期间的乐观隐藏 ID（不含弹窗待命态，待命态保留原地虚线槽不重排）
@@ -784,8 +799,10 @@ export function WorkDetailView({
     suspended ||
       prefsOpen ||
       moreMenuPos ||
+      batchMenu ||
       chapterMenu ||
       folderMenu ||
+      folderPickerAction ||
       promptAction ||
       confirmTrash ||
       pendingFolderSwipe ||
@@ -795,13 +812,33 @@ export function WorkDetailView({
       listPickerTarget,
   );
 
-  // 详情页统一单手返回与侧键返回：子文件夹 → 作者顶层 → 书架，并支持单手随机开读
+  // 详情页统一单手返回、侧键返回与 Ctrl+F 隐形过滤条：搜索条 → 子文件夹 → 作者顶层 → 书架
   useEffect(() => {
     if (suspended) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isEditableElement(e.target)) return;
       if (hasDetailModalOpen) return;
+
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSearchBarOpen(true);
+        window.requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
+        return;
+      }
+
+      if (e.key === "Escape" && searchBarOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSearchQuery("");
+        setSearchBarOpen(false);
+        return;
+      }
+
+      if (isEditableElement(e.target)) return;
 
       if (e.key === "Escape" || matchesShortcut(e, shortcuts.goBack)) {
         e.preventDefault();
@@ -851,6 +888,7 @@ export function WorkDetailView({
   }, [
     suspended,
     hasDetailModalOpen,
+    searchBarOpen,
     shortcuts,
     activeFolderRelPath,
     onBack,
@@ -858,7 +896,21 @@ export function WorkDetailView({
     workId,
   ]);
 
-  const matchesFilters = useCallback(
+  const normalizedSearchQuery = searchQuery.trim().toLowerCase();
+
+  const matchesSearchText = useCallback(
+    (displayTitle: string, originalTitle: string, translatedTitle?: string | null) => {
+      if (!normalizedSearchQuery) return true;
+      return (
+        displayTitle.toLowerCase().includes(normalizedSearchQuery) ||
+        originalTitle.toLowerCase().includes(normalizedSearchQuery) ||
+        Boolean(translatedTitle?.toLowerCase().includes(normalizedSearchQuery))
+      );
+    },
+    [normalizedSearchQuery],
+  );
+
+  const matchesNonSearchFilters = useCallback(
     (c: ChapterItem) => {
       if (scopeFilter.kind === "good_doujin" && !c.is_good_doujin) return false;
       if (scopeFilter.kind === "flagged" && !c.is_flagged) return false;
@@ -873,6 +925,18 @@ export function WorkDetailView({
       return true;
     },
     [scopeFilter, readFilter],
+  );
+
+  const matchesFilters = useCallback(
+    (c: ChapterItem) => {
+      if (!matchesNonSearchFilters(c)) return false;
+      return matchesSearchText(
+        c.display_title,
+        c.original_title,
+        c.translated_title,
+      );
+    },
+    [matchesNonSearchFilters, matchesSearchText],
   );
 
   // 作者顶层混合条目（直属单篇 + 子文件夹），严格保留后端排好的混排顺序
@@ -905,7 +969,10 @@ export function WorkDetailView({
     for (const f of folders) folderByRel.set(f.rel_path, f);
     const seenFolders = new Set<string>();
     const out: TopEntryItem[] = [];
-    const hasFilter = scopeFilter.kind !== "all" || readFilter !== "all";
+    const hasFilter =
+      scopeFilter.kind !== "all" ||
+      readFilter !== "all" ||
+      normalizedSearchQuery.length > 0;
 
     for (const c of detail.chapters) {
       const fRel = c.folder_rel_path;
@@ -920,7 +987,18 @@ export function WorkDetailView({
         }
         seenFolders.add(fRel);
         const allEps = folderChaptersMap.get(fRel) ?? [];
-        const matchedEps = hasFilter ? allEps.filter(matchesFilters) : allEps;
+        const folderTitleMatched =
+          normalizedSearchQuery.length > 0 &&
+          matchesSearchText(
+            folder.display_title,
+            folder.original_title,
+            folder.translated_title,
+          );
+        const matchedEps = hasFilter
+          ? allEps.filter(
+              folderTitleMatched ? matchesNonSearchFilters : matchesFilters,
+            )
+          : allEps;
         if (!hasFilter || matchedEps.length > 0) {
           out.push({
             kind: "folder",
@@ -935,7 +1013,17 @@ export function WorkDetailView({
       }
     }
     return out;
-  }, [detail, folders, folderChaptersMap, scopeFilter, readFilter, matchesFilters]);
+  }, [
+    detail,
+    folders,
+    folderChaptersMap,
+    scopeFilter,
+    readFilter,
+    normalizedSearchQuery,
+    matchesSearchText,
+    matchesNonSearchFilters,
+    matchesFilters,
+  ]);
 
   const displayedChapters = useMemo(() => {
     if (!detail) return [];
@@ -1563,6 +1651,134 @@ export function WorkDetailView({
     [chapterMap, visibleGestureIds],
   );
 
+  const handlePromptDirectCreateFolder = useCallback(
+    (chapterIds: number[]) => {
+      const uniqueValidIds = Array.from(
+        new Set(chapterIds.filter((id) => id > 0 && chapterMap.has(id))),
+      );
+      const orderedInView = visibleGestureIds.filter(
+        (id) => id > 0 && uniqueValidIds.includes(id),
+      );
+      const finalChapterIds =
+        orderedInView.length >= 2 ? orderedInView : uniqueValidIds;
+      // 严格要求 >= 2 篇才允许新建合集，避免手滑建出单篇合集
+      if (finalChapterIds.length < 2) return;
+      const firstChapter = chapterMap.get(finalChapterIds[0]);
+      const titles = finalChapterIds
+        .map((id) => chapterMap.get(id)?.display_title)
+        .filter((t): t is string => Boolean(t));
+      const initial = suggestFolderName(
+        titles,
+        firstChapter?.display_title ?? "",
+      );
+      setPromptAction({
+        kind: "create_folder",
+        chapterIds: finalChapterIds,
+        draggedIds: [],
+        targetChapterId: null,
+        standbyOrder: null,
+        initial,
+        targetCustomOrder: firstChapter?.custom_order,
+      });
+    },
+    [chapterMap, visibleGestureIds],
+  );
+
+  const handleDissolveFolder = useCallback(
+    (folder: ChapterFolderItem, eps: ChapterItem[]) => {
+      const validIds = eps.map((c) => c.id).filter((id) => id > 0);
+      if (validIds.length === 0) return;
+      if (activeFolder && activeFolder.id === folder.id) {
+        handleEjectChaptersFromActiveFolder(validIds);
+        return;
+      }
+      void ejectChaptersFromFolder(folder.id, validIds)
+        .then((res) => {
+          setDetail(res.detail);
+          marquee.clearSelection();
+          setLandedChapterPulse({
+            ids: new Set(validIds),
+            key: Date.now(),
+          });
+          const msg = `已解散合集「${folder.display_title}」`;
+          if (res.undo_token) {
+            const token = res.undo_token;
+            onShowUndo(msg, async () => {
+              const undone = await undoFolderMove(token);
+              setDetail(undone.detail);
+            });
+          } else {
+            onNotify(msg);
+          }
+        })
+        .catch((err) =>
+          onNotify(err instanceof Error ? err.message : "解散合集失败"),
+        );
+    },
+    [
+      activeFolder,
+      handleEjectChaptersFromActiveFolder,
+      marquee,
+      onNotify,
+      onShowUndo,
+    ],
+  );
+
+  const handleMoveChaptersToPickedFolder = useCallback(
+    (
+      targetFolder: ChapterFolderItem,
+      chapterIds: number[],
+      fromActiveFolder: boolean,
+    ) => {
+      const validIds = Array.from(new Set(chapterIds.filter((id) => id > 0)));
+      if (validIds.length === 0) return;
+      const prevFolderRel = fromActiveFolder ? activeFolder?.rel_path ?? null : null;
+      void absorbChaptersIntoFolder(targetFolder.id, validIds)
+        .then((res) => {
+          setDetail(res.detail);
+          marquee.clearSelection();
+          if (
+            prevFolderRel &&
+            !(res.detail.folders ?? []).some((f) => f.rel_path === prevFolderRel)
+          ) {
+            setActiveFolderRelPath(null);
+            setFolderExitTransition("entering");
+          }
+          setFolderPulse({
+            folderId: targetFolder.id,
+            kind: "swallow",
+            count: res.moved_count,
+            key: Date.now(),
+          });
+          const msg =
+            res.moved_count > 1
+              ? `已移入「${targetFolder.display_title}」（${res.moved_count} 篇）`
+              : `已移入「${targetFolder.display_title}」`;
+          if (res.undo_token) {
+            const token = res.undo_token;
+            const emptiedPrevRel =
+              prevFolderRel &&
+              !(res.detail.folders ?? []).some((f) => f.rel_path === prevFolderRel)
+                ? prevFolderRel
+                : null;
+            onShowUndo(msg, async () => {
+              const undone = await undoFolderMove(token);
+              setDetail(undone.detail);
+              if (emptiedPrevRel) {
+                setActiveFolderRelPath(emptiedPrevRel);
+              }
+            });
+          } else {
+            onNotify(msg);
+          }
+        })
+        .catch((err) =>
+          onNotify(err instanceof Error ? err.message : "移入合集失败"),
+        );
+    },
+    [activeFolder?.rel_path, marquee, onNotify, onShowUndo],
+  );
+
   const folderDragOpsEnabled =
     getLibrarySourceMode() === "local" &&
     Boolean(detail && !detail.work.is_single_chapter);
@@ -1586,6 +1802,9 @@ export function WorkDetailView({
     onDropOnFolderExit: (cids) => {
       consumedGhostCallbackRef.current();
       handleEjectChaptersFromActiveFolder(cids);
+    },
+    onDropOnStackCreate: (cids) => {
+      handlePromptDirectCreateFolder(cids);
     },
     onAbsorbIntoFolder: (cids, targetFolderId) => {
       consumedGhostCallbackRef.current();
@@ -2228,12 +2447,29 @@ export function WorkDetailView({
     work.chapter_sort_mode === "custom" ||
     chapters.some((c) => c.custom_order > 0) ||
     folders.some((f) => f.custom_order > 0);
-  const hasActiveFilter = scopeFilter.kind !== "all" || readFilter !== "all";
+  const hasActiveFilter =
+    scopeFilter.kind !== "all" ||
+    readFilter !== "all" ||
+    normalizedSearchQuery.length > 0;
   const hasCustomPrefs =
     work.chapter_sort_mode !== "alphabet" ||
     work.chapter_sort_dir !== "asc" ||
     work.chapter_display_mode !== "translated_only" ||
-    hasActiveFilter;
+    scopeFilter.kind !== "all" ||
+    readFilter !== "all";
+
+  // 框选展开：区分选中的纯单篇与合集，便于底栏「移动」菜单与多选右键精准按上下文显隐
+  const selectedRawIds = Array.from(marquee.selectedIds);
+  const selectedFolderIds = selectedRawIds
+    .filter((gid) => gid < 0)
+    .map((gid) => -gid);
+  const selectedSingleFolder =
+    !activeFolder &&
+    selectedRawIds.length === 1 &&
+    selectedRawIds[0] < 0
+      ? (folderByIdMap.get(-selectedRawIds[0]) ?? null)
+      : null;
+  const selectionHasFolder = selectedFolderIds.length > 0;
 
   // 框选展开：若在作者顶层选中了子文件夹卡片（负 ID），自动展开为其下属全部篇目 ID
   const selectedExpandedChapterIds = (() => {
@@ -2263,6 +2499,40 @@ export function WorkDetailView({
   const allSelectedGoodDoujin =
     selectedChapterList.length > 0 &&
     selectedChapterList.every((c) => c.is_good_doujin);
+  const hasAnySelectedUnread = selectedChapterList.some((c) => !c.is_read);
+  const hasAnySelectedRead = selectedChapterList.some((c) => c.is_read);
+
+  // 智能裁剪此前/此后未读范围（与手机端 ReadStatusGroup 对称，无变化项自动隐藏）
+  const { prevUnreadChapters, nextUnreadChapters } = (() => {
+    const list = activeFolder
+      ? displayedChapters
+      : detail.chapters.filter((c) => !c.folder_rel_path);
+    const selSet = new Set(selectedExpandedChapterIds);
+    let minIdx = Infinity;
+    let maxIdx = -1;
+    list.forEach((c, i) => {
+      if (selSet.has(c.id)) {
+        if (i < minIdx) minIdx = i;
+        if (i > maxIdx) maxIdx = i;
+      }
+    });
+    const prev =
+      maxIdx > 0 ? list.slice(0, maxIdx).filter((c) => !c.is_read) : [];
+    const next =
+      minIdx < Infinity && minIdx < list.length - 1
+        ? list.slice(minIdx + 1).filter((c) => !c.is_read)
+        : [];
+    return { prevUnreadChapters: prev, nextUnreadChapters: next };
+  })();
+
+  const canCreateFolderFromSelection =
+    folderDragOpsEnabled &&
+    !activeFolder &&
+    !selectionHasFolder &&
+    selectedExpandedChapterIds.length >= 2;
+  const availableAbsorbFolders = folders.filter(
+    (f) => !selectedFolderIds.includes(f.id) && f.id !== activeFolder?.id,
+  );
 
   const renderFolderTitle = (
     folder: ChapterFolderItem,
@@ -2572,6 +2842,17 @@ export function WorkDetailView({
         onSelect: () =>
           setPromptAction({ kind: "translate_chapter", chapter: ch }),
       },
+      ...(activeFolder && folderDragOpsEnabled
+        ? [
+            {
+              type: "item" as const,
+              id: "eject_chapter",
+              label: "移出合集",
+              icon: ArrowLeft,
+              onSelect: () => handleEjectChaptersFromActiveFolder([ch.id]),
+            },
+          ]
+        : []),
       {
         type: "item",
         id: "move",
@@ -2656,6 +2937,18 @@ export function WorkDetailView({
         onSelect: () =>
           setPromptAction({ kind: "translate_folder", folder }),
       },
+      ...(folderDragOpsEnabled
+        ? [
+            {
+              type: "item" as const,
+              id: "dissolve_folder",
+              label: "解散合集",
+              icon: FolderMinus,
+              disabled: epIds.length === 0,
+              onSelect: () => handleDissolveFolder(folder, eps),
+            },
+          ]
+        : []),
       {
         type: "item",
         id: "move_folder",
@@ -2684,6 +2977,213 @@ export function WorkDetailView({
           setConfirmTrash({ kind: "folder", folder, path: folderFullPath }),
       },
     ];
+  };
+
+  // 多选态右键任意已选卡片弹出的上下文批量菜单（鼠标无需跑到底部悬浮条）
+  const buildBatchMenuEntries = (): ContextMenuEntry[] => {
+    const ids = selectedExpandedChapterIds;
+    const entries: ContextMenuEntry[] = [];
+
+    if (canCreateFolderFromSelection) {
+      entries.push({
+        type: "item",
+        id: "batch_create_folder",
+        label: "新建合集…",
+        icon: FolderPlus,
+        onSelect: () => handlePromptDirectCreateFolder(ids),
+      });
+    }
+    if (selectedSingleFolder && folderDragOpsEnabled) {
+      const eps = folderChaptersMap.get(selectedSingleFolder.rel_path) ?? [];
+      entries.push({
+        type: "item",
+        id: "batch_dissolve_folder",
+        label: "解散合集",
+        icon: FolderMinus,
+        disabled: eps.length === 0,
+        onSelect: () => handleDissolveFolder(selectedSingleFolder, eps),
+      });
+      if (availableAbsorbFolders.length > 0) {
+        entries.push({
+          type: "item",
+          id: "batch_merge_folder",
+          label: "合并到其他合集…",
+          icon: FolderInput,
+          onSelect: () =>
+            setFolderPickerAction({
+              title: `将「${selectedSingleFolder.display_title}」合并到…`,
+              chapterIds: ids,
+              excludeFolderIds: [selectedSingleFolder.id],
+              fromActiveFolder: false,
+            }),
+        });
+      }
+    } else if (activeFolder && folderDragOpsEnabled) {
+      entries.push({
+        type: "item",
+        id: "batch_eject_folder",
+        label: "移出至作者目录",
+        icon: ArrowLeft,
+        onSelect: () => handleEjectChaptersFromActiveFolder(ids),
+      });
+      if (availableAbsorbFolders.length > 0) {
+        entries.push({
+          type: "item",
+          id: "batch_move_other_folder",
+          label: "移到其他合集…",
+          icon: FolderInput,
+          onSelect: () =>
+            setFolderPickerAction({
+              title: `将已选 ${ids.length} 篇移到其他合集`,
+              chapterIds: ids,
+              excludeFolderIds: [activeFolder.id],
+              fromActiveFolder: true,
+            }),
+        });
+      }
+    } else if (folderDragOpsEnabled && availableAbsorbFolders.length > 0) {
+      entries.push({
+        type: "item",
+        id: "batch_absorb_folder",
+        label: "移入合集…",
+        icon: FolderInput,
+        onSelect: () =>
+          setFolderPickerAction({
+            title: `将已选 ${ids.length} 篇移入合集`,
+            chapterIds: ids,
+            excludeFolderIds: selectedFolderIds,
+            fromActiveFolder: false,
+          }),
+      });
+    }
+
+    if (entries.length > 0) {
+      entries.push({ type: "divider", id: "bd1" });
+    }
+
+    entries.push(
+      {
+        type: "item",
+        id: "batch_good_doujin",
+        label: allSelectedGoodDoujin ? "移出珍藏" : "标为珍藏",
+        icon: Heart,
+        iconClassName: allSelectedGoodDoujin ? "text-good-doujin" : undefined,
+        onSelect: () => {
+          const snaps = buildGoodDoujinSnapshot(selectedChapterList);
+          const removing = allSelectedGoodDoujin;
+          void batchChapters({
+            chapter_ids: ids,
+            action: "set_good_doujin",
+            active: !removing,
+          })
+            .then(() => {
+              marquee.clearSelection();
+              void load();
+              onShowUndo(
+                removing
+                  ? `已将 ${ids.length} 篇移出珍藏`
+                  : `已将 ${ids.length} 篇加入珍藏`,
+                async () => {
+                  await restoreChaptersSnapshot(snaps);
+                },
+              );
+            })
+            .catch(() => {});
+        },
+      },
+      {
+        type: "item",
+        id: "batch_personal_list",
+        label: "个人清单…",
+        icon: ListPlus,
+        onSelect: () =>
+          setListPickerTarget({
+            kind: "batch_chapters",
+            chapterIds: ids,
+            title: `已选 ${ids.length} 篇`,
+          }),
+      },
+    );
+
+    if (hasAnySelectedUnread) {
+      entries.push({
+        type: "item",
+        id: "batch_mark_read",
+        label: "标为已读",
+        icon: CheckCircle2,
+        onSelect: () => {
+          const snaps = buildReadSnapshot(selectedChapterList);
+          void batchChapters({
+            chapter_ids: ids,
+            action: "set_read_state",
+            is_read: true,
+          })
+            .then(() => {
+              marquee.clearSelection();
+              void load();
+              onShowUndo(`已将 ${ids.length} 篇标为已读`, async () => {
+                await restoreChaptersSnapshot(snaps);
+              });
+            })
+            .catch(() => {});
+        },
+      });
+    }
+    if (hasAnySelectedRead) {
+      entries.push({
+        type: "item",
+        id: "batch_mark_unread",
+        label: "标为未读",
+        icon: Circle,
+        onSelect: () => {
+          const snaps = buildReadSnapshot(selectedChapterList);
+          void batchChapters({
+            chapter_ids: ids,
+            action: "set_read_state",
+            is_read: false,
+          })
+            .then(() => {
+              marquee.clearSelection();
+              void load();
+              onShowUndo(`已将 ${ids.length} 篇标为未读`, async () => {
+                await restoreChaptersSnapshot(snaps);
+              });
+            })
+            .catch(() => {});
+        },
+      });
+    }
+
+    entries.push(
+      { type: "divider", id: "bd2" },
+      {
+        type: "item",
+        id: "batch_move_work",
+        label: selectedSingleFolder ? "移动到其他作者…" : "移动到其他作品…",
+        icon: FolderInput,
+        onSelect: () => {
+          if (selectedSingleFolder) {
+            void openMoveFolderDialog(selectedSingleFolder);
+          } else {
+            void openMoveDialog(ids, `已选 ${ids.length} 篇`);
+          }
+        },
+      },
+      { type: "divider", id: "bd3" },
+      {
+        type: "item",
+        id: "batch_trash",
+        label: "移入回收站…",
+        icon: Trash2,
+        danger: true,
+        onSelect: () =>
+          setConfirmTrash({
+            kind: "batch_chapters",
+            chapterIds: ids,
+          }),
+      },
+    );
+    return entries;
   };
 
   const draggedChapter =
@@ -2754,6 +3254,10 @@ export function WorkDetailView({
         }}
         onContextMenu={(e) => {
           e.preventDefault();
+          if (marquee.selectionMode && marquee.selectedIds.has(ch.id)) {
+            setBatchMenu({ x: e.clientX, y: e.clientY });
+            return;
+          }
           setChapterMenu({
             x: e.clientX,
             y: e.clientY,
@@ -3028,6 +3532,10 @@ export function WorkDetailView({
         }}
         onContextMenu={(e) => {
           e.preventDefault();
+          if (marquee.selectionMode && marquee.selectedIds.has(gid)) {
+            setBatchMenu({ x: e.clientX, y: e.clientY });
+            return;
+          }
           setFolderMenu({
             x: e.clientX,
             y: e.clientY,
@@ -3251,6 +3759,10 @@ export function WorkDetailView({
         }}
         onContextMenu={(e) => {
           e.preventDefault();
+          if (marquee.selectionMode && marquee.selectedIds.has(ch.id)) {
+            setBatchMenu({ x: e.clientX, y: e.clientY });
+            return;
+          }
           setChapterMenu({
             x: e.clientX,
             y: e.clientY,
@@ -3491,6 +4003,10 @@ export function WorkDetailView({
         }}
         onContextMenu={(e) => {
           e.preventDefault();
+          if (marquee.selectionMode && marquee.selectedIds.has(gid)) {
+            setBatchMenu({ x: e.clientX, y: e.clientY });
+            return;
+          }
           setFolderMenu({
             x: e.clientX,
             y: e.clientY,
@@ -3642,6 +4158,9 @@ export function WorkDetailView({
   const isChapterHoveringFolderExit = Boolean(
     gestures.reorderState?.hoveringFolderExit,
   );
+  const isChapterHoveringStackCreate = Boolean(
+    gestures.reorderState?.hoveringStackCreate,
+  );
   const isChapterHoveringCancel = Boolean(
     gestures.reorderState?.hoveringCancel,
   );
@@ -3651,18 +4170,27 @@ export function WorkDetailView({
   const isChapterHoveringExternalDrop =
     isChapterHoveringCancel ||
     isChapterHoveringFolderExit ||
+    isChapterHoveringStackCreate ||
     isChapterHoveringTopCover;
+  const canShowStackCreateDrop =
+    isChapterDragging &&
+    isMultiStackDragging &&
+    folderDragOpsEnabled &&
+    !activeFolder &&
+    !dragStackHasFolder;
   const dragActionLabel = isChapterHoveringCancel
     ? "取消"
     : isChapterHoveringFolderExit
       ? "移出合集"
-      : isChapterHoveringTopCover
-        ? "设为封面"
-        : gestures.reorderState?.absorbingFolderId != null
-          ? "移入合集"
-          : gestures.reorderState?.creatingFolderWithChapterId != null
-            ? "新建合集"
-            : null;
+      : isChapterHoveringStackCreate
+        ? "新建合集"
+        : isChapterHoveringTopCover
+          ? "设为封面"
+          : gestures.reorderState?.absorbingFolderId != null
+            ? "移入合集"
+            : gestures.reorderState?.creatingFolderWithChapterId != null
+              ? "新建合集"
+              : null;
   const isWorkCoverHover =
     (coverHoverTarget?.kind === "work" && coverHoverTarget.id === work.id) ||
     isChapterHoveringWorkCover;
@@ -4119,6 +4647,29 @@ export function WorkDetailView({
                 </span>
               </div>
             )}
+            {canShowStackCreateDrop && (
+              <div
+                data-stack-create-folder-drop="true"
+                className={`flex items-center gap-1.5 rounded-full border px-4 py-1.5 transition-[scale,opacity,background-color,border-color,color,box-shadow] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  isChapterHoveringStackCreate
+                    ? "scale-[1.08] border-primary bg-primary text-on-primary shadow-lg ring-4 ring-primary/25"
+                    : isChapterHoveringExternalDrop
+                      ? "scale-95 border-outline-variant/50 bg-surface-container-highest text-on-surface opacity-45"
+                      : "border-outline-variant/60 bg-surface-container-highest text-on-surface"
+                }`}
+              >
+                <FolderPlus className="h-3.5 w-3.5 shrink-0" />
+                <span
+                  className={`text-xs whitespace-nowrap ${
+                    isChapterHoveringStackCreate
+                      ? "font-semibold"
+                      : "font-medium"
+                  }`}
+                >
+                  新建合集
+                </span>
+              </div>
+            )}
             {((isChapterDragging &&
               activeFolder &&
               folderDragOpsEnabled &&
@@ -4252,9 +4803,17 @@ export function WorkDetailView({
                       type="button"
                       onClick={() => {
                         void resetWorkCover(work.id)
-                          .then(() => {
-                            onNotify("已还原默认封面");
+                          .then((res) => {
                             void load();
+                            if (res.undo_token) {
+                              const token = res.undo_token;
+                              onShowUndo("已还原默认封面", async () => {
+                                await restoreWorkCover(work.id, token);
+                                await load();
+                              });
+                            } else {
+                              onNotify("已是默认封面");
+                            }
                           })
                           .catch(() => {});
                       }}
@@ -4461,7 +5020,38 @@ export function WorkDetailView({
               </div>
             </div>
 
-            {/* 钻入合集时在左侧栏下方展示紧凑横向子合集信息卡（纯净无角标封面 + 完整合集名 + 进度；整卡支持拖放分话/图片换封面） */}
+            {/* 作者顶层多选叠拖 >=2 篇纯单篇时，左侧栏下半截自然浮现大面积「新建合集」收纳落点 */}
+            {!activeFolder && canShowStackCreateDrop && (
+              <div className="mt-auto hidden pt-2 lg:block">
+                <div
+                  data-stack-create-folder-drop="true"
+                  className={`flex min-h-[112px] flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed px-4 py-5 text-center transition-all duration-200 ${
+                    isChapterHoveringStackCreate
+                      ? "scale-[1.02] border-primary bg-primary/14 text-primary shadow-md ring-2 ring-primary/30"
+                      : "border-primary/45 bg-surface-container-low/75 text-on-surface-variant"
+                  }`}
+                >
+                  <FolderPlus
+                    className={`h-6 w-6 transition-transform duration-200 ${
+                      isChapterHoveringStackCreate
+                        ? "scale-110 text-primary"
+                        : "text-primary/80"
+                    }`}
+                  />
+                  <span
+                    className={`text-xs ${
+                      isChapterHoveringStackCreate
+                        ? "font-semibold text-primary"
+                        : "font-medium text-on-surface"
+                    }`}
+                  >
+                    拖入新建合集 · {dragStackCount} 篇
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* 钻入合集时在左侧栏下方展示紧凑横向子合集信息卡（纯净无角标封面 + 完整合集名 + 进度；整卡支持拖放分话/图片换封面与右键菜单） */}
             {activeFolder && (
               <div
                 className={`mt-auto pt-2 ${
@@ -4474,6 +5064,15 @@ export function WorkDetailView({
                   data-cover-drop-folder={activeFolder.id}
                   data-cover-drop-folder-panel={activeFolder.id}
                   data-inline-cover-drop-folder={activeFolder.id}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    setFolderMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      folder: activeFolder,
+                      chapters: folderChaptersMap.get(activeFolder.rel_path) ?? [],
+                    });
+                  }}
                   onDragOver={(e) => {
                     e.preventDefault();
                     setCoverHoverTarget({ kind: "folder", id: activeFolder.id });
@@ -4518,10 +5117,19 @@ export function WorkDetailView({
                         <button
                           type="button"
                           onClick={() => {
-                            void resetFolderCover(activeFolder.id)
-                              .then(() => {
-                                onNotify("已还原合集默认封面");
+                            const folderId = activeFolder.id;
+                            void resetFolderCover(folderId)
+                              .then((res) => {
                                 void load();
+                                if (res.undo_token) {
+                                  const token = res.undo_token;
+                                  onShowUndo("已还原合集默认封面", async () => {
+                                    await restoreFolderCover(folderId, token);
+                                    await load();
+                                  });
+                                } else {
+                                  onNotify("已是合集默认封面");
+                                }
                               })
                               .catch(() => {});
                           }}
@@ -4534,14 +5142,29 @@ export function WorkDetailView({
                     )}
                   </div>
 
-                  {/* 右侧合集完整标题 + 阅读进度 */}
+                  {/* 右侧合集完整标题（悬停显露铅笔原地改译名） + 阅读进度 */}
                   <div className="flex min-w-0 flex-1 flex-col justify-between py-0.5">
-                    <h2
-                      title={activeFolder.display_title}
-                      className="line-clamp-3 break-words text-xs leading-snug font-medium text-on-surface select-text"
-                    >
-                      {activeFolder.display_title}
-                    </h2>
+                    <div className="flex items-start gap-1">
+                      <h2
+                        title={activeFolder.display_title}
+                        className="min-w-0 flex-1 line-clamp-3 break-words text-xs leading-snug font-medium text-on-surface select-text"
+                      >
+                        {activeFolder.display_title}
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPromptAction({
+                            kind: "translate_folder",
+                            folder: activeFolder,
+                          })
+                        }
+                        title="编辑合集译名"
+                        className="flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded text-on-surface-variant opacity-0 transition-opacity group-hover:opacity-100 hover:bg-surface-container-highest hover:text-on-surface focus:opacity-100"
+                      >
+                        <Edit3 className="h-3 w-3" />
+                      </button>
+                    </div>
 
                     <div className="flex flex-col gap-1.5">
                       <div className="flex items-center justify-between text-[11px] text-on-surface-variant">
@@ -4606,8 +5229,58 @@ export function WorkDetailView({
                 : ""
           }`}
         >
+          {/* Ctrl+F 按需滑出的轻薄内联过滤条（平时 0 像素，Esc 立即收起归零） */}
+          {searchBarOpen && (
+            <div
+              data-no-marquee="true"
+              className="flex shrink-0 items-center gap-2 rounded-xl border border-outline-variant/55 bg-surface-container-high/95 px-3 py-1.5 text-xs shadow-sm"
+            >
+              <Search className="h-3.5 w-3.5 shrink-0 text-on-surface-variant" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSearchQuery("");
+                    setSearchBarOpen(false);
+                  }
+                }}
+                placeholder={
+                  activeFolder
+                    ? `在「${activeFolder.display_title}」中过滤篇目…`
+                    : "过滤篇目或合集（Esc 关闭）…"
+                }
+                className="min-w-0 flex-1 bg-transparent text-xs text-on-surface placeholder:text-on-surface-variant/60 focus:outline-none"
+              />
+              {normalizedSearchQuery && (
+                <span className="shrink-0 font-mono text-[11px] text-on-surface-variant">
+                  匹配{" "}
+                  {activeFolder
+                    ? renderedChapters.length
+                    : renderedTopEntries.length}{" "}
+                  项
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery("");
+                  setSearchBarOpen(false);
+                }}
+                title="关闭查找 (Esc)"
+                className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-lg text-on-surface-variant transition-colors hover:bg-surface-container-highest hover:text-on-surface"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* 筛选激活提示条 */}
-          {hasActiveFilter && (
+          {(scopeFilter.kind !== "all" || readFilter !== "all") && (
             <div
               data-no-marquee="true"
               className="flex shrink-0 items-center justify-between rounded-xl bg-surface-container px-4 py-2 text-xs"
@@ -5009,105 +5682,243 @@ export function WorkDetailView({
                   title: `已选 ${selectedExpandedChapterIds.length} 篇`,
                 }),
             },
+          ]}
+          menus={[
             {
               id: "move",
               label: "移动",
               icon: <FolderInput className="h-3.5 w-3.5" />,
-              onClick: () =>
-                void openMoveDialog(
-                  selectedExpandedChapterIds,
-                  `已选 ${selectedExpandedChapterIds.length} 篇`,
-                ),
+              options: [
+                ...(canCreateFolderFromSelection
+                  ? [
+                      {
+                        id: "create_folder",
+                        label: "新建合集…",
+                        icon: <FolderPlus className="h-3.5 w-3.5 text-primary" />,
+                        onClick: () =>
+                          handlePromptDirectCreateFolder(
+                            selectedExpandedChapterIds,
+                          ),
+                      },
+                    ]
+                  : []),
+                ...(selectedSingleFolder && folderDragOpsEnabled
+                  ? [
+                      {
+                        id: "dissolve_folder",
+                        label: "解散合集",
+                        icon: <FolderMinus className="h-3.5 w-3.5" />,
+                        onClick: () =>
+                          handleDissolveFolder(
+                            selectedSingleFolder,
+                            folderChaptersMap.get(
+                              selectedSingleFolder.rel_path,
+                            ) ?? [],
+                          ),
+                      },
+                      ...(availableAbsorbFolders.length > 0
+                        ? [
+                            {
+                              id: "merge_folder",
+                              label: "合并到其他合集…",
+                              icon: <FolderInput className="h-3.5 w-3.5" />,
+                              onClick: () =>
+                                setFolderPickerAction({
+                                  title: `将「${selectedSingleFolder.display_title}」合并到…`,
+                                  chapterIds: selectedExpandedChapterIds,
+                                  excludeFolderIds: [selectedSingleFolder.id],
+                                  fromActiveFolder: false,
+                                }),
+                            },
+                          ]
+                        : []),
+                    ]
+                  : activeFolder && folderDragOpsEnabled
+                    ? [
+                        {
+                          id: "eject_folder",
+                          label: "移出至作者目录",
+                          icon: <ArrowLeft className="h-3.5 w-3.5 text-primary" />,
+                          onClick: () =>
+                            handleEjectChaptersFromActiveFolder(
+                              selectedExpandedChapterIds,
+                            ),
+                        },
+                        ...(availableAbsorbFolders.length > 0
+                          ? [
+                              {
+                                id: "move_other_folder",
+                                label: "移到其他合集…",
+                                icon: <FolderInput className="h-3.5 w-3.5" />,
+                                onClick: () =>
+                                  setFolderPickerAction({
+                                    title: `将已选 ${selectedExpandedChapterIds.length} 篇移到其他合集`,
+                                    chapterIds: selectedExpandedChapterIds,
+                                    excludeFolderIds: [activeFolder.id],
+                                    fromActiveFolder: true,
+                                  }),
+                              },
+                            ]
+                          : []),
+                      ]
+                    : folderDragOpsEnabled && availableAbsorbFolders.length > 0
+                      ? [
+                          {
+                            id: "absorb_folder",
+                            label: "移入合集…",
+                            icon: <FolderInput className="h-3.5 w-3.5" />,
+                            onClick: () =>
+                              setFolderPickerAction({
+                                title: `将已选 ${selectedExpandedChapterIds.length} 篇移入合集`,
+                                chapterIds: selectedExpandedChapterIds,
+                                excludeFolderIds: selectedFolderIds,
+                                fromActiveFolder: false,
+                              }),
+                          },
+                        ]
+                      : []),
+                {
+                  id: "move_other_work",
+                  label: selectedSingleFolder
+                    ? "移到其他作者…"
+                    : "移到其他作品…",
+                  icon: <FolderOpen className="h-3.5 w-3.5" />,
+                  onClick: () => {
+                    if (selectedSingleFolder) {
+                      void openMoveFolderDialog(selectedSingleFolder);
+                    } else {
+                      void openMoveDialog(
+                        selectedExpandedChapterIds,
+                        `已选 ${selectedExpandedChapterIds.length} 篇`,
+                      );
+                    }
+                  },
+                },
+              ],
             },
-          ]}
-          menus={[
             {
               id: "read_state",
               label: "阅读状态",
               icon: <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />,
               options: [
-                {
-                  id: "mark_read",
-                  label: "标为已读",
-                  icon: <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />,
-                  onClick: () => {
-                    const ids = selectedExpandedChapterIds;
-                    const snaps = buildReadSnapshot(selectedChapterList);
-                    void batchChapters({
-                      chapter_ids: ids,
-                      action: "set_read_state",
-                      is_read: true,
-                    })
-                      .then(() => {
-                        marquee.clearSelection();
-                        void load();
-                        onShowUndo(`已将 ${ids.length} 篇标为已读`, async () => {
-                          await restoreChaptersSnapshot(snaps);
-                        });
-                      })
-                      .catch(() => {});
-                  },
-                },
-                {
-                  id: "mark_unread",
-                  label: "标为未读",
-                  icon: <Circle className="h-3.5 w-3.5" />,
-                  onClick: () => {
-                    const ids = selectedExpandedChapterIds;
-                    const snaps = buildReadSnapshot(selectedChapterList);
-                    void batchChapters({
-                      chapter_ids: ids,
-                      action: "set_read_state",
-                      is_read: false,
-                    })
-                      .then(() => {
-                        marquee.clearSelection();
-                        void load();
-                        onShowUndo(`已将 ${ids.length} 篇标为未读`, async () => {
-                          await restoreChaptersSnapshot(snaps);
-                        });
-                      })
-                      .catch(() => {});
-                  },
-                },
-                {
-                  id: "mark_prev_read",
-                  label: "此前全部标为已读",
-                  icon: <CheckCheck className="h-3.5 w-3.5" />,
-                  onClick: () => {
-                    const list = activeFolder
-                      ? displayedChapters
-                      : detail.chapters;
-                    let maxIdx = -1;
-                    const selSet = new Set(selectedExpandedChapterIds);
-                    list.forEach((c, i) => {
-                      if (selSet.has(c.id)) maxIdx = i;
-                    });
-                    if (maxIdx <= 0) {
-                      onNotify("前面没有其他篇目");
-                      return;
-                    }
-                    const prevChapters = list.slice(0, maxIdx);
-                    const prevIds = prevChapters.map((c) => c.id);
-                    const snaps = buildReadSnapshot(prevChapters);
-                    void batchChapters({
-                      chapter_ids: prevIds,
-                      action: "set_read_state",
-                      is_read: true,
-                    })
-                      .then(() => {
-                        marquee.clearSelection();
-                        void load();
-                        onShowUndo(
-                          `已将此前 ${prevIds.length} 篇标为已读`,
-                          async () => {
-                            await restoreChaptersSnapshot(snaps);
-                          },
-                        );
-                      })
-                      .catch(() => {});
-                  },
-                },
+                ...(hasAnySelectedUnread
+                  ? [
+                      {
+                        id: "mark_read",
+                        label: "标为已读",
+                        icon: (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-tertiary" />
+                        ),
+                        onClick: () => {
+                          const ids = selectedExpandedChapterIds;
+                          const snaps = buildReadSnapshot(selectedChapterList);
+                          void batchChapters({
+                            chapter_ids: ids,
+                            action: "set_read_state",
+                            is_read: true,
+                          })
+                            .then(() => {
+                              marquee.clearSelection();
+                              void load();
+                              onShowUndo(
+                                `已将 ${ids.length} 篇标为已读`,
+                                async () => {
+                                  await restoreChaptersSnapshot(snaps);
+                                },
+                              );
+                            })
+                            .catch(() => {});
+                        },
+                      },
+                    ]
+                  : []),
+                ...(hasAnySelectedRead
+                  ? [
+                      {
+                        id: "mark_unread",
+                        label: "标为未读",
+                        icon: <Circle className="h-3.5 w-3.5" />,
+                        onClick: () => {
+                          const ids = selectedExpandedChapterIds;
+                          const snaps = buildReadSnapshot(selectedChapterList);
+                          void batchChapters({
+                            chapter_ids: ids,
+                            action: "set_read_state",
+                            is_read: false,
+                          })
+                            .then(() => {
+                              marquee.clearSelection();
+                              void load();
+                              onShowUndo(
+                                `已将 ${ids.length} 篇标为未读`,
+                                async () => {
+                                  await restoreChaptersSnapshot(snaps);
+                                },
+                              );
+                            })
+                            .catch(() => {});
+                        },
+                      },
+                    ]
+                  : []),
+                ...(prevUnreadChapters.length > 0
+                  ? [
+                      {
+                        id: "mark_prev_read",
+                        label: "此前全部标为已读",
+                        icon: <CheckCheck className="h-3.5 w-3.5" />,
+                        onClick: () => {
+                          const prevIds = prevUnreadChapters.map((c) => c.id);
+                          const snaps = buildReadSnapshot(prevUnreadChapters);
+                          void batchChapters({
+                            chapter_ids: prevIds,
+                            action: "set_read_state",
+                            is_read: true,
+                          })
+                            .then(() => {
+                              marquee.clearSelection();
+                              void load();
+                              onShowUndo(
+                                `已将此前 ${prevIds.length} 篇标为已读`,
+                                async () => {
+                                  await restoreChaptersSnapshot(snaps);
+                                },
+                              );
+                            })
+                            .catch(() => {});
+                        },
+                      },
+                    ]
+                  : []),
+                ...(nextUnreadChapters.length > 0
+                  ? [
+                      {
+                        id: "mark_next_read",
+                        label: "此后全部标为已读",
+                        icon: <CheckCheck className="h-3.5 w-3.5" />,
+                        onClick: () => {
+                          const nextIds = nextUnreadChapters.map((c) => c.id);
+                          const snaps = buildReadSnapshot(nextUnreadChapters);
+                          void batchChapters({
+                            chapter_ids: nextIds,
+                            action: "set_read_state",
+                            is_read: true,
+                          })
+                            .then(() => {
+                              marquee.clearSelection();
+                              void load();
+                              onShowUndo(
+                                `已将此后 ${nextIds.length} 篇标为已读`,
+                                async () => {
+                                  await restoreChaptersSnapshot(snaps);
+                                },
+                              );
+                            })
+                            .catch(() => {});
+                        },
+                      },
+                    ]
+                  : []),
               ],
             },
           ]}
@@ -5120,6 +5931,17 @@ export function WorkDetailView({
                 chapterIds: selectedExpandedChapterIds,
               }),
           }}
+        />
+      )}
+
+      {/* 多选态右键批量菜单 */}
+      {batchMenu && marquee.selectionMode && (
+        <ContextMenu
+          x={batchMenu.x}
+          y={batchMenu.y}
+          header={`已选 ${selectedExpandedChapterIds.length} 篇`}
+          entries={buildBatchMenuEntries()}
+          onClose={() => setBatchMenu(null)}
         />
       )}
 
@@ -5274,7 +6096,10 @@ export function WorkDetailView({
             }
           }}
           onCancel={() => {
-            if (promptAction.kind === "create_folder") {
+            if (
+              promptAction.kind === "create_folder" &&
+              promptAction.targetChapterId !== null
+            ) {
               // 方向 A 取消新建合集：网格本来未提前合拢，仅让叠在目标卡上的卡片从目标卡轻柔滑回一直为它保留的原槽
               const targetEl = chapterScrollRef.current?.querySelector<HTMLElement>(
                 `[data-chapter-card-id="${promptAction.targetChapterId}"]`,
@@ -5438,6 +6263,67 @@ export function WorkDetailView({
           }}
           onClose={() => setListPickerTarget(null)}
         />
+      )}
+
+      {/* 选择目标合集弹窗（点选即移入 / 跨合集移动 / 合集合并，带 5 秒撤销） */}
+      {folderPickerAction && (
+        <div
+          {...backdropCloseProps(() => setFolderPickerAction(null))}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-surface-container-lowest/75 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="flex w-full max-w-sm flex-col gap-3 rounded-2xl border border-outline-variant/60 bg-surface-container-high p-5 shadow-2xl"
+          >
+            <h3 className="text-sm font-semibold text-on-surface">
+              {folderPickerAction.title}
+            </h3>
+            <div className="flex max-h-72 flex-col gap-1 overflow-y-auto rounded-xl border border-outline-variant/40 bg-surface-container p-1.5">
+              {folders
+                .filter(
+                  (f) => !folderPickerAction.excludeFolderIds.includes(f.id),
+                )
+                .map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      const act = folderPickerAction;
+                      setFolderPickerAction(null);
+                      handleMoveChaptersToPickedFolder(
+                        f,
+                        act.chapterIds,
+                        act.fromActiveFolder,
+                      );
+                    }}
+                    className="flex shrink-0 cursor-pointer items-center gap-2.5 rounded-lg px-2 py-1.5 text-left text-xs text-on-surface transition-colors hover:bg-surface-container-highest"
+                  >
+                    <CoverImage
+                      src={folderCoverUrl(f.id, f.cover_version)}
+                      alt=""
+                      eager
+                      className="h-10 w-7 shrink-0 rounded bg-surface-container-high"
+                    />
+                    <span className="min-w-0 flex-1 truncate font-medium">
+                      {f.display_title}
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] text-on-surface-variant">
+                      {f.episode_count} 话
+                    </span>
+                  </button>
+                ))}
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setFolderPickerAction(null)}
+                className="cursor-pointer rounded-full bg-surface-container px-4 py-1.5 text-xs text-on-surface-variant hover:bg-surface-container-highest hover:text-on-surface"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* 移动篇目 / 文件夹弹窗（自定义 M3 可搜索列表，替代原生 <select>） */}

@@ -1692,7 +1692,7 @@ export function uploadWorkCoverFromPath(
 
 export function resetWorkCover(
   workId: number,
-): Promise<{ target: string; reset: boolean; updated_at: number }> {
+): Promise<{ target: string; reset: boolean; undo_token?: string | null; updated_at: number }> {
   return apiRequest(`/api/v1/works/${workId}/cover`, {
     method: "DELETE",
   });
@@ -1796,7 +1796,7 @@ export function restoreFolderCover(
 
 export function resetFolderCover(
   folderId: number,
-): Promise<{ target: string; reset: boolean; updated_at: number }> {
+): Promise<{ target: string; reset: boolean; undo_token?: string | null; updated_at: number }> {
   return apiRequest(`/api/v1/folders/${folderId}/cover`, {
     method: "DELETE",
   });

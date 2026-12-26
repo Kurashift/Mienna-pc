@@ -37,6 +37,7 @@ export interface ReorderDragState {
   hoveringWorkCover: boolean;
   hoveringFolderCover: boolean;
   hoveringFolderExit: boolean;
+  hoveringStackCreate: boolean;
   hoveringCancel: boolean;
   hasTravelled: boolean;
   /** 悬停在已有合集卡片正中 >= 280ms 后锁定，松手将该篇/该组移入该合集（正数 folderId） */
@@ -64,6 +65,7 @@ interface UseChapterGesturesOptions {
   onDropOnWorkCover?: (chapterId: number) => void;
   onDropOnFolderCover?: (chapterId: number) => void;
   onDropOnFolderExit?: (chapterIds: number[]) => void;
+  onDropOnStackCreate?: (chapterIds: number[], frozenOrder: number[]) => void;
   onAbsorbIntoFolder?: (chapterIds: number[], targetFolderId: number) => void;
   onStackCreateFolder?: (
     draggedChapterIds: number[],
@@ -140,6 +142,7 @@ export function useChapterGestures({
   onDropOnWorkCover,
   onDropOnFolderCover,
   onDropOnFolderExit,
+  onDropOnStackCreate,
   onAbsorbIntoFolder,
   onStackCreateFolder,
 }: UseChapterGesturesOptions) {
@@ -174,6 +177,7 @@ export function useChapterGestures({
     onDropOnWorkCover,
     onDropOnFolderCover,
     onDropOnFolderExit,
+    onDropOnStackCreate,
     onAbsorbIntoFolder,
     onStackCreateFolder,
   });
@@ -184,6 +188,7 @@ export function useChapterGestures({
     onDropOnWorkCover,
     onDropOnFolderCover,
     onDropOnFolderExit,
+    onDropOnStackCreate,
     onAbsorbIntoFolder,
     onStackCreateFolder,
   };
@@ -223,11 +228,14 @@ export function useChapterGestures({
         folderOpsEnabled && !inFolderView && !stackHasFolder;
       const canFolderExitDrop =
         folderOpsEnabled && inFolderView && !stackHasFolder;
+      const canStackCreateDrop =
+        folderOpsEnabled && !inFolderView && isMultiStackDrag && !stackHasFolder;
       const canDrag =
         reorderEnabled ||
         effectiveCoverDropEnabled ||
         canFolderCenterInteract ||
-        canFolderExitDrop;
+        canFolderExitDrop ||
+        canStackCreateDrop;
       const pointerType = e.pointerType;
       const cardEl = e.currentTarget;
       const cardRect = cardEl.getBoundingClientRect();
@@ -245,6 +253,7 @@ export function useChapterGestures({
       let hoveringWorkCover = false;
       let hoveringFolderCover = false;
       let hoveringFolderExit = false;
+      let hoveringStackCreate = false;
       let hoveringCancel = false;
       let hasTravelled = false;
       let absorbingFolderId: number | null = null;
@@ -278,6 +287,7 @@ export function useChapterGestures({
       let cachedWorkCoverRects: CachedViewportRect[] = [];
       let cachedFolderCoverRects: CachedViewportRect[] = [];
       let cachedFolderExitRects: CachedViewportRect[] = [];
+      let cachedStackCreateRects: CachedViewportRect[] = [];
       let cachedCancelRects: CachedViewportRect[] = [];
       let dropRectsSnapshotted = false;
 
@@ -317,6 +327,9 @@ export function useChapterGestures({
           : [];
         cachedFolderExitRects = canFolderExitDrop
           ? queryViewportRects("[data-folder-exit-drop]")
+          : [];
+        cachedStackCreateRects = canStackCreateDrop
+          ? queryViewportRects("[data-stack-create-folder-drop]")
           : [];
         cachedCancelRects = queryViewportRects("[data-drag-cancel-drop]");
         // 只有等顶栏变形动作栏真正由 React 提交进 DOM（存在 cancel 槽位）后才锁定缓存，
@@ -523,6 +536,31 @@ export function useChapterGestures({
         return hitCachedRects(cachedFolderExitRects, clientX, clientY, 6, 14);
       };
 
+      const isOverStackCreateDrop = (
+        clientX: number,
+        clientY: number,
+      ): boolean => {
+        if (!canStackCreateDrop) return false;
+        if (!dropRectsSnapshotted) {
+          return hitCachedRects(
+            queryViewportRects("[data-stack-create-folder-drop]"),
+            clientX,
+            clientY,
+            6,
+            6,
+            14,
+          );
+        }
+        return hitCachedRects(
+          cachedStackCreateRects,
+          clientX,
+          clientY,
+          6,
+          6,
+          14,
+        );
+      };
+
       const isOverCancelDrop = (clientX: number, clientY: number): boolean => {
         if (!dropRectsSnapshotted) {
           return hitCachedRects(
@@ -710,7 +748,7 @@ export function useChapterGestures({
         // 保持当前视觉冻结，只有真正松手才按语义平滑归位或消费。
         const previewIds = liveOrder;
         const quantizedProgress = Math.round(dwellProgress * 20);
-        const flagsSig = `${hoveringWorkCover ? 1 : 0}${hoveringFolderCover ? 1 : 0}${hoveringFolderExit ? 1 : 0}${hoveringCancel ? 1 : 0}${hasTravelled ? 1 : 0}|${absorbingFolderId ?? ""}|${creatingFolderWithChapterId ?? ""}|${dwellTargetId ?? ""}|${quantizedProgress}`;
+        const flagsSig = `${hoveringWorkCover ? 1 : 0}${hoveringFolderCover ? 1 : 0}${hoveringFolderExit ? 1 : 0}${hoveringStackCreate ? 1 : 0}${hoveringCancel ? 1 : 0}${hasTravelled ? 1 : 0}|${absorbingFolderId ?? ""}|${creatingFolderWithChapterId ?? ""}|${dwellTargetId ?? ""}|${quantizedProgress}`;
         // 拖拽移动与自动滚动期间仅在离散语义状态真正变化时通知 React，杜绝 144fps 全页重渲染卡顿
         if (
           !force &&
@@ -734,6 +772,7 @@ export function useChapterGestures({
           hoveringWorkCover,
           hoveringFolderCover,
           hoveringFolderExit,
+          hoveringStackCreate,
           hoveringCancel,
           hasTravelled,
           absorbingFolderId,
@@ -774,20 +813,27 @@ export function useChapterGestures({
         hoveringCancel = isOverCancelDrop(latestX, latestY);
         hoveringFolderExit =
           !hoveringCancel && isOverFolderExit(latestX, latestY);
+        hoveringStackCreate =
+          !hoveringCancel &&
+          !hoveringFolderExit &&
+          isOverStackCreateDrop(latestX, latestY);
         hoveringFolderCover =
           !hoveringCancel &&
           !hoveringFolderExit &&
+          !hoveringStackCreate &&
           isOverFolderCover(latestX, latestY);
         hoveringWorkCover =
           !hoveringCancel &&
           !hoveringFolderExit &&
+          !hoveringStackCreate &&
           !hoveringFolderCover &&
           isOverWorkCover(latestX, latestY);
         const hoveringExternalDrop =
           hoveringCancel ||
           hoveringWorkCover ||
           hoveringFolderCover ||
-          hoveringFolderExit;
+          hoveringFolderExit ||
+          hoveringStackCreate;
 
         if (hoveringExternalDrop) {
           clearDwell();
@@ -970,6 +1016,7 @@ export function useChapterGestures({
           !hoveringWorkCover &&
           !hoveringFolderCover &&
           !hoveringFolderExit &&
+          !hoveringStackCreate &&
           absorbingFolderId === null &&
           creatingFolderWithChapterId === null
         ) {
@@ -1274,15 +1321,23 @@ export function useChapterGestures({
           !droppedOnCancel &&
           (hoveringFolderExit ||
             (endedPhase === "reordering" && isOverFolderExit(latestX, latestY)));
+        const droppedOnStackCreate =
+          !droppedOnCancel &&
+          !droppedOnFolderExit &&
+          (hoveringStackCreate ||
+            (endedPhase === "reordering" &&
+              isOverStackCreateDrop(latestX, latestY)));
         const droppedOnFolderCover =
           !droppedOnCancel &&
           !droppedOnFolderExit &&
+          !droppedOnStackCreate &&
           (hoveringFolderCover ||
             (endedPhase === "reordering" &&
               isOverFolderCover(latestX, latestY)));
         const droppedOnWorkCover =
           !droppedOnCancel &&
           !droppedOnFolderExit &&
+          !droppedOnStackCreate &&
           !droppedOnFolderCover &&
           (hoveringWorkCover ||
             (endedPhase === "reordering" && isOverWorkCover(latestX, latestY)));
@@ -1303,6 +1358,7 @@ export function useChapterGestures({
         } else if (endedPhase === "reordering") {
           const willConsumeIntoAction =
             droppedOnFolderExit ||
+            droppedOnStackCreate ||
             finalAbsorbFolderId !== null ||
             finalCreateWithChapterId !== null;
           if (droppedOnFolderExit) {
@@ -1336,6 +1392,14 @@ export function useChapterGestures({
           }
           if (droppedOnFolderExit && callbacksRef.current.onDropOnFolderExit) {
             callbacksRef.current.onDropOnFolderExit(stackIds);
+            return;
+          }
+          if (
+            droppedOnStackCreate &&
+            callbacksRef.current.onDropOnStackCreate
+          ) {
+            const frozenOrder = expandStackOrder(liveOrder, chapterId, stackIds);
+            callbacksRef.current.onDropOnStackCreate(stackIds, frozenOrder);
             return;
           }
           if (
