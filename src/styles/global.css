@@ -90,9 +90,58 @@
   animation: mienna-reader-enter 120ms ease-out;
 }
 
+@keyframes mienna-pill-enter {
+  0% {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mienna-pill-exit {
+  0% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+@keyframes mienna-pill-countdown {
+  0% {
+    transform: scaleX(1);
+  }
+  100% {
+    transform: scaleX(0);
+  }
+}
+
+.animate-pill-enter {
+  animation: mienna-pill-enter 150ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-pill-exit {
+  animation: mienna-pill-exit 120ms ease-in forwards;
+}
+
+.animate-pill-countdown {
+  transform-origin: left center;
+  will-change: transform;
+  animation-name: mienna-pill-countdown;
+  animation-timing-function: linear;
+  animation-fill-mode: forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-locate-focus,
-  .animate-reader-enter {
+  .animate-reader-enter,
+  .animate-pill-enter,
+  .animate-pill-exit {
     animation: none;
   }
 }
