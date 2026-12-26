@@ -5266,7 +5266,7 @@ export function WorkDetailView({
             ref={gestures.floatingPreviewRef}
             data-drag-overlay-mode="list"
             aria-hidden="true"
-            className="pointer-events-none fixed top-0 left-0 z-50 will-change-transform"
+            className="pointer-events-none fixed top-0 left-0 z-[70] will-change-transform"
             style={{
               width: `${Math.min(Math.max(gestures.reorderState.cardWidth * 0.45, 220), 320)}px`,
               transform: `translate3d(${gestures.reorderState.initialPointerX - Math.min(gestures.reorderState.offsetX, 140)}px, ${gestures.reorderState.initialPointerY - Math.min(gestures.reorderState.offsetY, 28)}px, 0)`,
@@ -5357,7 +5357,7 @@ export function WorkDetailView({
             ref={gestures.floatingPreviewRef}
             data-drag-overlay-mode="grid"
             aria-hidden="true"
-            className="pointer-events-none fixed top-0 left-0 z-50 will-change-transform"
+            className="pointer-events-none fixed top-0 left-0 z-[70] will-change-transform"
             style={{
               width: `${Math.min(Math.max(gestures.reorderState.cardWidth, 128), 210)}px`,
               transform: `translate3d(${gestures.reorderState.initialPointerX - gestures.reorderState.offsetX}px, ${gestures.reorderState.initialPointerY - gestures.reorderState.offsetY}px, 0)`,
@@ -5370,9 +5370,9 @@ export function WorkDetailView({
               }}
               className={`relative transition-[scale,rotate,opacity,filter] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
                 isChapterHoveringCancel
-                  ? "scale-[0.54] opacity-55 grayscale-[35%]"
+                  ? "scale-[0.46] opacity-65 grayscale-[35%]"
                   : isChapterHoveringExternalDrop
-                    ? "scale-[0.60] opacity-85"
+                    ? "scale-[0.56] opacity-85"
                     : dragActionLabel
                       ? "scale-[0.76]"
                       : "scale-[1.04] rotate-[1.2deg]"
