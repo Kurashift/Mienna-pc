@@ -267,6 +267,7 @@ struct SequenceMarker {
     start: usize, // byte index
     end: usize,   // byte index (exclusive)
     sort_token: String,
+    allow_subtitle_tail: bool,
 }
 
 #[inline]
@@ -275,8 +276,22 @@ fn is_separator_before(c: char) -> bool {
 }
 
 #[inline]
-fn is_separator_or_open_paren(c: char) -> bool {
-    is_separator_before(c) || matches!(c, '(' | '（')
+fn is_separator_or_open_bracket(c: char) -> bool {
+    is_separator_before(c) || matches!(c, '(' | '（' | '[' | '【')
+}
+
+#[inline]
+fn is_non_tilde_separator_or_open_bracket(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '_' | '-' | '—' | '·' | '・' | '(' | '（' | '[' | '【')
+}
+
+#[inline]
+fn is_non_tilde_separator_or_close_or_bracket(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '_' | '-' | '—' | '·' | '・' | ')' | '）' | '[' | ']' | '【' | '】' | '(' | '（'
+        )
 }
 
 #[inline]
@@ -285,13 +300,22 @@ fn is_separator_or_close_or_bracket(c: char) -> bool {
 }
 
 #[inline]
-fn is_open_paren(c: char) -> bool {
-    matches!(c, '(' | '（')
+fn is_matching_bracket_pair(open: char, close: char) -> bool {
+    matches!(
+        (open, close),
+        ('(', ')') | ('（', '）') | ('[', ']') | ('【', '】')
+    )
 }
 
-#[inline]
-fn is_close_paren(c: char) -> bool {
-    matches!(c, ')' | '）')
+fn starts_with_subtitle_tail(tail: &str) -> bool {
+    let trimmed = tail.trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return false;
+    };
+    if matches!(first, '～' | '〜' | '~' | '「' | '『') {
+        return true;
+    }
+    matches!(first, '-' | '－' | '—' | '–') && trimmed.len() < tail.len()
 }
 
 fn prev_char_before(s: &str, byte_idx: usize) -> Option<char> {
@@ -321,16 +345,20 @@ fn marker_is_outside_metadata(title: &str, start: usize, end: usize) -> bool {
             _ => {}
         }
     }
-    if open_square > 0 || open_corner > 0 {
-        return false;
-    }
-    if open_round <= 0 && open_full_round <= 0 {
+    let total_open = open_round + open_full_round + open_square + open_corner;
+    if total_open <= 0 {
         return true;
     }
-    // 仅允许被一对圆括号紧贴包裹的阶段标签，如 "（前篇）"
+    if total_open != 1 {
+        return false;
+    }
+    // 允许无外层嵌套、且被一对括号紧贴包裹的阶段/话数标签，如 "（前篇）"、"【前篇】"、"[后篇]"、"【上】"
     let prev = prev_char_before(title, start);
     let next = next_char_at(title, end);
-    (prev == Some('(') && next == Some(')')) || (prev == Some('（') && next == Some('）'))
+    (open_round == 1 && prev == Some('(') && next == Some(')'))
+        || (open_full_round == 1 && prev == Some('（') && next == Some('）'))
+        || (open_square == 1 && prev == Some('[') && next == Some(']'))
+        || (open_corner == 1 && prev == Some('【') && next == Some('】'))
 }
 
 fn is_metadata_tail(tail: &str) -> bool {
@@ -795,7 +823,7 @@ fn collect_markers(title: &str) -> Vec<SequenceMarker> {
         let Some(counter) = next_char_at(title, p) else {
             continue;
         };
-        if !"话話章回集部卷册".contains(counter) {
+        if !"话話章回集部卷巻册冊".contains(counter) {
             continue;
         }
         let end = p + counter.len_utf8();
@@ -805,11 +833,17 @@ fn collect_markers(title: &str) -> Vec<SequenceMarker> {
             parse_chinese_number(num_str)
         };
         if let Some(ord) = order {
-            let norm_counter = if counter == '話' { '话' } else { counter };
+            let norm_counter = match counter {
+                '話' => '话',
+                '巻' => '卷',
+                '冊' => '册',
+                other => other,
+            };
             found.push(SequenceMarker {
                 start: bi,
                 end,
                 sort_token: format!("第{ord}{norm_counter}"),
+                allow_subtitle_tail: false,
             });
         }
     }
@@ -862,6 +896,7 @@ fn collect_markers(title: &str) -> Vec<SequenceMarker> {
                     start: bi,
                     end,
                     sort_token: format!("{family}{ord}"),
+                    allow_subtitle_tail: false,
                 });
             }
         }
@@ -891,25 +926,48 @@ fn collect_markers(title: &str) -> Vec<SequenceMarker> {
                     start: bi,
                     end,
                     sort_token: format!("number{ord}"),
+                    allow_subtitle_tail: false,
                 });
             }
         }
     }
 
-    // 4) 前篇/中篇/后篇/後篇/前編/中編/後編/上篇/下篇/上卷/中卷/下卷
+    // 4) 序章/序篇/序幕/序編/序编 + 前中后篇/上中下卷/上中下册 等多字阶段词（允许后接副标题）
     const PHASE_WORDS: &[(&str, u8)] = &[
+        ("序章", 0),
+        ("序篇", 0),
+        ("序幕", 0),
+        ("序編", 0),
+        ("序编", 0),
         ("前篇", 1),
         ("前編", 1),
+        ("前编", 1),
         ("上篇", 1),
         ("上卷", 1),
+        ("上巻", 1),
+        ("上册", 1),
+        ("上冊", 1),
+        ("前卷", 1),
+        ("前巻", 1),
         ("中篇", 2),
         ("中編", 2),
+        ("中编", 2),
         ("中卷", 2),
+        ("中巻", 2),
+        ("中册", 2),
+        ("中冊", 2),
         ("后篇", 3),
         ("後篇", 3),
         ("後編", 3),
+        ("后编", 3),
         ("下篇", 3),
         ("下卷", 3),
+        ("下巻", 3),
+        ("下册", 3),
+        ("下冊", 3),
+        ("后卷", 3),
+        ("後卷", 3),
+        ("後巻", 3),
     ];
     for &(bi, _) in &indices {
         let rest = &title[bi..];
@@ -919,6 +977,7 @@ fn collect_markers(title: &str) -> Vec<SequenceMarker> {
                     start: bi,
                     end: bi + word.len(),
                     sort_token: format!("sequence{ord}"),
+                    allow_subtitle_tail: true,
                 });
                 break;
             }
@@ -934,7 +993,7 @@ fn collect_markers(title: &str) -> Vec<SequenceMarker> {
             _ => continue,
         };
         if let Some(prev) = prev_char_before(title, bi) {
-            if !is_separator_or_open_paren(prev) {
+            if !is_separator_or_open_bracket(prev) {
                 continue;
             }
         }
@@ -948,6 +1007,64 @@ fn collect_markers(title: &str) -> Vec<SequenceMarker> {
             start: bi,
             end,
             sort_token: format!("sequence{ord}"),
+            allow_subtitle_tail: false,
+        });
+    }
+
+    // 5b) 独立单字 序/破/急（仅允许出现在非波浪号分隔符或开括号之后，避免误伤句首普通词与 ～序～ 副标题）
+    for &(bi, ch) in &indices {
+        let ord = match ch {
+            '序' => 0,
+            '破' => 2,
+            '急' => 3,
+            _ => continue,
+        };
+        if !prev_char_before(title, bi).is_some_and(is_non_tilde_separator_or_open_bracket) {
+            continue;
+        }
+        let end = bi + ch.len_utf8();
+        if let Some(next) = next_char_at(title, end) {
+            if !is_non_tilde_separator_or_close_or_bracket(next) {
+                continue;
+            }
+        }
+        found.push(SequenceMarker {
+            start: bi,
+            end,
+            sort_token: format!("sequence{ord}"),
+            allow_subtitle_tail: false,
+        });
+    }
+
+    // 5c) 独立单字中文大写数字 壹/贰/貳/叁/參/肆/伍/陆/陸/柒/捌/玖/拾（仅允许出现在非波浪号分隔符或开括号之后）
+    for &(bi, ch) in &indices {
+        let ord = match ch {
+            '壹' => 1,
+            '贰' | '貳' => 2,
+            '叁' | '參' => 3,
+            '肆' => 4,
+            '伍' => 5,
+            '陆' | '陸' => 6,
+            '柒' => 7,
+            '捌' => 8,
+            '玖' => 9,
+            '拾' => 10,
+            _ => continue,
+        };
+        if !prev_char_before(title, bi).is_some_and(is_non_tilde_separator_or_open_bracket) {
+            continue;
+        }
+        let end = bi + ch.len_utf8();
+        if let Some(next) = next_char_at(title, end) {
+            if !is_non_tilde_separator_or_close_or_bracket(next) {
+                continue;
+            }
+        }
+        found.push(SequenceMarker {
+            start: bi,
+            end,
+            sort_token: ord.to_string(),
+            allow_subtitle_tail: false,
         });
     }
 
@@ -985,6 +1102,7 @@ fn collect_markers(title: &str) -> Vec<SequenceMarker> {
                     start: bi,
                     end,
                     sort_token: ord.to_string(),
+                    allow_subtitle_tail: false,
                 });
             }
         }
@@ -1013,20 +1131,23 @@ pub fn chapter_title_sort_key(title: &str) -> String {
         return unnumbered_title_key(title);
     }
     let marker = &candidates[0];
-    if !is_metadata_tail(&title[marker.end..]) {
-        return unnumbered_title_key(title);
-    }
     let mut prefix = &title[..marker.start];
-    if let (Some(open), Some(close)) = (
-        prefix.chars().next_back(),
-        next_char_at(title, marker.end),
-    ) {
-        if is_open_paren(open) && is_close_paren(close) {
+    let mut tail = &title[marker.end..];
+    if let (Some(open), Some(close)) = (prefix.chars().next_back(), tail.chars().next()) {
+        if is_matching_bracket_pair(open, close) {
             prefix = &prefix[..prefix.len() - open.len_utf8()];
+            tail = &tail[close.len_utf8()..];
         }
     }
-    let normalized_prefix = insert_subtitle_zero_half(prefix);
-    format!("{normalized_prefix}{}", marker.sort_token)
+    if is_metadata_tail(tail) {
+        let normalized_prefix = insert_subtitle_zero_half(prefix);
+        return format!("{normalized_prefix}{}", marker.sort_token);
+    }
+    if marker.allow_subtitle_tail && starts_with_subtitle_tail(tail) {
+        let normalized_prefix = insert_subtitle_zero_half(prefix);
+        return format!("{normalized_prefix}{}{tail}", marker.sort_token);
+    }
+    unnumbered_title_key(title)
 }
 
 #[cfg(test)]
@@ -1206,5 +1327,126 @@ mod tests {
 
         // 全角数字紧接副标题分隔符时不应误插 0.5
         assert_eq!(chapter_title_sort_key("魔法１～序～"), "魔法1～序～");
+    }
+
+    #[test]
+    fn bracketed_phase_subtitle_prologue_and_formal_chinese_numerals() {
+        let sort_titles = |items: &mut Vec<&str>| {
+            items.sort_by(|x, y| {
+                compare_title_natural(&chapter_title_sort_key(x), &chapter_title_sort_key(y))
+                    .then_with(|| compare_title_natural(x, y))
+            });
+        };
+
+        // 1) 【前篇】/【后篇】与 [上]/[中]/[下]
+        let mut corner = vec![
+            "对风野灯织做坏事的故事【后篇】 (偶像大师 闪耀色彩)",
+            "对风野灯织做坏事的故事【前篇】 (偶像大师 闪耀色彩)",
+        ];
+        sort_titles(&mut corner);
+        assert_eq!(
+            corner,
+            vec![
+                "对风野灯织做坏事的故事【前篇】 (偶像大师 闪耀色彩)",
+                "对风野灯织做坏事的故事【后篇】 (偶像大师 闪耀色彩)",
+            ]
+        );
+
+        let mut jp_corner = vec!["物語【後編】 [中国翻訳]", "物語【前編】 [中国翻訳]"];
+        sort_titles(&mut jp_corner);
+        assert_eq!(
+            jp_corner,
+            vec!["物語【前編】 [中国翻訳]", "物語【後編】 [中国翻訳]"]
+        );
+
+        let mut sq = vec!["作品[下]", "作品[上]", "作品[中]"];
+        sort_titles(&mut sq);
+        assert_eq!(sq, vec!["作品[上]", "作品[中]", "作品[下]"]);
+
+        // 合集不误判
+        assert_eq!(
+            chapter_title_sort_key("对胡桃做坏事的故事【前篇+后篇】 [1-2话] (原神)"),
+            "对胡桃做坏事的故事0【前篇+后篇】 [1-2话] (原神)"
+        );
+        assert_eq!(
+            chapter_title_sort_key("对后藤一里做坏事的故事【前篇】+【后篇】 (孤独摇滚！)"),
+            "对后藤一里做坏事的故事【前篇】+0【后篇】 (孤独摇滚！)"
+        );
+
+        // 2) 阶段词后接副标题
+        let mut phase_sub = vec![
+            "千鹤开发日记 后篇 ～堕落的前纯情优等生～ [无修]",
+            "千鹤开发日记 前篇 ～为了单恋的老师～ [无修]",
+            "千鹤开发日记 ~兔女郎调教篇~",
+        ];
+        sort_titles(&mut phase_sub);
+        assert_eq!(
+            phase_sub,
+            vec![
+                "千鹤开发日记 ~兔女郎调教篇~",
+                "千鹤开发日记 前篇 ～为了单恋的老师～ [无修]",
+                "千鹤开发日记 后篇 ～堕落的前纯情优等生～ [无修]",
+            ]
+        );
+
+        // 3) 序章 < 前篇 < 后篇
+        let mut prologue = vec![
+            "玻璃的残缺 -前篇- (COMIC 快乐天 2024年12月号) [无修]",
+            "玻璃的残缺 -后篇- (COMIC 快乐天 2024年12月号) [无修]",
+            "玻璃的残缺 -序章- (COMIC 快乐天 2024年11月号) [无修]",
+        ];
+        sort_titles(&mut prologue);
+        assert_eq!(
+            prologue,
+            vec![
+                "玻璃的残缺 -序章- (COMIC 快乐天 2024年11月号) [无修]",
+                "玻璃的残缺 -前篇- (COMIC 快乐天 2024年12月号) [无修]",
+                "玻璃的残缺 -后篇- (COMIC 快乐天 2024年12月号) [无修]",
+            ]
+        );
+
+        // 4) 序/破/急 与 中文大写数字 壹/贰/叁
+        let mut johakyu = vec![
+            "CITY no.109 爱丽丝篇·破",
+            "CITY no.109 爱丽丝篇·急",
+            "CITY no.109 爱丽丝篇·序",
+        ];
+        sort_titles(&mut johakyu);
+        assert_eq!(
+            johakyu,
+            vec![
+                "CITY no.109 爱丽丝篇·序",
+                "CITY no.109 爱丽丝篇·破",
+                "CITY no.109 爱丽丝篇·急",
+            ]
+        );
+
+        let mut formal = vec![
+            "CITY no.109 双子篇·贰",
+            "CITY no.109 双子篇·壹",
+            "CITY no.109 双子篇·叁",
+        ];
+        sort_titles(&mut formal);
+        assert_eq!(
+            formal,
+            vec![
+                "CITY no.109 双子篇·壹",
+                "CITY no.109 双子篇·贰",
+                "CITY no.109 双子篇·叁",
+            ]
+        );
+
+        let mut nagato = vec![
+            "消失长门的幸福 贰 (凉宫春日的忧郁)",
+            "消失长门的幸福 壹 (凉宫春日的忧郁)",
+        ];
+        sort_titles(&mut nagato);
+        assert_eq!(
+            nagato,
+            vec![
+                "消失长门的幸福 壹 (凉宫春日的忧郁)",
+                "消失长门的幸福 贰 (凉宫春日的忧郁)",
+            ]
+        );
     }
 }
