@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicI64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -9,17 +12,18 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::{db::Database, scanner::ScanCoordinator};
+use crate::{db::Database, now_unix_ms, scanner::ScanCoordinator};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(1500);
 
-/// 管理所有已启用监听的书库根目录（带 1.5s 防抖聚合增量扫描）。
+/// 管理所有已启用监听的书库根目录（带 1.5s 防抖聚合增量扫描 + 应用内操作静默抑制窗口）。
 #[derive(Clone)]
 pub struct LibraryWatcher {
     db: Database,
     coordinator: ScanCoordinator,
     watchers: Arc<Mutex<HashMap<i64, RecommendedWatcher>>>,
     tx: mpsc::UnboundedSender<i64>,
+    suppress_until_ms: Arc<AtomicI64>,
 }
 
 impl LibraryWatcher {
@@ -27,6 +31,8 @@ impl LibraryWatcher {
         let (tx, mut rx) = mpsc::unbounded_channel::<i64>();
         let db_bg = db.clone();
         let coord_bg = coordinator.clone();
+        let suppress_until_ms = Arc::new(AtomicI64::new(0));
+        let suppress_bg = Arc::clone(&suppress_until_ms);
 
         tokio::spawn(async move {
             while let Some(first_root) = rx.recv().await {
@@ -48,7 +54,15 @@ impl LibraryWatcher {
                     }
                 }
 
+                if now_unix_ms() < suppress_bg.load(Ordering::SeqCst) {
+                    debug!("忽略应用内文件重组期间产生的文件监听扫描事件");
+                    continue;
+                }
+
                 for root_id in pending {
+                    if now_unix_ms() < suppress_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let db_task = db_bg.clone();
                     let coord_task = coord_bg.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -66,9 +80,19 @@ impl LibraryWatcher {
             coordinator,
             watchers: Arc::new(Mutex::new(HashMap::new())),
             tx,
+            suppress_until_ms,
         };
         instance.sync_from_db();
         instance
+    }
+
+    /// 在应用内合法磁盘操作（合集拖入/拖出/新建/撤销、移动、重命名等）前后延长静默窗口，
+    /// 避免 Windows 文件监听器紧接着发起无意义的全盘重扫与 DB 锁争用。
+    pub fn suppress_for(&self, duration: Duration) {
+        let target = now_unix_ms() + duration.as_millis() as i64;
+        let _ = self
+            .suppress_until_ms
+            .fetch_max(target, Ordering::SeqCst);
     }
 
     /// 按数据库 `library_roots` 中的 `watch_enabled` 同步监听集合。
@@ -122,7 +146,11 @@ impl LibraryWatcher {
         }
 
         let tx = self.tx.clone();
+        let suppress_cb = Arc::clone(&self.suppress_until_ms);
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if now_unix_ms() < suppress_cb.load(Ordering::SeqCst) {
+                return;
+            }
             if let Ok(event) = res {
                 let relevant = matches!(
                     event.kind,

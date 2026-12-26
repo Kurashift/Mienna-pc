@@ -364,14 +364,66 @@ export function WorkDetailView({
     | { kind: "rename_work"; initial: string }
     | { kind: "translate_chapter"; chapter: ChapterItem }
     | { kind: "translate_folder"; folder: ChapterFolderItem }
-    | {
-        kind: "create_folder";
-        chapterIds: number[];
-        initial: string;
-        targetCustomOrder?: number;
-      }
-    | null
+      | {
+          kind: "create_folder";
+          chapterIds: number[];
+          draggedIds: number[];
+          targetChapterId: number;
+          standbyOrder: number[];
+          initial: string;
+          targetCustomOrder?: number;
+        }
+      | null
   >(null);
+
+  // 移出/移入/确认新建合集异步 I/O 期间的乐观隐藏 ID（不含弹窗待命态，待命态保留原地虚线槽不重排）
+  const [pendingHiddenIds, setPendingHiddenIds] = useState<ReadonlySet<number>>(
+    () => new Set(),
+  );
+
+  // 移出/移入松手第 1 拍（0->170ms）：浮空卡片加速弧线飞入目标并缩入
+  const [consumedGhost, setConsumedGhost] = useState<{
+    id: number;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    opacity: number;
+    targetDx: number;
+    targetDy: number;
+    coverUrl: string;
+    title: string;
+    stackCount: number;
+    isList: boolean;
+    aboveHeader: boolean;
+  } | null>(null);
+  const consumedGhostRef = useRef<HTMLDivElement | null>(null);
+
+  // 第 2 拍撞击脉冲（移入已有合集 -> 145ms 卡点 Q弹吞咽 + 扫光 + 话数跳动 + +N；新建确认 -> 聚合成团绽放）
+  const [folderPulse, setFolderPulse] = useState<{
+    folderId: number;
+    kind: "swallow" | "born";
+    count: number;
+    key: number;
+  } | null>(null);
+
+  // 顶栏「移出合集」两拍接住脉冲：waiting（0->135ms 等卡片飞入）-> impact（135->480ms 向左轻送回弹再淡出）
+  const [exitCatchPulse, setExitCatchPulse] = useState<{
+    count: number;
+    phase: "waiting" | "impact";
+    key: number;
+  } | null>(null);
+  // 移出合集最后一篇、合集自动消失退回顶层时的柔顺过场状态（fade-out -> 切回顶层 -> fade-in + 移出篇目落位高亮）
+  const [folderExitTransition, setFolderExitTransition] = useState<
+    "idle" | "exiting" | "entering"
+  >("idle");
+  const [landedChapterPulse, setLandedChapterPulse] = useState<{
+    ids: ReadonlySet<number>;
+    key: number;
+  } | null>(null);
+
+  // 顶栏淡出后合集话数胶囊跳动提示（确认话数已减少）
+  const [headerCountPopKey, setHeaderCountPopKey] = useState<number>(0);
   const [confirmTrash, setConfirmTrash] = useState<
     | { kind: "work"; title: string; path: string }
     | { kind: "chapter"; chapter: ChapterItem; path: string }
@@ -434,7 +486,7 @@ export function WorkDetailView({
     new Map(),
   );
   const prevOrderSigRef = useRef<string>("");
-  const flipCleanupRef = useRef<Map<HTMLElement, () => void>>(new Map());
+  const flipAnimationsRef = useRef<Map<HTMLElement, Animation>>(new Map());
 
   useEffect(() => {
     setScopeFilter(initialScopeFromMark(initialMarkFilter));
@@ -443,8 +495,94 @@ export function WorkDetailView({
     prevFolderRelRef.current = null;
     setActiveFolderRelPath(null);
     setOptimisticOrder(null);
+    setPendingHiddenIds(new Set());
+    setConsumedGhost(null);
+    setFolderPulse(null);
+    setExitCatchPulse(null);
+    setFolderExitTransition("idle");
+    setLandedChapterPulse(null);
     setPendingFolderSwipe(null);
   }, [initialMarkFilter, workId]);
+
+  useEffect(() => {
+    if (!folderPulse) return;
+    const timer = window.setTimeout(() => setFolderPulse(null), 740);
+    return () => window.clearTimeout(timer);
+  }, [folderPulse]);
+
+  useEffect(() => {
+    if (!landedChapterPulse) return;
+    const timer = window.setTimeout(() => setLandedChapterPulse(null), 620);
+    return () => window.clearTimeout(timer);
+  }, [landedChapterPulse]);
+
+  useEffect(() => {
+    if (folderExitTransition !== "entering") return;
+    const timer = window.setTimeout(() => setFolderExitTransition("idle"), 260);
+    return () => window.clearTimeout(timer);
+  }, [folderExitTransition]);
+
+  useEffect(() => {
+    if (!exitCatchPulse) return;
+    if (exitCatchPulse.phase === "waiting") {
+      const t = window.setTimeout(() => {
+        setExitCatchPulse((cur) =>
+          cur && cur.key === exitCatchPulse.key
+            ? { ...cur, phase: "impact" }
+            : cur,
+        );
+      }, 135);
+      return () => window.clearTimeout(t);
+    }
+    const doneTimer = window.setTimeout(() => {
+      setExitCatchPulse(null);
+      setHeaderCountPopKey(Date.now());
+    }, 360);
+    return () => window.clearTimeout(doneTimer);
+  }, [exitCatchPulse]);
+
+  // 移出/移入松手第 1 拍（0->175ms）：精准加速弧线飞入目标中心，与 145ms 第 2 拍撞击严丝合缝接力
+  useLayoutEffect(() => {
+    if (!consumedGhost) return;
+    const el = consumedGhostRef.current;
+    if (!el) return;
+    const anim = el.animate(
+      [
+        {
+          transform: "translate3d(0, 0, 0) scale(1) rotate(0deg)",
+          opacity: consumedGhost.opacity,
+          offset: 0,
+        },
+        {
+          transform: `translate3d(${consumedGhost.targetDx * 0.58}px, ${consumedGhost.targetDy * 0.58 - 10}px, 0) scale(0.54) rotate(-5deg)`,
+          opacity: Math.min(1, consumedGhost.opacity * 0.96),
+          offset: 0.55,
+        },
+        {
+          transform: `translate3d(${consumedGhost.targetDx}px, ${consumedGhost.targetDy}px, 0) scale(0.16) rotate(-8deg)`,
+          opacity: 0,
+          offset: 1,
+        },
+      ],
+      {
+        duration: 175,
+        easing: "cubic-bezier(0.32, 0, 0.25, 1)",
+        fill: "forwards",
+      },
+    );
+    let cancelled = false;
+    anim.onfinish = () => {
+      if (!cancelled) setConsumedGhost(null);
+    };
+    const fallback = window.setTimeout(() => {
+      if (!cancelled) setConsumedGhost(null);
+    }, 240);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(fallback);
+      anim.cancel();
+    };
+  }, [consumedGhost]);
 
   const openFolder = useCallback((relPath: string) => {
     savedTopScrollRef.current = {
@@ -985,7 +1123,10 @@ export function WorkDetailView({
     : `top:${workId}`;
 
   const handleCommitChapterOrder = useCallback(
-    (newOrderedIds: number[]) => {
+    (newOrderedIds: number[], fromMultiStack = false) => {
+      if (fromMultiStack) {
+        marquee.clearSelection();
+      }
       const prevIds = [...visibleGestureIds];
       const prevSortMode = detail?.work.chapter_sort_mode;
       const prevSortDir = detail?.work.chapter_sort_dir;
@@ -1072,6 +1213,7 @@ export function WorkDetailView({
       detail?.work.chapter_sort_dir,
       detail?.work.chapter_sort_mode,
       folders.length,
+      marquee,
       onNotify,
       onShowUndo,
       orderScopeKey,
@@ -1135,14 +1277,101 @@ export function WorkDetailView({
     [activeFolder, handleSetFolderCoverFromChapter],
   );
 
+  const triggerConsumedGhostFromRef = useCallback(
+    (
+      snap: {
+        left: number;
+        top: number;
+        width: number;
+        height: number;
+        opacity: number;
+        leadId: number;
+        stackIds: number[];
+        kind: "exit" | "absorb" | "create";
+        targetX?: number;
+        targetY?: number;
+      } | null,
+    ) => {
+      if (!snap) return;
+      const ch = snap.leadId > 0 ? chapterMap.get(snap.leadId) : undefined;
+      const fld =
+        snap.leadId < 0 ? folderByIdMap.get(-snap.leadId) : undefined;
+      if (!ch && !fld) return;
+      const centerX = snap.left + snap.width / 2;
+      const centerY = snap.top + snap.height / 2;
+      const rawDx = snap.targetX !== undefined ? snap.targetX - centerX : 0;
+      const rawDy = snap.targetY !== undefined ? snap.targetY - centerY : -24;
+      setConsumedGhost({
+        id: Date.now(),
+        left: snap.left,
+        top: snap.top,
+        width: snap.width,
+        height: snap.height,
+        opacity: snap.opacity,
+        targetDx: Math.max(-240, Math.min(240, rawDx)),
+        targetDy: Math.max(-240, Math.min(240, rawDy)),
+        coverUrl: fld
+          ? folderCoverUrl(fld.id, fld.cover_version)
+          : chapterCoverUrl(ch!.id, ch!.cover_version),
+        title: fld ? fld.display_title : ch!.display_title,
+        stackCount: snap.stackIds.length,
+        isList: chapterView === "list",
+        aboveHeader: snap.kind === "exit",
+      });
+    },
+    [chapterMap, folderByIdMap, chapterView],
+  );
+
+  const [delayedCollapseIds, setDelayedCollapseIds] = useState<
+    ReadonlySet<number>
+  >(() => new Set());
+
   const handleAbsorbChaptersIntoFolder = useCallback(
     (chapterIds: number[], targetFolderId: number) => {
       const folder = folderByIdMap.get(targetFolderId);
       const validIds = chapterIds.filter((id) => id > 0);
       if (!folder || validIds.length === 0) return;
+      // 第 1 拍（0->115ms）：原槽先保持安静空白占位，让眼睛专心看卡片飞进合集；
+      // 115ms 后再合拢空位，145ms 撞击瞬间触发合集吞咽回弹 + 柔光 + 话数跳动 + +N！
+      setDelayedCollapseIds((prev) => {
+        const next = new Set(prev);
+        for (const id of validIds) next.add(id);
+        return next;
+      });
+      const collapseTimer = window.setTimeout(() => {
+        setPendingHiddenIds((prev) => {
+          const next = new Set(prev);
+          for (const id of validIds) next.add(id);
+          return next;
+        });
+        setDelayedCollapseIds((prev) => {
+          const next = new Set(prev);
+          for (const id of validIds) next.delete(id);
+          return next;
+        });
+      }, 115);
+      window.setTimeout(() => {
+        setFolderPulse({
+          folderId: targetFolderId,
+          kind: "swallow",
+          count: validIds.length,
+          key: Date.now(),
+        });
+      }, 145);
       void absorbChaptersIntoFolder(targetFolderId, validIds)
         .then((res) => {
+          window.clearTimeout(collapseTimer);
           setDetail(res.detail);
+          setPendingHiddenIds((prev) => {
+            const next = new Set(prev);
+            for (const id of validIds) next.delete(id);
+            return next;
+          });
+          setDelayedCollapseIds((prev) => {
+            const next = new Set(prev);
+            for (const id of validIds) next.delete(id);
+            return next;
+          });
           marquee.clearSelection();
           const msg =
             res.moved_count > 1 ? `已移入 ${res.moved_count} 篇` : "已移入合集";
@@ -1156,9 +1385,20 @@ export function WorkDetailView({
             onNotify(msg);
           }
         })
-        .catch((err) =>
-          onNotify(err instanceof Error ? err.message : "移入合集失败"),
-        );
+        .catch((err) => {
+          window.clearTimeout(collapseTimer);
+          setPendingHiddenIds((prev) => {
+            const next = new Set(prev);
+            for (const id of validIds) next.delete(id);
+            return next;
+          });
+          setDelayedCollapseIds((prev) => {
+            const next = new Set(prev);
+            for (const id of validIds) next.delete(id);
+            return next;
+          });
+          onNotify(err instanceof Error ? err.message : "移入合集失败");
+        });
     },
     [folderByIdMap, marquee, onNotify, onShowUndo],
   );
@@ -1169,67 +1409,171 @@ export function WorkDetailView({
       const validIds = chapterIds.filter((id) => id > 0);
       if (validIds.length === 0) return;
       const prevFolderRel = activeFolder.rel_path;
+      const startedAt = performance.now();
+      const willLikelyEmpty = validIds.length >= activeFolder.episode_count;
+      // 第 1 拍先等卡片飞入顶栏按钮（waiting），135ms 撞击触发向左轻推回弹（impact）；原槽 115ms 后柔顺合拢
+      setExitCatchPulse({
+        count: validIds.length,
+        phase: "waiting",
+        key: Date.now(),
+      });
+      setDelayedCollapseIds((prev) => {
+        const next = new Set(prev);
+        for (const id of validIds) next.add(id);
+        return next;
+      });
+      const collapseTimer = window.setTimeout(() => {
+        setPendingHiddenIds((prev) => {
+          const next = new Set(prev);
+          for (const id of validIds) next.add(id);
+          return next;
+        });
+        setDelayedCollapseIds((prev) => {
+          const next = new Set(prev);
+          for (const id of validIds) next.delete(id);
+          return next;
+        });
+      }, 115);
+      // 若搬空整个合集，在向左轻推发力后（190ms）提前启动合集淡出过场，衔接无硬切
+      const preFadeTimer = willLikelyEmpty
+        ? window.setTimeout(() => setFolderExitTransition("exiting"), 190)
+        : null;
       void ejectChaptersFromFolder(activeFolder.id, validIds)
         .then((res) => {
-          setDetail(res.detail);
-          marquee.clearSelection();
-          if (res.folder_emptied) {
-            setActiveFolderRelPath(null);
-          }
-          const msg = res.folder_emptied
-            ? "已移出并清理空合集"
-            : res.moved_count > 1
-              ? `已移出 ${res.moved_count} 篇`
-              : "已移出合集";
-          if (res.undo_token) {
-            const token = res.undo_token;
-            const wasEmptied = res.folder_emptied;
-            onShowUndo(msg, async () => {
-              const undone = await undoFolderMove(token);
-              setDetail(undone.detail);
-              if (wasEmptied) {
-                setActiveFolderRelPath(prevFolderRel);
-              }
+          const finalize = () => {
+            window.clearTimeout(collapseTimer);
+            if (preFadeTimer !== null) window.clearTimeout(preFadeTimer);
+            setDetail(res.detail);
+            setPendingHiddenIds((prev) => {
+              const next = new Set(prev);
+              for (const id of validIds) next.delete(id);
+              return next;
             });
+            setDelayedCollapseIds((prev) => {
+              const next = new Set(prev);
+              for (const id of validIds) next.delete(id);
+              return next;
+            });
+            marquee.clearSelection();
+            if (res.folder_emptied) {
+              setActiveFolderRelPath(null);
+              setFolderExitTransition("entering");
+              setLandedChapterPulse({
+                ids: new Set(validIds),
+                key: Date.now(),
+              });
+            } else {
+              setFolderExitTransition("idle");
+            }
+            const msg = res.folder_emptied
+              ? "已移出并清理空合集"
+              : res.moved_count > 1
+                ? `已移出 ${res.moved_count} 篇`
+                : "已移出合集";
+            if (res.undo_token) {
+              const token = res.undo_token;
+              const wasEmptied = res.folder_emptied;
+              onShowUndo(msg, async () => {
+                const undone = await undoFolderMove(token);
+                setDetail(undone.detail);
+                if (wasEmptied) {
+                  setActiveFolderRelPath(prevFolderRel);
+                }
+              });
+            } else {
+              onNotify(msg);
+            }
+          };
+
+          if (res.folder_emptied) {
+            // 留足 360ms 让卡片飞入顶栏 + 向左轻推 + 合集淡出顺滑播完，绝不在 40ms 时生硬闪切到作品顶层
+            const elapsed = performance.now() - startedAt;
+            if (preFadeTimer === null && elapsed < 190) {
+              window.setTimeout(
+                () => setFolderExitTransition("exiting"),
+                190 - elapsed,
+              );
+            } else if (preFadeTimer === null) {
+              setFolderExitTransition("exiting");
+            }
+            const remainMs = Math.max(0, 360 - elapsed);
+            if (remainMs > 16) {
+              window.setTimeout(finalize, remainMs);
+            } else {
+              finalize();
+            }
           } else {
-            onNotify(msg);
+            finalize();
           }
         })
-        .catch((err) =>
-          onNotify(err instanceof Error ? err.message : "移出合集失败"),
-        );
+        .catch((err) => {
+          window.clearTimeout(collapseTimer);
+          if (preFadeTimer !== null) window.clearTimeout(preFadeTimer);
+          setFolderExitTransition("idle");
+          setPendingHiddenIds((prev) => {
+            const next = new Set(prev);
+            for (const id of validIds) next.delete(id);
+            return next;
+          });
+          setDelayedCollapseIds((prev) => {
+            const next = new Set(prev);
+            for (const id of validIds) next.delete(id);
+            return next;
+          });
+          onNotify(err instanceof Error ? err.message : "移出合集失败");
+        });
     },
     [activeFolder, marquee, onNotify, onShowUndo],
   );
 
   const handlePromptStackCreateFolder = useCallback(
-    (draggedChapterId: number, targetChapterId: number) => {
-      const dragged = chapterMap.get(draggedChapterId);
+    (
+      draggedChapterIds: number[],
+      targetChapterId: number,
+      frozenOrder: number[],
+    ) => {
       const target = chapterMap.get(targetChapterId);
-      if (!dragged || !target) return;
-      const initial = suggestFolderName(
-        [target.display_title, dragged.display_title],
-        target.display_title,
+      if (!target) return;
+      const validDraggedIds = draggedChapterIds.filter(
+        (id) => id > 0 && id !== targetChapterId && chapterMap.has(id),
       );
+      const combinedSet = new Set<number>([targetChapterId, ...validDraggedIds]);
+      const orderedIdsInView = visibleGestureIds.filter(
+        (id) => id > 0 && combinedSet.has(id),
+      );
+      const finalChapterIds =
+        orderedIdsInView.length >= 2
+          ? orderedIdsInView
+          : Array.from(combinedSet);
+      if (finalChapterIds.length < 2) return;
+      const titles = finalChapterIds
+        .map((id) => chapterMap.get(id)?.display_title)
+        .filter((t): t is string => Boolean(t));
+      const initial = suggestFolderName(titles, target.display_title);
       setPromptAction({
         kind: "create_folder",
-        chapterIds: [targetChapterId, draggedChapterId],
+        chapterIds: finalChapterIds,
+        draggedIds: validDraggedIds,
+        targetChapterId,
+        standbyOrder: frozenOrder,
         initial,
         targetCustomOrder: target.custom_order,
       });
     },
-    [chapterMap],
+    [chapterMap, visibleGestureIds],
   );
 
   const folderDragOpsEnabled =
     getLibrarySourceMode() === "local" &&
     Boolean(detail && !detail.work.is_single_chapter);
 
-  // 共享能力：篇目/文件夹卡片三态零冲突指针状态机（短按打开 / 左右横滑快捷标记 / 拖拽换位、换封面与三层合集拖进拖出）
+  const consumedGhostCallbackRef = useRef<() => void>(() => {});
+
+  // 共享能力：篇目/文件夹卡片三态零冲突指针状态机（短按打开 / 左右横滑快捷标记 / 单卡及多选成堆拖拽换位、换封面与三层合集拖进拖出）
   const gestures = useChapterGestures({
     containerRef: chapterScrollRef,
     orderedIds: visibleGestureIds,
-    disabled: marquee.selectionMode,
+    selectedIds: marquee.selectedIds,
     reorderEnabled: visibleGestureIds.length > 1,
     coverDropEnabled: true,
     folderOpsEnabled: folderDragOpsEnabled,
@@ -1239,11 +1583,24 @@ export function WorkDetailView({
     onCommitOrder: handleCommitChapterOrder,
     onDropOnWorkCover: handleSetWorkCoverFromChapter,
     onDropOnFolderCover: handleDropOnActiveFolderCover,
-    onDropOnFolderExit: (cid) => handleEjectChaptersFromActiveFolder([cid]),
-    onAbsorbIntoFolder: (cid, targetFolderId) =>
-      handleAbsorbChaptersIntoFolder([cid], targetFolderId),
-    onStackCreateFolder: handlePromptStackCreateFolder,
+    onDropOnFolderExit: (cids) => {
+      consumedGhostCallbackRef.current();
+      handleEjectChaptersFromActiveFolder(cids);
+    },
+    onAbsorbIntoFolder: (cids, targetFolderId) => {
+      consumedGhostCallbackRef.current();
+      handleAbsorbChaptersIntoFolder(cids, targetFolderId);
+    },
+    onStackCreateFolder: (cids, targetId, frozenOrder) => {
+      handlePromptStackCreateFolder(cids, targetId, frozenOrder);
+    },
   });
+
+  consumedGhostCallbackRef.current = () => {
+    const snap = gestures.lastConsumedOverlayRef.current;
+    gestures.lastConsumedOverlayRef.current = null;
+    triggerConsumedGhostFromRef(snap);
+  };
 
   const detailNavCount = activeFolder
     ? displayedChapters.length
@@ -1282,32 +1639,91 @@ export function WorkDetailView({
     onCommitOrder: handleCommitChapterOrder,
   });
 
-  // 拖拽/键盘重排时的实时预览列表（优先指针拖拽态 → 键盘抓起态 → 松手乐观锁定态 → 后端序）
+  // 拖拽/键盘重排/新建合集待命时的实时预览列表（待命态保持冻结顺序不提前重排）
   const activePreviewIds =
     gestures.reorderState?.previewIds ??
     kbReorder.reorderState?.previewIds ??
+    (promptAction?.kind === "create_folder"
+      ? promptAction.standbyOrder
+      : null) ??
     (optimisticOrder?.scopeKey === orderScopeKey ? optimisticOrder.ids : null);
 
+  // 仅已确认提交的移入/移出/新建异步 I/O 期间从网格合拢移除；
+  // 叠放命名弹窗待命期间绝不移除卡片（方向 A：原槽保持安静虚线占位，目标卡原位显示叠牌预览）。
+  const effectiveHiddenIds =
+    pendingHiddenIds.size > 0 ? pendingHiddenIds : null;
+
+  const pendingCreateTargetChapterId =
+    promptAction?.kind === "create_folder"
+      ? promptAction.targetChapterId
+      : null;
+
+  const pendingCreateDraggedIdSet = useMemo(() => {
+    if (promptAction?.kind !== "create_folder") return null;
+    return new Set(promptAction.draggedIds);
+  }, [promptAction]);
+
+  const pendingCreateStackCovers = useMemo(() => {
+    if (promptAction?.kind !== "create_folder") return [];
+    return promptAction.draggedIds
+      .slice(0, 2)
+      .map((id) => {
+        const ch = chapterMap.get(id);
+        return ch ? chapterCoverUrl(ch.id, ch.cover_version) : null;
+      })
+      .filter((u): u is string => Boolean(u));
+  }, [promptAction, chapterMap]);
+
+  const pendingCreateTotalCount =
+    promptAction?.kind === "create_folder" ? promptAction.chapterIds.length : 0;
+
   const renderedChapters = useMemo(() => {
-    if (!activePreviewIds) return displayedChapters;
-    const out: ChapterItem[] = [];
-    for (const id of activePreviewIds) {
-      const ch = chapterMap.get(id);
-      if (ch) out.push(ch);
-    }
-    return out.length === displayedChapters.length ? out : displayedChapters;
-  }, [activePreviewIds, displayedChapters, chapterMap]);
+    const base = (() => {
+      if (!activePreviewIds) return displayedChapters;
+      const out: ChapterItem[] = [];
+      for (const id of activePreviewIds) {
+        const ch = chapterMap.get(id);
+        if (ch) out.push(ch);
+      }
+      const expectedLen = gestures.reorderState
+        ? activePreviewIds.length
+        : displayedChapters.length;
+      return out.length === expectedLen ? out : displayedChapters;
+    })();
+    if (!effectiveHiddenIds || gestures.reorderState) return base;
+    return base.filter((ch) => !effectiveHiddenIds.has(ch.id));
+  }, [
+    activePreviewIds,
+    displayedChapters,
+    chapterMap,
+    gestures.reorderState,
+    effectiveHiddenIds,
+  ]);
 
   const renderedTopEntries = useMemo(() => {
     if (activeFolder) return [];
-    if (!activePreviewIds) return topEntries;
-    const out: TopEntryItem[] = [];
-    for (const id of activePreviewIds) {
-      const item = topEntryMap.get(id);
-      if (item) out.push(item);
-    }
-    return out.length === topEntries.length ? out : topEntries;
-  }, [activeFolder, activePreviewIds, topEntries, topEntryMap]);
+    const base = (() => {
+      if (!activePreviewIds) return topEntries;
+      const out: TopEntryItem[] = [];
+      for (const id of activePreviewIds) {
+        const item = topEntryMap.get(id);
+        if (item) out.push(item);
+      }
+      const expectedLen = gestures.reorderState
+        ? activePreviewIds.length
+        : topEntries.length;
+      return out.length === expectedLen ? out : topEntries;
+    })();
+    if (!effectiveHiddenIds || gestures.reorderState) return base;
+    return base.filter((entry) => !effectiveHiddenIds.has(entry.gestureId));
+  }, [
+    activeFolder,
+    activePreviewIds,
+    topEntries,
+    topEntryMap,
+    gestures.reorderState,
+    effectiveHiddenIds,
+  ]);
 
   confirmDetailIndexRef.current = (idx: number) => {
     if (!detail) return;
@@ -1392,13 +1808,15 @@ export function WorkDetailView({
     [activeFolder, chapterView, renderedChapters, renderedTopEntries],
   );
 
-  // FLIP 卡片位移动效：直接基于 offsetParent（chapterScrollRef）的纯布局坐标 offsetLeft/offsetTop 计算，
-  // 永不清空其他行正在进行中的动画，只对本轮真正换槽的 1~几张卡片做 DOMMatrix 无缝接力滑行。
+  // FLIP 卡片位移动效：完全基于原生 Web Animations API（el.animate），0 rAF 竞态、0 强制同步回流、
+  // 永不因连续快速重渲染 cancelAnimationFrame 导致卡片卡死或瞬间跳变；其他未换槽卡片的动画绝不被打断。
   useLayoutEffect(() => {
     const container = chapterScrollRef.current;
     if (!container) return;
-    const cleanups = flipCleanupRef.current;
-    const nodes = container.querySelectorAll<HTMLElement>("[data-chapter-card-id]");
+    const runningAnims = flipAnimationsRef.current;
+    const nodes = container.querySelectorAll<HTMLElement>(
+      "[data-chapter-card-id]",
+    );
     const nextRects = new Map<number, { left: number; top: number }>();
     const prevRects = flipRectsRef.current;
     const prevSig = prevOrderSigRef.current;
@@ -1406,13 +1824,14 @@ export function WorkDetailView({
       const idx = sig.lastIndexOf(":");
       return idx >= 0 ? sig.slice(0, idx) : sig;
     };
-    const sameScope = prevSig !== "" && scopeOf(prevSig) === scopeOf(renderedOrderSig);
+    const sameScope =
+      prevSig !== "" && scopeOf(prevSig) === scopeOf(renderedOrderSig);
     const orderChanged = sameScope && prevSig !== renderedOrderSig;
 
-    // 切换视图（网格/列表）或进出合集时，才统一清理旧作用域残留动画
+    // 切换视图（网格/列表）或进出合集时，统一清理旧作用域残留动画
     if (!sameScope && prevSig !== "") {
-      cleanups.forEach((fn) => fn());
-      cleanups.clear();
+      runningAnims.forEach((anim) => anim.cancel());
+      runningAnims.clear();
     }
 
     const draggedId = gestures.reorderState?.draggedId ?? null;
@@ -1421,29 +1840,33 @@ export function WorkDetailView({
     if (droppedOverlay) {
       gestures.lastDroppedRectRef.current = null;
     }
+    const droppedIdSet = droppedOverlay ? new Set(droppedOverlay.ids) : null;
 
     const animatedNodes: Array<{
       el: HTMLElement;
       dx: number;
       dy: number;
+      startScale: number;
+      startOpacity: number;
       elevated: boolean;
+      durationMs: number;
     }> = [];
 
-    // 只读阶段：读取每张卡的纯布局坐标 offsetLeft/offsetTop（不受 CSS transform 和 scrollTop 影响，
-    // 也不打断其他行正在进行的 340ms 滑行动画）
+    // 只读阶段：读取纯布局坐标 offsetLeft/offsetTop 与当前合成器矩阵（不修改任何样式，零布局抖动）
     nodes.forEach((node) => {
       const cid = Number(node.dataset.chapterCardId);
       if (!Number.isFinite(cid)) return;
       const layoutPos = { left: node.offsetLeft, top: node.offsetTop };
       nextRects.set(cid, layoutPos);
 
-      if (droppedOverlay && cid === droppedOverlay.id) {
+      if (droppedOverlay && droppedIdSet?.has(cid)) {
         const rect = node.getBoundingClientRect();
         let curTx = 0;
         let curTy = 0;
-        if (node.style.transform) {
+        const computed = window.getComputedStyle(node).transform;
+        if (computed && computed !== "none") {
           try {
-            const m = new DOMMatrixReadOnly(window.getComputedStyle(node).transform);
+            const m = new DOMMatrixReadOnly(computed);
             curTx = m.m41;
             curTy = m.m42;
           } catch {
@@ -1454,8 +1877,23 @@ export function WorkDetailView({
         const targetViewportTop = rect.top - curTy;
         const dx = droppedOverlay.left - targetViewportLeft;
         const dy = droppedOverlay.top - targetViewportTop;
-        if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
-          animatedNodes.push({ el: node, dx, dy, elevated: true });
+        const scaleDiff = Math.abs(droppedOverlay.scale - 1);
+        const opacityDiff = Math.abs(droppedOverlay.opacity - 1);
+        if (
+          Math.abs(dx) > 1 ||
+          Math.abs(dy) > 1 ||
+          scaleDiff > 0.03 ||
+          opacityDiff > 0.03
+        ) {
+          animatedNodes.push({
+            el: node,
+            dx,
+            dy,
+            startScale: droppedOverlay.scale,
+            startOpacity: droppedOverlay.opacity,
+            elevated: true,
+            durationMs: 280,
+          });
         }
         return;
       }
@@ -1465,14 +1903,15 @@ export function WorkDetailView({
         if (!prev) return;
         const layoutDx = prev.left - layoutPos.left;
         const layoutDy = prev.top - layoutPos.top;
-        // 槽位未变的卡片（例如第一行还在柔和滑行的卡片）完全不碰它，让它自然播完！
+        // 槽位未变的卡片（例如第一行还在柔和滑行的卡片）完全不碰它，让它自然播完
         if (Math.abs(layoutDx) <= 0.5 && Math.abs(layoutDy) <= 0.5) return;
 
         let curTx = 0;
         let curTy = 0;
-        if (node.style.transform) {
+        const computed = window.getComputedStyle(node).transform;
+        if (computed && computed !== "none") {
           try {
-            const m = new DOMMatrixReadOnly(window.getComputedStyle(node).transform);
+            const m = new DOMMatrixReadOnly(computed);
             curTx = m.m41;
             curTy = m.m42;
           } catch {
@@ -1482,7 +1921,15 @@ export function WorkDetailView({
         const dx = layoutDx + curTx;
         const dy = layoutDy + curTy;
         if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) {
-          animatedNodes.push({ el: node, dx, dy, elevated: false });
+          animatedNodes.push({
+            el: node,
+            dx,
+            dy,
+            startScale: 1,
+            startOpacity: 1,
+            elevated: false,
+            durationMs: 340,
+          });
         }
       }
     });
@@ -1492,59 +1939,55 @@ export function WorkDetailView({
 
     if (animatedNodes.length === 0) return;
 
-    // 只写阶段：仅解绑本轮真正换槽的这 1~几张卡的旧监听器，施加重定向起始位移
+    // 同步启动原生 WAAPI 动画：零 rAF 排队延迟、零 cancelAnimationFrame 丢动画竞态
     for (let i = 0; i < animatedNodes.length; i++) {
-      const { el, dx, dy, elevated } = animatedNodes[i];
-      const prevDetach = cleanups.get(el);
-      if (prevDetach) {
-        prevDetach();
-        cleanups.delete(el);
+      const { el, dx, dy, startScale, startOpacity, elevated, durationMs } =
+        animatedNodes[i];
+      const prevAnim = runningAnims.get(el);
+      if (prevAnim) {
+        prevAnim.cancel();
+        runningAnims.delete(el);
       }
-      if (elevated) el.style.zIndex = "30";
-      el.style.willChange = "transform";
-      el.style.transition = "none";
-      el.style.transform = `translate3d(${dx}px, ${dy}px, 0)`;
+      if (elevated) {
+        el.style.zIndex = "30";
+      }
+      const fromTransform =
+        Math.abs(startScale - 1) > 0.02
+          ? `translate3d(${dx}px, ${dy}px, 0) scale(${startScale})`
+          : `translate3d(${dx}px, ${dy}px, 0)`;
+      const keyframes: Keyframe[] =
+        Math.abs(startOpacity - 1) > 0.02
+          ? [
+              { transform: fromTransform, opacity: startOpacity },
+              { transform: "translate3d(0, 0, 0) scale(1)", opacity: 1 },
+            ]
+          : [
+              { transform: fromTransform },
+              { transform: "translate3d(0, 0, 0)" },
+            ];
+      const anim = el.animate(keyframes, {
+        duration: durationMs,
+        easing: elevated
+          ? "cubic-bezier(0.22, 1, 0.36, 1)"
+          : "cubic-bezier(0.32, 0.04, 0.22, 1)",
+      });
+      runningAnims.set(el, anim);
+      const cleanup = () => {
+        if (runningAnims.get(el) === anim) {
+          runningAnims.delete(el);
+          if (elevated) {
+            el.style.zIndex = "";
+          }
+        }
+      };
+      anim.onfinish = cleanup;
+      anim.oncancel = cleanup;
     }
-
-    // 刷一帧起始偏移，再以接近手机端临界阻尼弹簧的柔和曲线滑入新槽
-    void animatedNodes[0].el.getBoundingClientRect();
-    const raf = window.requestAnimationFrame(() => {
-      for (const { el, elevated } of animatedNodes) {
-        const durationMs = elevated ? 260 : 340;
-        el.style.transition = `transform ${durationMs}ms cubic-bezier(0.32, 0.04, 0.22, 1)`;
-        el.style.transform = "translate3d(0, 0, 0)";
-        let done = false;
-        const finishStyles = () => {
-          if (done) return;
-          done = true;
-          window.clearTimeout(fallbackTimer);
-          el.style.transition = "";
-          el.style.transform = "";
-          el.style.willChange = "";
-          if (elevated) el.style.zIndex = "";
-          el.removeEventListener("transitionend", onEnd);
-          cleanups.delete(el);
-        };
-        const detachOnly = () => {
-          if (done) return;
-          done = true;
-          window.clearTimeout(fallbackTimer);
-          el.removeEventListener("transitionend", onEnd);
-          cleanups.delete(el);
-        };
-        const onEnd = (ev: TransitionEvent) => {
-          if (ev.target !== el || ev.propertyName !== "transform") return;
-          finishStyles();
-        };
-        const fallbackTimer = window.setTimeout(finishStyles, durationMs + 80);
-        el.addEventListener("transitionend", onEnd);
-        cleanups.set(el, detachOnly);
-      }
-    });
-    return () => {
-      window.cancelAnimationFrame(raf);
-    };
-  }, [renderedOrderSig, gestures.reorderState?.draggedId]);
+  }, [
+    renderedOrderSig,
+    gestures.reorderState?.draggedId,
+    pendingCreateTargetChapterId,
+  ]);
 
   const handlePatchChapterPrefs = async (patch: {
     chapter_sort_mode?: ChapterSortMode;
@@ -1743,6 +2186,11 @@ export function WorkDetailView({
   };
 
   const isChapterDragging = Boolean(gestures.reorderState);
+  const dragStackIds = gestures.reorderState?.stackIds ?? [];
+  const dragStackCount = dragStackIds.length;
+  const isMultiStackDragging = dragStackCount > 1;
+  const isSingleChapterDragging = isChapterDragging && !isMultiStackDragging;
+  const dragStackHasFolder = dragStackIds.some((id) => id < 0);
 
   if (loading && !detail) {
     return (
@@ -2268,6 +2716,10 @@ export function WorkDetailView({
     const swipe =
       gestures.swipeState?.id === ch.id ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === ch.id;
+    const isDelayedCollapseHole = delayedCollapseIds.has(ch.id);
+    const isCreateStandbySlot = Boolean(pendingCreateDraggedIdSet?.has(ch.id));
+    const isCreateStandbyTarget = pendingCreateTargetChapterId === ch.id;
+    const isLandedPulse = Boolean(landedChapterPulse?.ids.has(ch.id));
     const isKbGrabbed = kbReorder.reorderState?.grabbedId === ch.id;
     const isChCoverHover =
       coverHoverTarget?.kind === "chapter" && coverHoverTarget.id === ch.id;
@@ -2308,23 +2760,61 @@ export function WorkDetailView({
             chapter: ch,
           });
         }}
-        className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow,scale] duration-150 select-none ${
-          isDragged
+        className={`group relative flex cursor-pointer flex-col rounded transition-[box-shadow,scale] duration-150 select-none ${
+          isDragged || isDelayedCollapseHole
             ? "pointer-events-none opacity-0"
-            : gestures.reorderState?.creatingFolderWithChapterId === ch.id
-              ? "z-20 scale-[1.04] rounded-lg bg-primary/10 ring-2 ring-primary ring-offset-2 ring-offset-background"
-              : gestures.reorderState?.dwellTargetId === ch.id
-                ? "rounded-lg ring-1 ring-primary/60"
-                : isKbGrabbed
-                  ? "z-20 scale-[1.035] rounded-lg ring-2 ring-primary ring-offset-2 ring-offset-background shadow-[0_12px_28px_rgba(0,0,0,0.48)]"
-                  : isSelected
-                    ? SELECTED_GRID_CARD_CLASS
-                    : isChCoverHover
-                      ? "ring-2 ring-primary"
-                      : ""
+            : isCreateStandbySlot
+              ? "pointer-events-none"
+              : isLandedPulse
+                ? "z-20 rounded-lg animate-chapter-landed"
+                : isCreateStandbyTarget
+                ? "z-20 scale-[1.03] rounded-lg"
+                : gestures.reorderState?.creatingFolderWithChapterId === ch.id
+                  ? "z-20 scale-[1.04] rounded-lg bg-primary/10 ring-2 ring-primary ring-offset-2 ring-offset-background"
+                  : gestures.reorderState?.dwellTargetId === ch.id
+                    ? "rounded-lg ring-1 ring-primary/60"
+                    : isKbGrabbed
+                      ? "z-20 scale-[1.035] rounded-lg ring-2 ring-primary ring-offset-2 ring-offset-background shadow-[0_12px_28px_rgba(0,0,0,0.48)]"
+                      : isSelected
+                        ? SELECTED_GRID_CARD_CLASS
+                        : isChCoverHover
+                          ? "ring-2 ring-primary"
+                          : ""
         }`}
       >
-        <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
+        <div className="relative aspect-[2/3] w-full">
+          {isCreateStandbySlot ? (
+            <div className="h-full w-full rounded-lg border-2 border-dashed border-outline-variant/55 bg-surface-container/35" />
+          ) : (
+            <>
+              {/* 方向 A 原地叠牌待命：被拖卡片真实封面斜向叠在目标卡背后，一眼看出正在一起等命名 */}
+              {isCreateStandbyTarget && pendingCreateStackCovers[1] && (
+                <div className="pointer-events-none absolute inset-0 -translate-x-2 translate-y-1.5 -rotate-[6deg] overflow-hidden rounded-lg border border-surface/75 bg-surface-container-high shadow-md">
+                  <CoverImage
+                    src={pendingCreateStackCovers[1]}
+                    alt=""
+                    eager
+                    className="h-full w-full opacity-85"
+                  />
+                </div>
+              )}
+              {isCreateStandbyTarget && pendingCreateStackCovers[0] && (
+                <div className="pointer-events-none absolute inset-0 translate-x-2 translate-y-1 rotate-[5.5deg] overflow-hidden rounded-lg border border-surface/85 bg-surface-container-highest shadow-lg">
+                  <CoverImage
+                    src={pendingCreateStackCovers[0]}
+                    alt=""
+                    eager
+                    className="h-full w-full opacity-95"
+                  />
+                </div>
+              )}
+              <div
+                className={`relative h-full w-full overflow-hidden rounded bg-surface-container ${
+                  isCreateStandbyTarget
+                    ? "shadow-xl outline-2 outline-dashed outline-offset-2 outline-primary"
+                    : ""
+                }`}
+              >
           {swipe && swipe.dx !== 0 && (
             <div
               className={`absolute inset-0 flex items-center px-3 text-xs font-medium ${
@@ -2386,7 +2876,11 @@ export function WorkDetailView({
               </div>
             )}
 
-            {gestures.reorderState?.creatingFolderWithChapterId === ch.id ? (
+            {isCreateStandbyTarget ? (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-primary/94 px-1.5 py-0.5 text-center text-[10px] font-semibold text-on-primary">
+                待新建 · {pendingCreateTotalCount} 篇
+              </div>
+            ) : gestures.reorderState?.creatingFolderWithChapterId === ch.id ? (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-primary/92 px-1.5 py-0.5 text-center text-[10px] font-semibold text-on-primary">
                 新建合集
               </div>
@@ -2403,6 +2897,13 @@ export function WorkDetailView({
             ) : null}
 
             {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
+
+            {isLandedPulse && landedChapterPulse && (
+              <div
+                key={`landed-sheen-${landedChapterPulse.key}`}
+                className="pointer-events-none absolute inset-y-0 -left-1/3 z-10 w-1/2 bg-gradient-to-r from-transparent via-white/42 to-transparent animate-sheen-sweep"
+              />
+            )}
 
             {marquee.selectionMode && (
               <div
@@ -2461,9 +2962,14 @@ export function WorkDetailView({
               </div>
             )}
           </div>
+              </div>
+            </>
+          )}
         </div>
 
-        {renderChapterTitle(ch, idx, "grid")}
+        <div className={isCreateStandbySlot ? "opacity-0" : ""}>
+          {renderChapterTitle(ch, idx, "grid")}
+        </div>
       </article>
     );
   };
@@ -2491,6 +2997,8 @@ export function WorkDetailView({
     const isKbGrabbed = kbReorder.reorderState?.grabbedId === gid;
     const isCoverHover =
       coverHoverTarget?.kind === "folder" && coverHoverTarget.id === folder.id;
+    const activePulse =
+      folderPulse && folderPulse.folderId === folder.id ? folderPulse : null;
 
     return (
       <article
@@ -2527,20 +3035,24 @@ export function WorkDetailView({
             chapters: eps,
           });
         }}
-        className={`group relative flex cursor-pointer flex-col rounded transition-[opacity,box-shadow,scale] duration-150 select-none ${
+        className={`group relative flex cursor-pointer flex-col rounded transition-[box-shadow,scale] duration-150 select-none ${
           isDragged
             ? "pointer-events-none opacity-0"
-            : gestures.reorderState?.absorbingFolderId === folder.id
-              ? "z-20 scale-[1.06] rounded-lg bg-primary/12 ring-2 ring-primary ring-offset-2 ring-offset-background"
-              : gestures.reorderState?.dwellTargetId === gid
-                ? "scale-[1.02] rounded-lg ring-1 ring-primary/65"
-                : isKbGrabbed
-                  ? "z-20 scale-[1.035] rounded-lg ring-2 ring-primary ring-offset-2 ring-offset-background shadow-[0_12px_28px_rgba(0,0,0,0.48)]"
-                  : isSelected
-                    ? SELECTED_GRID_CARD_CLASS
-                    : isCoverHover
-                      ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
-                      : ""
+            : activePulse?.kind === "swallow"
+              ? "z-20 rounded-lg animate-folder-swallow"
+              : activePulse?.kind === "born"
+                ? "z-20 rounded-lg animate-folder-born"
+                : gestures.reorderState?.absorbingFolderId === folder.id
+                  ? "z-20 scale-[1.06] rounded-lg bg-primary/12 ring-2 ring-primary ring-offset-2 ring-offset-background"
+                  : gestures.reorderState?.dwellTargetId === gid
+                    ? "scale-[1.02] rounded-lg ring-1 ring-primary/65"
+                    : isKbGrabbed
+                      ? "z-20 scale-[1.035] rounded-lg ring-2 ring-primary ring-offset-2 ring-offset-background shadow-[0_12px_28px_rgba(0,0,0,0.48)]"
+                      : isSelected
+                        ? SELECTED_GRID_CARD_CLASS
+                        : isCoverHover
+                          ? "ring-2 ring-primary ring-offset-2 ring-offset-background"
+                          : ""
         }`}
       >
         <div className="relative aspect-[2/3] w-full overflow-hidden rounded bg-surface-container">
@@ -2600,6 +3112,21 @@ export function WorkDetailView({
 
             {isSelected && <div className={SELECTED_COVER_TINT_CLASS} />}
 
+            {activePulse && (
+              <>
+                <div
+                  key={`sheen-${activePulse.key}`}
+                  className="pointer-events-none absolute inset-y-0 -left-1/3 z-10 w-1/2 bg-gradient-to-r from-transparent via-white/45 to-transparent animate-sheen-sweep"
+                />
+                <div
+                  key={activePulse.key}
+                  className="pointer-events-none absolute top-1/2 left-1/2 z-20 rounded-full bg-primary px-2.5 py-0.5 text-xs font-bold text-on-primary shadow-lg ring-2 ring-surface-container-high animate-plus-float"
+                >
+                  +{activePulse.count}
+                </div>
+              </>
+            )}
+
             {gestures.reorderState?.absorbingFolderId === folder.id ? (
               <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-primary/92 px-1.5 py-0.5 text-center text-[10px] font-semibold text-on-primary">
                 移入合集
@@ -2648,7 +3175,12 @@ export function WorkDetailView({
               </div>
             )}
 
-            <div className="absolute top-0 right-0 rounded-none rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg">
+            <div
+              key={activePulse ? `cnt-${activePulse.key}` : "cnt-idle"}
+              className={`absolute top-0 right-0 rounded-none rounded-bl bg-cover-badge-bg px-1.5 py-0.5 font-mono text-[10px] text-cover-badge-fg ${
+                activePulse ? "origin-top-right animate-count-pop" : ""
+              }`}
+            >
               {hasActiveFilter && matchedChapters.length < folder.episode_count
                 ? `命中 ${matchedChapters.length}/${folder.episode_count} 话`
                 : folder.read_episode_count > 0
@@ -2683,6 +3215,10 @@ export function WorkDetailView({
     const swipe =
       gestures.swipeState?.id === ch.id ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === ch.id;
+    const isDelayedCollapseHole = delayedCollapseIds.has(ch.id);
+    const isCreateStandbySlot = Boolean(pendingCreateDraggedIdSet?.has(ch.id));
+    const isCreateStandbyTarget = pendingCreateTargetChapterId === ch.id;
+    const isLandedPulse = Boolean(landedChapterPulse?.ids.has(ch.id));
     const isKbGrabbed = kbReorder.reorderState?.grabbedId === ch.id;
 
     return (
@@ -2721,16 +3257,22 @@ export function WorkDetailView({
             chapter: ch,
           });
         }}
-        className={`relative shrink-0 overflow-hidden transition-[opacity,box-shadow,background-color] duration-150 select-none ${
-          isDragged
+        className={`relative shrink-0 overflow-hidden transition-[box-shadow,background-color] duration-150 select-none ${
+          isDragged || isDelayedCollapseHole
             ? "pointer-events-none opacity-0"
-            : gestures.reorderState?.creatingFolderWithChapterId === ch.id
-              ? "z-20 bg-primary/14 ring-2 ring-inset ring-primary"
-              : gestures.reorderState?.dwellTargetId === ch.id
-                ? "bg-primary/6 ring-1 ring-inset ring-primary/50"
-                : isKbGrabbed
-                  ? "z-20 bg-primary/15 ring-2 ring-inset ring-primary shadow-md"
-                  : ""
+            : isCreateStandbySlot
+              ? "pointer-events-none rounded-lg border-2 border-dashed border-outline-variant/55 bg-surface-container/35"
+              : isLandedPulse
+                ? "z-20 rounded-lg animate-chapter-landed"
+                : isCreateStandbyTarget
+                ? "z-20 rounded-lg bg-primary/14 outline-2 outline-dashed -outline-offset-2 outline-primary"
+                : gestures.reorderState?.creatingFolderWithChapterId === ch.id
+                  ? "z-20 bg-primary/14 ring-2 ring-inset ring-primary"
+                  : gestures.reorderState?.dwellTargetId === ch.id
+                    ? "bg-primary/6 ring-1 ring-inset ring-primary/50"
+                    : isKbGrabbed
+                      ? "z-20 bg-primary/15 ring-2 ring-inset ring-primary shadow-md"
+                      : ""
         }`}
       >
         {swipe && swipe.dx !== 0 && (
@@ -2773,9 +3315,11 @@ export function WorkDetailView({
               : { transition: "transform 160ms ease-out" }
           }
           className={`group flex cursor-pointer items-center gap-3.5 px-4 py-2.5 transition-colors ${
-            isSelected
-              ? SELECTED_LIST_ROW_CLASS
-              : "bg-surface-container-low hover:bg-surface-container-high"
+            isCreateStandbySlot
+              ? "opacity-0"
+              : isSelected
+                ? SELECTED_LIST_ROW_CLASS
+                : "bg-surface-container-low hover:bg-surface-container-high"
           }`}
         >
           {marquee.selectionMode && (
@@ -2841,6 +3385,11 @@ export function WorkDetailView({
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {isCreateStandbyTarget && (
+              <span className="mr-1 rounded-full bg-primary px-2 py-0.5 text-[10px] font-semibold text-on-primary">
+                待新建 · {pendingCreateTotalCount} 篇
+              </span>
+            )}
             <button
               type="button"
               onClick={(e) => {
@@ -2911,6 +3460,8 @@ export function WorkDetailView({
     const swipe = gestures.swipeState?.id === gid ? gestures.swipeState : null;
     const isDragged = gestures.reorderState?.draggedId === gid;
     const isKbGrabbed = kbReorder.reorderState?.grabbedId === gid;
+    const activePulse =
+      folderPulse && folderPulse.folderId === folder.id ? folderPulse : null;
 
     return (
       <div
@@ -2947,16 +3498,20 @@ export function WorkDetailView({
             chapters: eps,
           });
         }}
-        className={`relative shrink-0 overflow-hidden transition-[opacity,box-shadow,background-color] duration-150 select-none ${
+        className={`relative shrink-0 overflow-hidden transition-[box-shadow,background-color] duration-150 select-none ${
           isDragged
             ? "pointer-events-none opacity-0"
-            : gestures.reorderState?.absorbingFolderId === folder.id
-              ? "z-20 bg-primary/14 ring-2 ring-inset ring-primary"
-              : gestures.reorderState?.dwellTargetId === gid
-                ? "bg-primary/6 ring-1 ring-inset ring-primary/50"
-                : isKbGrabbed
-                  ? "z-20 bg-primary/15 ring-2 ring-inset ring-primary shadow-md"
-                  : ""
+            : activePulse?.kind === "swallow"
+              ? "z-20 rounded-lg animate-folder-swallow"
+              : activePulse?.kind === "born"
+                ? "z-20 rounded-lg animate-folder-born"
+                : gestures.reorderState?.absorbingFolderId === folder.id
+                  ? "z-20 bg-primary/14 ring-2 ring-inset ring-primary"
+                  : gestures.reorderState?.dwellTargetId === gid
+                    ? "bg-primary/6 ring-1 ring-inset ring-primary/50"
+                    : isKbGrabbed
+                      ? "z-20 bg-primary/15 ring-2 ring-inset ring-primary shadow-md"
+                      : ""
         }`}
       >
         {swipe && swipe.dx !== 0 && (
@@ -3064,6 +3619,14 @@ export function WorkDetailView({
             )}
           </div>
 
+          {activePulse && (
+            <span
+              key={activePulse.key}
+              className="rounded-full bg-primary px-2 py-0.5 text-[11px] font-bold text-on-primary shadow-sm animate-count-pop"
+            >
+              +{activePulse.count}
+            </span>
+          )}
           <ChevronRight className="h-4 w-4 shrink-0 text-on-surface-variant/65" />
         </div>
       </div>
@@ -3146,10 +3709,10 @@ export function WorkDetailView({
         }}
       />
 
-      {/* 极简顶栏（拖拽期间原位变形为固定动作栏，层级高于浮空卡片，绝不遮挡按钮也不侵入下方滚动带） */}
+      {/* 极简顶栏（拖拽期间及移出接住脉冲期间原位变形为固定动作栏，层级高于浮空卡片） */}
       <header
         className={`relative flex h-13 shrink-0 items-center justify-between gap-2 border-b border-outline-variant/50 bg-surface-container-lowest/80 px-5 ${
-          isChapterDragging ? "z-[60]" : ""
+          isChapterDragging || exitCatchPulse ? "z-[60]" : ""
         }`}
       >
         <div className="flex min-w-0 items-center gap-1.5">
@@ -3172,7 +3735,12 @@ export function WorkDetailView({
               >
                 {activeFolder.display_title}
               </span>
-              <span className="shrink-0 rounded-full bg-surface-container-high px-2 py-0.5 font-mono text-[11px] text-on-surface-variant">
+              <span
+                key={headerCountPopKey || "hdr-cnt"}
+                className={`shrink-0 rounded-full bg-surface-container-high px-2 py-0.5 font-mono text-[11px] text-on-surface-variant ${
+                  headerCountPopKey > 0 ? "animate-count-pop" : ""
+                }`}
+              >
                 {activeFolder.read_episode_count}/{activeFolder.episode_count} 话
               </span>
             </>
@@ -3505,8 +4073,8 @@ export function WorkDetailView({
           </button>
         </div>
 
-        {/* 拖拽期间顶栏原位变形为固定动作栏（与手机端对称，彻底盖过浮空卡片，命中高亮一眼分明） */}
-        {isChapterDragging && (
+        {/* 拖拽期间及移出接住脉冲期间，顶栏原位变形为固定动作栏 */}
+        {(isChapterDragging || exitCatchPulse) && (
           <div
             className={`absolute inset-0 z-20 flex items-center justify-center gap-4 px-4 backdrop-blur-md transition-colors duration-150 ${
               isChapterHoveringCancel
@@ -3514,81 +4082,103 @@ export function WorkDetailView({
                 : "bg-surface-container/96"
             }`}
           >
-            <div
-              {...(activeFolder
-                ? { "data-cover-drop-folder-panel": activeFolder.id }
-                : { "data-cover-drop-work": work.id })}
-              className={`flex items-center gap-2 rounded-full border py-1 pr-4 pl-1.5 transition-[scale,opacity,background-color,border-color,color,box-shadow] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                isChapterHoveringTopCover
-                  ? "scale-[1.08] border-primary bg-primary text-on-primary shadow-lg ring-4 ring-primary/25"
-                  : isChapterHoveringExternalDrop
-                    ? "scale-95 border-outline-variant/50 bg-surface-container-highest text-on-surface opacity-45"
-                    : "border-outline-variant/60 bg-surface-container-highest text-on-surface"
-              }`}
-            >
-              <div className="aspect-[2/3] w-5 shrink-0 overflow-hidden rounded bg-surface-container-high">
-                <CoverImage
-                  src={
-                    activeFolder
-                      ? folderCoverUrl(
-                          activeFolder.id,
-                          activeFolder.cover_version,
-                        )
-                      : workCoverUrl(work.id, work.cover_version)
-                  }
-                  alt=""
-                  eager
-                  className="h-full w-full"
-                />
-              </div>
-              <span
-                className={`text-xs whitespace-nowrap ${
-                  isChapterHoveringTopCover ? "font-semibold" : "font-medium"
-                }`}
-              >
-                设为封面
-              </span>
-            </div>
-            {activeFolder && folderDragOpsEnabled && (
+            {isChapterDragging && !isMultiStackDragging && (
               <div
-                data-folder-exit-drop="true"
-                className={`flex items-center gap-1.5 rounded-full border px-4 py-1.5 transition-[scale,opacity,background-color,border-color,color,box-shadow] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                  isChapterHoveringFolderExit
+                {...(activeFolder
+                  ? { "data-cover-drop-folder-panel": activeFolder.id }
+                  : { "data-cover-drop-work": work.id })}
+                className={`flex items-center gap-2 rounded-full border py-1 pr-4 pl-1.5 transition-[scale,opacity,background-color,border-color,color,box-shadow] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  isChapterHoveringTopCover
                     ? "scale-[1.08] border-primary bg-primary text-on-primary shadow-lg ring-4 ring-primary/25"
                     : isChapterHoveringExternalDrop
                       ? "scale-95 border-outline-variant/50 bg-surface-container-highest text-on-surface opacity-45"
                       : "border-outline-variant/60 bg-surface-container-highest text-on-surface"
                 }`}
               >
-                <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+                <div className="aspect-[2/3] w-5 shrink-0 overflow-hidden rounded bg-surface-container-high">
+                  <CoverImage
+                    src={
+                      activeFolder
+                        ? folderCoverUrl(
+                            activeFolder.id,
+                            activeFolder.cover_version,
+                          )
+                        : workCoverUrl(work.id, work.cover_version)
+                    }
+                    alt=""
+                    eager
+                    className="h-full w-full"
+                  />
+                </div>
                 <span
                   className={`text-xs whitespace-nowrap ${
-                    isChapterHoveringFolderExit ? "font-semibold" : "font-medium"
+                    isChapterHoveringTopCover ? "font-semibold" : "font-medium"
                   }`}
                 >
-                  移出合集
+                  设为封面
                 </span>
               </div>
             )}
-            <div
-              data-drag-cancel-drop="true"
-              className={`flex items-center gap-1.5 rounded-full border px-4 py-1.5 transition-[scale,opacity,background-color,border-color,color,box-shadow] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                isChapterHoveringCancel
-                  ? "scale-[1.08] border-error bg-error text-on-error shadow-lg ring-4 ring-error/25"
-                  : isChapterHoveringExternalDrop
-                    ? "scale-95 border-outline-variant/50 bg-surface-container-highest text-on-surface-variant opacity-45"
-                    : "border-outline-variant/60 bg-surface-container-highest text-on-surface-variant"
-              }`}
-            >
-              <X className="h-3.5 w-3.5 shrink-0" />
-              <span
-                className={`text-xs whitespace-nowrap ${
-                  isChapterHoveringCancel ? "font-semibold" : "font-medium"
+            {((isChapterDragging &&
+              activeFolder &&
+              folderDragOpsEnabled &&
+              !dragStackHasFolder) ||
+              exitCatchPulse) && (
+              <div
+                key={
+                  exitCatchPulse?.phase === "impact"
+                    ? `catch-impact-${exitCatchPulse.key}`
+                    : "exit-drop"
+                }
+                data-folder-exit-drop="true"
+                className={`flex items-center gap-1.5 rounded-full border px-4 py-1.5 transition-[scale,opacity,background-color,border-color,color,box-shadow] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  exitCatchPulse?.phase === "impact"
+                    ? "border-primary bg-primary text-on-primary shadow-lg ring-4 ring-primary/30 animate-dock-send-left"
+                    : exitCatchPulse?.phase === "waiting" ||
+                        isChapterHoveringFolderExit
+                      ? "scale-[1.08] border-primary bg-primary text-on-primary shadow-lg ring-4 ring-primary/25"
+                      : isChapterHoveringExternalDrop
+                        ? "scale-95 border-outline-variant/50 bg-surface-container-highest text-on-surface opacity-45"
+                        : "border-outline-variant/60 bg-surface-container-highest text-on-surface"
                 }`}
               >
-                取消
-              </span>
-            </div>
+                <ArrowLeft className="h-3.5 w-3.5 shrink-0" />
+                <span
+                  className={`text-xs whitespace-nowrap ${
+                    exitCatchPulse || isChapterHoveringFolderExit
+                      ? "font-semibold"
+                      : "font-medium"
+                  }`}
+                >
+                  {exitCatchPulse?.phase === "impact"
+                    ? exitCatchPulse.count > 1
+                      ? `已移出 ${exitCatchPulse.count} 篇`
+                      : "已移出"
+                    : "移出合集"}
+                </span>
+              </div>
+            )}
+            {isChapterDragging && (
+              <div
+                data-drag-cancel-drop="true"
+                className={`flex items-center gap-1.5 rounded-full border px-4 py-1.5 transition-[scale,opacity,background-color,border-color,color,box-shadow] duration-[220ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                  isChapterHoveringCancel
+                    ? "scale-[1.08] border-error bg-error text-on-error shadow-lg ring-4 ring-error/25"
+                    : isChapterHoveringExternalDrop
+                      ? "scale-95 border-outline-variant/50 bg-surface-container-highest text-on-surface-variant opacity-45"
+                      : "border-outline-variant/60 bg-surface-container-highest text-on-surface-variant"
+                }`}
+              >
+                <X className="h-3.5 w-3.5 shrink-0" />
+                <span
+                  className={`text-xs whitespace-nowrap ${
+                    isChapterHoveringCancel ? "font-semibold" : "font-medium"
+                  }`}
+                >
+                  取消
+                </span>
+              </div>
+            )}
           </div>
         )}
       </header>
@@ -3631,7 +4221,7 @@ export function WorkDetailView({
                 className={`group relative aspect-[2/3] w-36 shrink-0 overflow-hidden rounded-xl shadow-lg ring-1 ring-outline-variant/30 transition-[transform,box-shadow] lg:mx-auto lg:w-full lg:max-w-[204px] ${
                   isWorkCoverHover
                     ? "scale-[1.02] ring-2 ring-primary ring-offset-2 ring-offset-background"
-                    : isChapterDragging
+                    : isSingleChapterDragging
                       ? "ring-2 ring-primary/55 ring-offset-2 ring-offset-background"
                       : ""
                 }`}
@@ -3873,7 +4463,13 @@ export function WorkDetailView({
 
             {/* 钻入合集时在左侧栏下方展示紧凑横向子合集信息卡（纯净无角标封面 + 完整合集名 + 进度；整卡支持拖放分话/图片换封面） */}
             {activeFolder && (
-              <div className="mt-auto pt-2">
+              <div
+                className={`mt-auto pt-2 ${
+                  folderExitTransition === "exiting"
+                    ? "animate-folder-exit-fade"
+                    : ""
+                }`}
+              >
                 <div
                   data-cover-drop-folder={activeFolder.id}
                   data-cover-drop-folder-panel={activeFolder.id}
@@ -3892,7 +4488,7 @@ export function WorkDetailView({
                   className={`group relative flex items-stretch gap-3 rounded-2xl border bg-surface-container-low/85 p-2.5 transition-all ${
                     isActiveFolderCoverHover
                       ? "scale-[1.01] border-primary bg-primary/8 ring-2 ring-primary/70"
-                      : isChapterDragging
+                      : isSingleChapterDragging
                         ? "border-primary/60 ring-1 ring-primary/45"
                         : "border-outline-variant/35 hover:border-outline-variant/60"
                   }`}
@@ -4002,7 +4598,13 @@ export function WorkDetailView({
         <section
           ref={chapterScrollRef}
           onPointerDown={marquee.onContainerPointerDown}
-          className="relative flex min-h-0 flex-1 flex-col gap-3.5 p-5 lg:overflow-y-auto"
+          className={`relative flex min-h-0 flex-1 flex-col gap-3.5 p-5 lg:overflow-y-auto ${
+            folderExitTransition === "exiting"
+              ? "animate-folder-exit-fade"
+              : folderExitTransition === "entering"
+                ? "animate-top-return-enter"
+                : ""
+          }`}
         >
           {/* 筛选激活提示条 */}
           {hasActiveFilter && (
@@ -4030,9 +4632,13 @@ export function WorkDetailView({
 
           {(activeFolder ? renderedChapters.length : renderedTopEntries.length) ===
           0 ? (
-            <div className="flex h-56 shrink-0 items-center justify-center text-xs text-on-surface-variant">
-              当前筛选下暂无篇目
-            </div>
+            folderExitTransition === "exiting" || pendingHiddenIds.size > 0 ? (
+              <div className="h-56 shrink-0" />
+            ) : (
+              <div className="flex h-56 shrink-0 items-center justify-center text-xs text-on-surface-variant">
+                当前筛选下暂无篇目
+              </div>
+            )
           ) : chapterView === "grid" ? (
             <div className="grid shrink-0 gap-3" style={gridStyle}>
               {activeFolder
@@ -4064,9 +4670,23 @@ export function WorkDetailView({
       {/* 框选矩形遮罩 */}
       <MarqueeOverlay overlayRef={marquee.overlayRef} />
 
-      {/* 拖拽浮起预览卡：外层用 GPU translate3d 直接 DOM 驱动，拖拽期间 0 次 React 重渲染，锁满屏刷新率 */}
-      {gestures.reorderState && (draggedChapter || draggedFolder) && (
-        chapterView === "list" ? (
+      {/* 拖拽浮起预览卡：外层用 GPU translate3d 直接 DOM 驱动，拖拽期间 0 次 React 重渲染，多选成堆渲染扇形叠牌与计数徽章 */}
+      {gestures.reorderState && (draggedChapter || draggedFolder) && (() => {
+        const stackPreviewUrls = isMultiStackDragging
+          ? dragStackIds
+              .filter((id) => id !== gestures.reorderState?.draggedId)
+              .slice(0, 2)
+              .map((id) => {
+                if (id < 0) {
+                  const f = folderByIdMap.get(-id);
+                  return f ? folderCoverUrl(f.id, f.cover_version) : null;
+                }
+                const ch = chapterMap.get(id);
+                return ch ? chapterCoverUrl(ch.id, ch.cover_version) : null;
+              })
+              .filter((u): u is string => Boolean(u))
+          : [];
+        return chapterView === "list" ? (
           <div
             ref={gestures.floatingPreviewRef}
             data-drag-overlay-mode="list"
@@ -4078,83 +4698,35 @@ export function WorkDetailView({
             }}
           >
             <div
+              data-drag-preview-card="true"
               style={{
                 transformOrigin: `${Math.min(Math.max(gestures.reorderState.offsetX, 0), 140)}px ${Math.min(Math.max(gestures.reorderState.offsetY, 0), 28)}px`,
               }}
-              className={`flex items-center gap-3 overflow-hidden rounded-xl border bg-surface-container-high px-3 py-2 shadow-xl transition-[scale,rotate,opacity,filter,border-color,box-shadow] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              className={`relative transition-[scale,rotate,opacity,filter] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
                 isChapterHoveringCancel
-                  ? "scale-[0.66] border-error opacity-55 grayscale-[35%] ring-2 ring-error"
+                  ? "scale-[0.66] opacity-55 grayscale-[35%]"
                   : isChapterHoveringExternalDrop
-                    ? "scale-[0.74] border-primary opacity-85 ring-2 ring-primary"
+                    ? "scale-[0.74] opacity-85"
                     : dragActionLabel
-                      ? "scale-[0.88] border-primary/65 ring-2 ring-primary"
-                      : "scale-[1.03] rotate-[0.6deg] border-primary/65"
+                      ? "scale-[0.88]"
+                      : "scale-[1.03] rotate-[0.6deg]"
               }`}
             >
-              <CoverImage
-                src={
-                  draggedFolder
-                    ? folderCoverUrl(
-                        draggedFolder.id,
-                        draggedFolder.cover_version,
-                      )
-                    : chapterCoverUrl(
-                        draggedChapter!.id,
-                        draggedChapter!.cover_version,
-                      )
-                }
-                alt={
-                  draggedFolder
-                    ? draggedFolder.display_title
-                    : draggedChapter!.display_title
-                }
-                eager
-                className="h-12 w-9 shrink-0 rounded"
-              />
-              <div className="min-w-0 flex-1">
-                <div className="truncate text-xs font-semibold text-on-surface">
-                  {draggedFolder
-                    ? draggedFolder.display_title
-                    : draggedChapter!.display_title}
-                </div>
-                {dragActionLabel && (
-                  <div
-                    className={`mt-0.5 text-[11px] font-medium ${
-                      isChapterHoveringCancel ? "text-error" : "text-primary"
-                    }`}
-                  >
-                    {dragActionLabel}
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        ) : (
-          <div
-            ref={gestures.floatingPreviewRef}
-            data-drag-overlay-mode="grid"
-            aria-hidden="true"
-            className="pointer-events-none fixed top-0 left-0 z-50 will-change-transform"
-            style={{
-              width: `${Math.min(Math.max(gestures.reorderState.cardWidth, 128), 210)}px`,
-              transform: `translate3d(${gestures.reorderState.initialPointerX - gestures.reorderState.offsetX}px, ${gestures.reorderState.initialPointerY - gestures.reorderState.offsetY}px, 0)`,
-            }}
-          >
-            <div
-              style={{
-                transformOrigin: `${Math.min(Math.max(gestures.reorderState.offsetX, 0), Math.min(Math.max(gestures.reorderState.cardWidth, 128), 210))}px ${Math.min(Math.max(gestures.reorderState.offsetY, 0), gestures.reorderState.cardHeight)}px`,
-              }}
-              className={`overflow-hidden rounded-xl bg-surface-container-high p-1.5 shadow-xl ring-2 transition-[scale,rotate,opacity,filter,box-shadow] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                isChapterHoveringCancel
-                  ? "scale-[0.54] opacity-55 grayscale-[35%] ring-error"
-                  : isChapterHoveringExternalDrop
-                    ? "scale-[0.60] opacity-85 ring-primary"
-                    : dragActionLabel
-                      ? "scale-[0.76] ring-primary"
-                      : "scale-[1.04] rotate-[1.2deg] ring-primary/80"
-              }`}
-            >
-              <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg">
+              {dragStackCount >= 3 && (
+                <div className="absolute inset-0 -translate-x-1.5 translate-y-2 -rotate-[2deg] rounded-xl border border-outline-variant/45 bg-surface-container shadow-md" />
+              )}
+              {dragStackCount >= 2 && (
+                <div className="absolute inset-0 translate-x-1.5 translate-y-1 rotate-[1.8deg] rounded-xl border border-outline-variant/55 bg-surface-container-highest shadow-lg" />
+              )}
+              <div
+                className={`relative flex items-center gap-3 overflow-hidden rounded-xl border bg-surface-container-high px-3 py-2 shadow-xl transition-[border-color,box-shadow] duration-[220ms] ${
+                  isChapterHoveringCancel
+                    ? "border-error ring-2 ring-error"
+                    : isChapterHoveringExternalDrop || dragActionLabel
+                      ? "border-primary ring-2 ring-primary"
+                      : "border-primary/65"
+                }`}
+              >
                 <CoverImage
                   src={
                     draggedFolder
@@ -4173,28 +4745,207 @@ export function WorkDetailView({
                       : draggedChapter!.display_title
                   }
                   eager
-                  className="h-full w-full"
+                  className="h-12 w-9 shrink-0 rounded"
                 />
-                {dragActionLabel && (
-                  <div
-                    className={`absolute inset-x-0 bottom-0 px-1.5 py-1 text-center text-[11px] font-semibold ${
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-xs font-semibold text-on-surface">
+                    {draggedFolder
+                      ? draggedFolder.display_title
+                      : draggedChapter!.display_title}
+                  </div>
+                  {dragActionLabel && (
+                    <div
+                      className={`mt-0.5 text-[11px] font-medium ${
+                        isChapterHoveringCancel ? "text-error" : "text-primary"
+                      }`}
+                    >
+                      {dragActionLabel}
+                    </div>
+                  )}
+                </div>
+                {isMultiStackDragging && (
+                  <span
+                    className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-bold shadow-sm ${
                       isChapterHoveringCancel
                         ? "bg-error text-on-error"
                         : "bg-primary text-on-primary"
                     }`}
                   >
-                    {dragActionLabel}
-                  </div>
+                    {dragStackCount}
+                  </span>
                 )}
-              </div>
-              <div className="mt-1 truncate px-0.5 text-[11px] font-medium text-on-surface">
-                {draggedFolder
-                  ? draggedFolder.display_title
-                  : draggedChapter!.display_title}
               </div>
             </div>
           </div>
-        )
+        ) : (
+          <div
+            ref={gestures.floatingPreviewRef}
+            data-drag-overlay-mode="grid"
+            aria-hidden="true"
+            className="pointer-events-none fixed top-0 left-0 z-50 will-change-transform"
+            style={{
+              width: `${Math.min(Math.max(gestures.reorderState.cardWidth, 128), 210)}px`,
+              transform: `translate3d(${gestures.reorderState.initialPointerX - gestures.reorderState.offsetX}px, ${gestures.reorderState.initialPointerY - gestures.reorderState.offsetY}px, 0)`,
+            }}
+          >
+            <div
+              data-drag-preview-card="true"
+              style={{
+                transformOrigin: `${Math.min(Math.max(gestures.reorderState.offsetX, 0), Math.min(Math.max(gestures.reorderState.cardWidth, 128), 210))}px ${Math.min(Math.max(gestures.reorderState.offsetY, 0), gestures.reorderState.cardHeight)}px`,
+              }}
+              className={`relative transition-[scale,rotate,opacity,filter] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                isChapterHoveringCancel
+                  ? "scale-[0.54] opacity-55 grayscale-[35%]"
+                  : isChapterHoveringExternalDrop
+                    ? "scale-[0.60] opacity-85"
+                    : dragActionLabel
+                      ? "scale-[0.76]"
+                      : "scale-[1.04] rotate-[1.2deg]"
+              }`}
+            >
+              {dragStackCount >= 3 && (
+                <div className="absolute inset-0 -translate-x-2 translate-y-1.5 -rotate-[5.5deg] overflow-hidden rounded-xl border border-surface/75 bg-surface-container-high p-1.5 shadow-lg">
+                  <div className="aspect-[2/3] w-full overflow-hidden rounded-lg bg-surface-container">
+                    {stackPreviewUrls[1] && (
+                      <CoverImage
+                        src={stackPreviewUrls[1]}
+                        alt=""
+                        eager
+                        className="h-full w-full opacity-80"
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
+              {dragStackCount >= 2 && (
+                <div className="absolute inset-0 translate-x-2 translate-y-1 rotate-[4.5deg] overflow-hidden rounded-xl border border-surface/85 bg-surface-container-highest p-1.5 shadow-lg">
+                  <div className="aspect-[2/3] w-full overflow-hidden rounded-lg bg-surface-container">
+                    {stackPreviewUrls[0] && (
+                      <CoverImage
+                        src={stackPreviewUrls[0]}
+                        alt=""
+                        eager
+                        className="h-full w-full opacity-90"
+                      />
+                    )}
+                  </div>
+                </div>
+              )}
+              <div
+                className={`relative overflow-hidden rounded-xl bg-surface-container-high p-1.5 shadow-xl ring-2 transition-[box-shadow] duration-[220ms] ${
+                  isChapterHoveringCancel
+                    ? "ring-error"
+                    : isChapterHoveringExternalDrop || dragActionLabel
+                      ? "ring-primary"
+                      : "ring-primary/80"
+                }`}
+              >
+                <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg">
+                  <CoverImage
+                    src={
+                      draggedFolder
+                        ? folderCoverUrl(
+                            draggedFolder.id,
+                            draggedFolder.cover_version,
+                          )
+                        : chapterCoverUrl(
+                            draggedChapter!.id,
+                            draggedChapter!.cover_version,
+                          )
+                    }
+                    alt={
+                      draggedFolder
+                        ? draggedFolder.display_title
+                        : draggedChapter!.display_title
+                    }
+                    eager
+                    className="h-full w-full"
+                  />
+                  {isMultiStackDragging && (
+                    <div
+                      className={`absolute top-1.5 right-1.5 flex min-w-6 items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] leading-tight font-bold shadow-md ring-2 ring-surface-container-high ${
+                        isChapterHoveringCancel
+                          ? "bg-error text-on-error"
+                          : "bg-primary text-on-primary"
+                      }`}
+                    >
+                      {dragStackCount}
+                    </div>
+                  )}
+                  {dragActionLabel && (
+                    <div
+                      className={`absolute inset-x-0 bottom-0 px-1.5 py-1 text-center text-[11px] font-semibold ${
+                        isChapterHoveringCancel
+                          ? "bg-error text-on-error"
+                          : "bg-primary text-on-primary"
+                      }`}
+                    >
+                      {dragActionLabel}
+                    </div>
+                  )}
+                </div>
+                <div className="mt-1 truncate px-0.5 text-[11px] font-medium text-on-surface">
+                  {draggedFolder
+                    ? draggedFolder.display_title
+                    : draggedChapter!.display_title}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 移出/移入/新建合集松手瞬间的精准飞入吸入消散层（240ms WAAPI，彻底告别干涩硬消失） */}
+      {consumedGhost && (
+        <div
+          key={consumedGhost.id}
+          ref={consumedGhostRef}
+          aria-hidden="true"
+          className={`pointer-events-none fixed will-change-transform ${
+            consumedGhost.aboveHeader ? "z-[65]" : "z-50"
+          }`}
+          style={{
+            left: `${consumedGhost.left}px`,
+            top: `${consumedGhost.top}px`,
+            width: `${consumedGhost.width}px`,
+            height: `${consumedGhost.height}px`,
+          }}
+        >
+          {consumedGhost.isList ? (
+            <div className="flex h-full w-full items-center gap-3 overflow-hidden rounded-xl border border-primary/70 bg-surface-container-high px-3 py-2 shadow-xl">
+              <CoverImage
+                src={consumedGhost.coverUrl}
+                alt=""
+                eager
+                className="h-12 w-9 shrink-0 rounded"
+              />
+              <div className="min-w-0 flex-1 truncate text-xs font-semibold text-on-surface">
+                {consumedGhost.title}
+              </div>
+              {consumedGhost.stackCount > 1 && (
+                <span className="shrink-0 rounded-full bg-primary px-2 py-0.5 text-[11px] font-bold text-on-primary">
+                  {consumedGhost.stackCount}
+                </span>
+              )}
+            </div>
+          ) : (
+            <div className="h-full w-full overflow-hidden rounded-xl bg-surface-container-high p-1.5 shadow-xl ring-2 ring-primary">
+              <div className="relative aspect-[2/3] w-full overflow-hidden rounded-lg">
+                <CoverImage
+                  src={consumedGhost.coverUrl}
+                  alt=""
+                  eager
+                  className="h-full w-full"
+                />
+                {consumedGhost.stackCount > 1 && (
+                  <div className="absolute top-1.5 right-1.5 flex min-w-6 items-center justify-center rounded-full bg-primary px-1.5 py-0.5 text-[11px] font-bold text-on-primary shadow-md">
+                    {consumedGhost.stackCount}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
       )}
 
       {/* Ctrl+滚轮 密度缩放轻提示 */}
@@ -4204,8 +4955,8 @@ export function WorkDetailView({
         </div>
       )}
 
-      {/* 多选底部悬浮批量操作条（自动展开选中的子文件夹至其下属全部篇目） */}
-      {marquee.selectionMode && (
+      {/* 多选底部悬浮批量操作条（拖拽期间自动让位，避免遮挡底部滚动区；自动展开选中的子文件夹至其下属全部篇目） */}
+      {marquee.selectionMode && !isChapterDragging && (
         <SelectionActionBar
           selectedCount={selectedExpandedChapterIds.length}
           unitLabel="篇"
@@ -4442,6 +5193,14 @@ export function WorkDetailView({
             if (act.kind === "create_folder") {
               const name = val.trim();
               if (!name) return;
+              const hideIds = act.draggedIds;
+              if (hideIds.length > 0) {
+                setPendingHiddenIds((prev) => {
+                  const next = new Set(prev);
+                  for (const id of hideIds) next.add(id);
+                  return next;
+                });
+              }
               void createFolderFromChapters(
                 work.id,
                 act.chapterIds,
@@ -4450,6 +5209,21 @@ export function WorkDetailView({
               )
                 .then((res) => {
                   setDetail(res.detail);
+                  if (res.folder_id) {
+                    setFolderPulse({
+                      folderId: res.folder_id,
+                      kind: "born",
+                      count: res.moved_count,
+                      key: Date.now(),
+                    });
+                  }
+                  if (hideIds.length > 0) {
+                    setPendingHiddenIds((prev) => {
+                      const next = new Set(prev);
+                      for (const id of hideIds) next.delete(id);
+                      return next;
+                    });
+                  }
                   marquee.clearSelection();
                   const msg = `已建合集（${res.moved_count} 篇）`;
                   if (res.undo_token) {
@@ -4462,9 +5236,16 @@ export function WorkDetailView({
                     onNotify(msg);
                   }
                 })
-                .catch((err) =>
-                  onNotify(err instanceof Error ? err.message : "新建合集失败"),
-                );
+                .catch((err) => {
+                  if (hideIds.length > 0) {
+                    setPendingHiddenIds((prev) => {
+                      const next = new Set(prev);
+                      for (const id of hideIds) next.delete(id);
+                      return next;
+                    });
+                  }
+                  onNotify(err instanceof Error ? err.message : "新建合集失败");
+                });
             } else if (act.kind === "rename_work") {
               if (!val.trim()) return;
               void renameWorkOnDisk(work.id, val.trim())
@@ -4492,7 +5273,29 @@ export function WorkDetailView({
                 );
             }
           }}
-          onCancel={() => setPromptAction(null)}
+          onCancel={() => {
+            if (promptAction.kind === "create_folder") {
+              // 方向 A 取消新建合集：网格本来未提前合拢，仅让叠在目标卡上的卡片从目标卡轻柔滑回一直为它保留的原槽
+              const targetEl = chapterScrollRef.current?.querySelector<HTMLElement>(
+                `[data-chapter-card-id="${promptAction.targetChapterId}"]`,
+              );
+              if (targetEl && promptAction.draggedIds.length > 0) {
+                const tr = targetEl.getBoundingClientRect();
+                if (tr.width > 0 && tr.height > 0) {
+                  gestures.lastDroppedRectRef.current = {
+                    ids: promptAction.draggedIds,
+                    left: tr.left,
+                    top: tr.top,
+                    width: tr.width,
+                    height: tr.height,
+                    scale: 0.9,
+                    opacity: 0.92,
+                  };
+                }
+              }
+            }
+            setPromptAction(null);
+          }}
         />
       )}
 

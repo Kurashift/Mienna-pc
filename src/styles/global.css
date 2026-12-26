@@ -137,11 +137,206 @@
   animation-fill-mode: forwards;
 }
 
+@keyframes mienna-folder-swallow {
+  0% {
+    transform: scale(1.04);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--md-primary) 80%, transparent);
+  }
+  28% {
+    transform: scale(0.91);
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-primary) 65%, transparent);
+  }
+  64% {
+    transform: scale(1.06);
+    box-shadow: 0 0 0 12px color-mix(in srgb, var(--md-primary) 18%, transparent);
+  }
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 16px color-mix(in srgb, var(--md-primary) 0%, transparent);
+  }
+}
+
+@keyframes mienna-folder-born {
+  0% {
+    transform: scale(0.84);
+    opacity: 0.72;
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--md-primary) 85%, transparent);
+  }
+  56% {
+    transform: scale(1.065);
+    opacity: 1;
+    box-shadow: 0 0 0 12px color-mix(in srgb, var(--md-primary) 24%, transparent);
+  }
+  80% {
+    transform: scale(0.985);
+    box-shadow: 0 0 0 15px color-mix(in srgb, var(--md-primary) 6%, transparent);
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+    box-shadow: 0 0 0 18px color-mix(in srgb, var(--md-primary) 0%, transparent);
+  }
+}
+
+@keyframes mienna-sheen-sweep {
+  0% {
+    transform: translateX(-140%) skewX(-22deg);
+    opacity: 0;
+  }
+  25% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translateX(220%) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+@keyframes mienna-count-pop {
+  0% {
+    transform: scale(1);
+  }
+  35% {
+    transform: scale(1.26);
+    background-color: var(--md-primary);
+    color: var(--md-on-primary);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes mienna-plus-float {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -32%) scale(0.58);
+  }
+  20% {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1.1);
+  }
+  55% {
+    opacity: 1;
+    transform: translate(-50%, -64%) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -98%) scale(0.9);
+  }
+}
+
+@keyframes mienna-dock-send-left {
+  0% {
+    transform: translateX(0) scale(1.08);
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--md-primary) 60%, transparent);
+  }
+  26% {
+    transform: translateX(-3px) scale(0.92);
+    box-shadow: 0 0 0 5px color-mix(in srgb, var(--md-primary) 42%, transparent);
+  }
+  58% {
+    transform: translateX(-12px) scale(1.07);
+    box-shadow: 0 0 0 11px color-mix(in srgb, var(--md-primary) 12%, transparent);
+  }
+  82% {
+    transform: translateX(2px) scale(1.01);
+  }
+  100% {
+    transform: translateX(0) scale(1);
+    box-shadow: 0 0 0 14px color-mix(in srgb, var(--md-primary) 0%, transparent);
+  }
+}
+
+@keyframes mienna-chapter-landed {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.72;
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--md-primary) 75%, transparent);
+  }
+  52% {
+    transform: scale(1.045);
+    opacity: 1;
+    box-shadow: 0 0 0 10px color-mix(in srgb, var(--md-primary) 22%, transparent);
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+    box-shadow: 0 0 0 14px color-mix(in srgb, var(--md-primary) 0%, transparent);
+  }
+}
+
+@keyframes mienna-folder-exit-fade {
+  0% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+}
+
+@keyframes mienna-top-return-enter {
+  0% {
+    opacity: 0;
+    transform: translateX(-14px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.animate-folder-swallow {
+  animation: mienna-folder-swallow 420ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-folder-born {
+  animation: mienna-folder-born 460ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-chapter-landed {
+  animation: mienna-chapter-landed 500ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-folder-exit-fade {
+  animation: mienna-folder-exit-fade 175ms cubic-bezier(0.4, 0, 0.85, 1) forwards;
+}
+
+.animate-top-return-enter {
+  animation: mienna-top-return-enter 230ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-sheen-sweep {
+  animation: mienna-sheen-sweep 460ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-count-pop {
+  animation: mienna-count-pop 520ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-plus-float {
+  animation: mienna-plus-float 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-dock-send-left {
+  animation: mienna-dock-send-left 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-locate-focus,
   .animate-reader-enter,
   .animate-pill-enter,
-  .animate-pill-exit {
+  .animate-pill-exit,
+  .animate-folder-swallow,
+  .animate-folder-born,
+  .animate-chapter-landed,
+  .animate-folder-exit-fade,
+  .animate-top-return-enter,
+  .animate-sheen-sweep,
+  .animate-count-pop,
+  .animate-plus-float,
+  .animate-dock-send-left {
     animation: none;
   }
 }

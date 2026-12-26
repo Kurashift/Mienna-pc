@@ -4,8 +4,8 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
     },
 };
 
@@ -49,11 +49,45 @@ pub struct ScanStatus {
 pub struct ScanCoordinator {
     busy: Arc<AtomicBool>,
     status: Arc<Mutex<ScanStatus>>,
+    /// 应用内文件移动/重组（library_ops）与扫描写事务的互斥锁，防止陈旧扫描快照与热移动互撞。
+    op_mutex: Arc<Mutex<()>>,
+    /// 应用内文件变更代次：每次 library_ops 开始与结束各递增 1；若扫描期间代次变化，扫描自动放弃陈旧写事务。
+    mutation_epoch: Arc<AtomicU64>,
+}
+
+/// RAII 护栏：持有期间阻塞陈旧扫描提交，并在进入/退出时推进 mutation_epoch。
+pub struct LibraryOpGuard<'a> {
+    _lock: MutexGuard<'a, ()>,
+    epoch: &'a AtomicU64,
+}
+
+impl Drop for LibraryOpGuard<'_> {
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 impl ScanCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 开始一次应用内磁盘与数据库事务化变更（如合集新建/移入/移出/撤销、移动、重命名）。
+    pub fn begin_library_op(&self) -> LibraryOpGuard<'_> {
+        self.mutation_epoch.fetch_add(1, Ordering::SeqCst);
+        let lock = self
+            .op_mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.mutation_epoch.fetch_add(1, Ordering::SeqCst);
+        LibraryOpGuard {
+            _lock: lock,
+            epoch: &self.mutation_epoch,
+        }
+    }
+
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch.load(Ordering::SeqCst)
     }
 
     pub fn status(&self) -> ScanStatus {
@@ -67,7 +101,7 @@ impl ScanCoordinator {
         self.busy.load(Ordering::SeqCst)
     }
 
-    /// 扫描单个根目录（加锁防重入，避免并发扫描同一数据库）。
+    /// 扫描单个根目录（加锁防重入，且在提交前核对 mutation_epoch，杜绝陈旧快照覆盖热移动）。
     pub fn scan_root_sync(&self, db: &Database, root_id: i64) -> CoreResult<ScanReport> {
         if self
             .busy
@@ -83,7 +117,12 @@ impl ScanCoordinator {
             st.last_error = None;
         }
 
-        let result = scan_root(db, root_id);
+        let start_epoch = self.mutation_epoch.load(Ordering::SeqCst);
+        let result = scan_root_guarded(
+            db,
+            root_id,
+            Some((&self.op_mutex, &self.mutation_epoch, start_epoch)),
+        );
 
         if let Ok(mut st) = self.status.lock() {
             st.scanning = false;
@@ -133,7 +172,12 @@ impl ScanCoordinator {
                     if let Ok(mut st) = self.status.lock() {
                         st.current_root_id = Some(root_id);
                     }
-                    match scan_root(db, root_id) {
+                    let start_epoch = self.mutation_epoch.load(Ordering::SeqCst);
+                    match scan_root_guarded(
+                        db,
+                        root_id,
+                        Some((&self.op_mutex, &self.mutation_epoch, start_epoch)),
+                    ) {
                         Ok(report) => {
                             if let Ok(mut st) = self.status.lock() {
                                 st.last_report = Some(report.clone());
@@ -526,6 +570,14 @@ fn group_chapters_into_works(
 
 /// 扫描指定根目录，执行确定性两层映射、content_hash 原位认领与事务化增量同步。
 pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
+    scan_root_guarded(db, root_id, None)
+}
+
+fn scan_root_guarded(
+    db: &Database,
+    root_id: i64,
+    op_guard_ctx: Option<(&Mutex<()>, &AtomicU64, u64)>,
+) -> CoreResult<ScanReport> {
     let started = std::time::Instant::now();
 
     let root_path: PathBuf = {
@@ -545,6 +597,21 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
 
     let discovered = discover_library(&root_path)?;
     let discovered_works = group_chapters_into_works(discovered.chapters, &discovered.dir_covers);
+
+    if let Some((_, epoch, start_epoch)) = op_guard_ctx {
+        if epoch.load(Ordering::SeqCst) != start_epoch {
+            info!(root_id, "扫描途中检测到应用内文件重组，跳过陈旧快照写入");
+            return Ok(ScanReport {
+                root_id,
+                works_total: discovered_works.len(),
+                chapters_total: discovered_works.iter().map(|w| w.chapters.len()).sum(),
+                chapters_added: 0,
+                chapters_reclaimed: 0,
+                chapters_removed: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
+        }
+    }
 
     // 读取该 root 下已有 works 与 chapters（含软删记录，支持路径回归/认领）
     let mut conn = db.get_conn()?;
@@ -712,6 +779,26 @@ pub fn scan_root(db: &Database, root_id: i64) -> CoreResult<ScanReport> {
                 );
                 work_auto_metadata.insert(w.rel_path.clone(), parsed);
             }
+        }
+    }
+
+    // 进入 SQLite 写事务前锁住 op_mutex 并再次校验 mutation_epoch：
+    // 若扫描中途发生过任何 library_ops 磁盘移动，立即中止写入，绝不拿陈旧快照软删刚移位的章节。
+    let _op_tx_lock = op_guard_ctx.map(|(m, _, _)| {
+        m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    });
+    if let Some((_, epoch, start_epoch)) = op_guard_ctx {
+        if epoch.load(Ordering::SeqCst) != start_epoch {
+            info!(root_id, "提交扫描事务前检测到应用内文件重组，中止陈旧快照提交");
+            return Ok(ScanReport {
+                root_id,
+                works_total: discovered_works.len(),
+                chapters_total: discovered_works.iter().map(|w| w.chapters.len()).sum(),
+                chapters_added: 0,
+                chapters_reclaimed: 0,
+                chapters_removed: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+            });
         }
     }
 

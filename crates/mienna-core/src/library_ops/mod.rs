@@ -3394,6 +3394,7 @@ pub fn undo_folder_move(
                  SET rel_path = ?1,
                      folder_rel_path = ?2,
                      custom_order = ?3,
+                     deleted_at = NULL,
                      updated_at = ?4
                  WHERE id = ?5",
                 params![

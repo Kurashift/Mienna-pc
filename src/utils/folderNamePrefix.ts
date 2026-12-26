@@ -1,9 +1,9 @@
 const ARCHIVE_EXT_RE = /\.(cbz|cbr|cb7|cbt|zip|rar|7z|tar|pdf|epub)$/i;
 const TRAILING_VOLUME_PATTERNS: RegExp[] = [
-  /[\s\-_~·・:：]+$/u,
+  /[\s\u3000\-_~～—–·・:：]+$/u,
   /(?:第\s*\d+\s*[话話卷册冊回集部篇]|[（(\[【]\s*\d+\s*[）)\]】])$/u,
   /(?:\b(?:vol\.?|volume|ch\.?|chapter|ep\.?|episode|part|pt\.?|no\.?)\s*\d+|#\s*\d+)$/i,
-  /(?:[\s\-_~·・]+(?:[上中下前後]\s*篇?|\d{1,3}))$/u,
+  /(?:[\s\u3000\-_~～—–·・]+(?:[上中下前後]\s*篇?|\d{1,3}))$/u,
 ];
 const ILLEGAL_FILENAME_CHARS_RE = /[<>:"/\\|?*\u0000-\u001f]+/g;
 
@@ -50,7 +50,7 @@ export function suggestFolderName(
       if (!prefix) break;
     }
     const trimmedPrefix = sanitizeFolderName(
-      prefix.replace(/[\s\-_~·・:：(\[（【]+$/u, ""),
+      prefix.replace(/[\s\u3000\-_~～—–·・:：(\[（【《「『〈]+$/u, ""),
     );
     if (trimmedPrefix.length >= 2) {
       return trimmedPrefix;

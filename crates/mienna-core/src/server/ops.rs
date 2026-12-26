@@ -1,4 +1,4 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     extract::{Path, Query, State},
@@ -58,10 +58,16 @@ pub async fn move_chapters_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MoveChaptersRequest>,
 ) -> CoreResult<Json<MoveChaptersResponse>> {
-    let db = state.db.clone();
-    let resp =
-        tokio::task::spawn_blocking(move || library_ops::move_chapters_to_work(&db, &req))
-            .await??;
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || {
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::move_chapters_to_work(&st.db, &req);
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
+    })
+    .await??;
     Ok(Json(resp))
 }
 
@@ -70,9 +76,14 @@ pub async fn rename_work_handler(
     Path(work_id): Path<i64>,
     Json(req): Json<RenameRequest>,
 ) -> CoreResult<Json<RenameResponse>> {
-    let db = state.db.clone();
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+    let st = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        library_ops::rename_work_on_disk(&db, work_id, &req.new_name)
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::rename_work_on_disk(&st.db, work_id, &req.new_name);
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
     })
     .await??;
     Ok(Json(resp))
@@ -83,9 +94,14 @@ pub async fn rename_chapter_handler(
     Path(chapter_id): Path<i64>,
     Json(req): Json<RenameRequest>,
 ) -> CoreResult<Json<RenameResponse>> {
-    let db = state.db.clone();
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+    let st = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        library_ops::rename_chapter_on_disk(&db, chapter_id, &req.new_name)
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::rename_chapter_on_disk(&st.db, chapter_id, &req.new_name);
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
     })
     .await??;
     Ok(Json(resp))
@@ -131,8 +147,16 @@ pub async fn trash_work_handler(
     State(state): State<Arc<AppState>>,
     Path(work_id): Path<i64>,
 ) -> CoreResult<Json<TrashResponse>> {
-    let db = state.db.clone();
-    let resp = tokio::task::spawn_blocking(move || library_ops::trash_work(&db, work_id)).await??;
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || {
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::trash_work(&st.db, work_id);
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
+    })
+    .await??;
     Ok(Json(resp))
 }
 
@@ -140,9 +164,16 @@ pub async fn trash_chapter_handler(
     State(state): State<Arc<AppState>>,
     Path(chapter_id): Path<i64>,
 ) -> CoreResult<Json<TrashResponse>> {
-    let db = state.db.clone();
-    let resp =
-        tokio::task::spawn_blocking(move || library_ops::trash_chapter(&db, chapter_id)).await??;
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || {
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::trash_chapter(&st.db, chapter_id);
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
+    })
+    .await??;
     Ok(Json(resp))
 }
 
@@ -151,9 +182,14 @@ pub async fn rename_folder_handler(
     Path(folder_id): Path<i64>,
     Json(req): Json<RenameRequest>,
 ) -> CoreResult<Json<RenameResponse>> {
-    let db = state.db.clone();
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+    let st = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        library_ops::rename_folder_on_disk(&db, folder_id, &req.new_name)
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::rename_folder_on_disk(&st.db, folder_id, &req.new_name);
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
     })
     .await??;
     Ok(Json(resp))
@@ -164,9 +200,14 @@ pub async fn move_folder_handler(
     Path(folder_id): Path<i64>,
     Json(req): Json<MoveFolderRequest>,
 ) -> CoreResult<Json<MoveChaptersResponse>> {
-    let db = state.db.clone();
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+    let st = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        library_ops::move_folder_to_work(&db, folder_id, req.target_work_id)
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::move_folder_to_work(&st.db, folder_id, req.target_work_id);
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
     })
     .await??;
     Ok(Json(resp))
@@ -176,20 +217,39 @@ pub async fn trash_folder_handler(
     State(state): State<Arc<AppState>>,
     Path(folder_id): Path<i64>,
 ) -> CoreResult<Json<TrashResponse>> {
-    let db = state.db.clone();
-    let resp =
-        tokio::task::spawn_blocking(move || library_ops::trash_folder(&db, folder_id)).await??;
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || {
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::trash_folder(&st.db, folder_id);
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
+    })
+    .await??;
     Ok(Json(resp))
 }
+
+const WATCHER_SUPPRESS_WINDOW: Duration = Duration::from_secs(4);
 
 pub async fn create_folder_from_chapters_handler(
     State(state): State<Arc<AppState>>,
     Path(work_id): Path<i64>,
     Json(req): Json<CreateFolderFromChaptersRequest>,
 ) -> CoreResult<Json<FolderDragOpResponse>> {
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
     let st = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        library_ops::create_folder_from_chapters(&st.db, &st.folder_move_undo, work_id, &req)
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::create_folder_from_chapters(
+            &st.db,
+            &st.folder_move_undo,
+            work_id,
+            &req,
+        );
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
     })
     .await??;
     state.sync.mark_dirty();
@@ -201,9 +261,19 @@ pub async fn absorb_chapters_into_folder_handler(
     Path(folder_id): Path<i64>,
     Json(req): Json<AbsorbChaptersToFolderRequest>,
 ) -> CoreResult<Json<FolderDragOpResponse>> {
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
     let st = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        library_ops::absorb_chapters_into_folder(&st.db, &st.folder_move_undo, folder_id, &req)
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::absorb_chapters_into_folder(
+            &st.db,
+            &st.folder_move_undo,
+            folder_id,
+            &req,
+        );
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
     })
     .await??;
     state.sync.mark_dirty();
@@ -215,9 +285,19 @@ pub async fn eject_chapters_from_folder_handler(
     Path(folder_id): Path<i64>,
     Json(req): Json<EjectChaptersFromFolderRequest>,
 ) -> CoreResult<Json<FolderDragOpResponse>> {
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
     let st = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        library_ops::eject_chapters_from_folder(&st.db, &st.folder_move_undo, folder_id, &req)
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::eject_chapters_from_folder(
+            &st.db,
+            &st.folder_move_undo,
+            folder_id,
+            &req,
+        );
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
     })
     .await??;
     state.sync.mark_dirty();
@@ -228,9 +308,14 @@ pub async fn undo_folder_move_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<UndoFolderMoveRequest>,
 ) -> CoreResult<Json<FolderDragOpResponse>> {
+    state.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
     let st = Arc::clone(&state);
     let resp = tokio::task::spawn_blocking(move || {
-        library_ops::undo_folder_move(&st.db, &st.folder_move_undo, &req.undo_token)
+        let _op_guard = st.scanner.begin_library_op();
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        let res = library_ops::undo_folder_move(&st.db, &st.folder_move_undo, &req.undo_token);
+        st.watcher.suppress_for(WATCHER_SUPPRESS_WINDOW);
+        res
     })
     .await??;
     state.sync.mark_dirty();

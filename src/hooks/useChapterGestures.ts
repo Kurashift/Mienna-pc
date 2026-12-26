@@ -7,6 +7,16 @@ import {
   type RefObject,
 } from "react";
 
+export interface DroppedOverlaySnapshot {
+  ids: number[];
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  scale: number;
+  opacity: number;
+}
+
 export interface SwipePreviewState {
   id: number;
   dx: number;
@@ -15,6 +25,8 @@ export interface SwipePreviewState {
 
 export interface ReorderDragState {
   draggedId: number;
+  /** 拖拽中的完整卡片 ID 栈（保持原相对顺序；单卡拖拽为单元素数组） */
+  stackIds: number[];
   previewIds: number[];
   initialPointerX: number;
   initialPointerY: number;
@@ -27,7 +39,7 @@ export interface ReorderDragState {
   hoveringFolderExit: boolean;
   hoveringCancel: boolean;
   hasTravelled: boolean;
-  /** 悬停在已有合集卡片正中 >= 280ms 后锁定，松手将该篇移入该合集（正数 folderId） */
+  /** 悬停在已有合集卡片正中 >= 280ms 后锁定，松手将该篇/该组移入该合集（正数 folderId） */
   absorbingFolderId: number | null;
   /** 悬停在另一单篇正中 >= 380ms 后锁定，松手弹命名框叠放新建合集（目标 chapterId） */
   creatingFolderWithChapterId: number | null;
@@ -40,6 +52,7 @@ export interface ReorderDragState {
 interface UseChapterGesturesOptions {
   containerRef: RefObject<HTMLElement | null>;
   orderedIds: number[];
+  selectedIds?: ReadonlySet<number>;
   disabled?: boolean;
   reorderEnabled?: boolean;
   coverDropEnabled?: boolean;
@@ -47,15 +60,39 @@ interface UseChapterGesturesOptions {
   inFolderView?: boolean;
   onSwipeRight: (chapterId: number) => void;
   onSwipeLeft: (chapterId: number) => void;
-  onCommitOrder: (newOrderedIds: number[]) => void;
+  onCommitOrder: (newOrderedIds: number[], fromMultiStack: boolean) => void;
   onDropOnWorkCover?: (chapterId: number) => void;
   onDropOnFolderCover?: (chapterId: number) => void;
-  onDropOnFolderExit?: (chapterId: number) => void;
-  onAbsorbIntoFolder?: (chapterId: number, targetFolderId: number) => void;
+  onDropOnFolderExit?: (chapterIds: number[]) => void;
+  onAbsorbIntoFolder?: (chapterIds: number[], targetFolderId: number) => void;
   onStackCreateFolder?: (
-    draggedChapterId: number,
+    draggedChapterIds: number[],
     targetChapterId: number,
+    frozenOrder: number[],
   ) => void;
+}
+
+function expandStackOrder(
+  collapsedOrder: number[],
+  leadId: number,
+  stackIds: number[],
+): number[] {
+  if (stackIds.length <= 1) return collapsedOrder;
+  const out: number[] = [];
+  let inserted = false;
+  for (let i = 0; i < collapsedOrder.length; i++) {
+    const id = collapsedOrder[i];
+    if (id === leadId && !inserted) {
+      out.push(...stackIds);
+      inserted = true;
+    } else {
+      out.push(id);
+    }
+  }
+  if (!inserted) {
+    out.push(...stackIds);
+  }
+  return out;
 }
 
 const HOLD_MS = 320;
@@ -91,6 +128,7 @@ const AUTO_SCROLL_DWELL_PAUSE_PX_PER_SEC = 340;
 export function useChapterGestures({
   containerRef,
   orderedIds,
+  selectedIds,
   disabled = false,
   reorderEnabled = true,
   coverDropEnabled = true,
@@ -109,14 +147,25 @@ export function useChapterGestures({
   const [reorderState, setReorderState] = useState<ReorderDragState | null>(null);
 
   const floatingPreviewRef = useRef<HTMLDivElement | null>(null);
-  const lastDroppedRectRef = useRef<{
-    id: number;
+  const lastDroppedRectRef = useRef<DroppedOverlaySnapshot | null>(null);
+  const lastConsumedOverlayRef = useRef<{
     left: number;
     top: number;
+    width: number;
+    height: number;
+    scale: number;
+    opacity: number;
+    leadId: number;
+    stackIds: number[];
+    kind: "exit" | "absorb" | "create";
+    targetX?: number;
+    targetY?: number;
   } | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
   const orderedIdsRef = useRef<number[]>(orderedIds);
   orderedIdsRef.current = orderedIds;
+  const selectedIdsRef = useRef<ReadonlySet<number> | undefined>(selectedIds);
+  selectedIdsRef.current = selectedIds;
 
   const callbacksRef = useRef({
     onSwipeRight,
@@ -153,11 +202,32 @@ export function useChapterGestures({
         return;
       }
 
-      const canDrag = reorderEnabled || coverDropEnabled || folderOpsEnabled;
+      const initialOrder = [...orderedIdsRef.current];
+      const currentSelected = selectedIdsRef.current;
+      const rawStackIds =
+        currentSelected &&
+        currentSelected.has(chapterId) &&
+        currentSelected.size > 1
+          ? initialOrder.filter((id) => currentSelected.has(id))
+          : [chapterId];
+      const stackIds = rawStackIds.length > 1 ? rawStackIds : [chapterId];
+      const isMultiStackDrag = stackIds.length > 1;
+      const stackHasFolder = stackIds.some((id) => id < 0);
+      const stackSet = new Set(stackIds);
+      const collapsedInitialOrder = isMultiStackDrag
+        ? initialOrder.filter((id) => id === chapterId || !stackSet.has(id))
+        : initialOrder;
+
+      const effectiveCoverDropEnabled = coverDropEnabled && !isMultiStackDrag;
       const canFolderCenterInteract =
-        folderOpsEnabled && !inFolderView && chapterId > 0;
+        folderOpsEnabled && !inFolderView && !stackHasFolder;
       const canFolderExitDrop =
-        folderOpsEnabled && inFolderView && chapterId > 0;
+        folderOpsEnabled && inFolderView && !stackHasFolder;
+      const canDrag =
+        reorderEnabled ||
+        effectiveCoverDropEnabled ||
+        canFolderCenterInteract ||
+        canFolderExitDrop;
       const pointerType = e.pointerType;
       const cardEl = e.currentTarget;
       const cardRect = cardEl.getBoundingClientRect();
@@ -170,8 +240,7 @@ export function useChapterGestures({
       let maxMovedPx = 0;
       let phase: "pending" | "swiping" | "reordering" | "cancelled" = "pending";
       let currentDx = 0;
-      const initialOrder = [...orderedIdsRef.current];
-      let liveOrder = [...initialOrder];
+      let liveOrder = [...collapsedInitialOrder];
       const startScrollTop = containerRef.current?.scrollTop ?? 0;
       let hoveringWorkCover = false;
       let hoveringFolderCover = false;
@@ -240,10 +309,10 @@ export function useChapterGestures({
             bottom: cr.bottom,
           };
         }
-        cachedWorkCoverRects = coverDropEnabled
+        cachedWorkCoverRects = effectiveCoverDropEnabled
           ? queryViewportRects("[data-cover-drop-work]")
           : [];
-        cachedFolderCoverRects = coverDropEnabled
+        cachedFolderCoverRects = effectiveCoverDropEnabled
           ? queryViewportRects("[data-cover-drop-folder-panel]")
           : [];
         cachedFolderExitRects = canFolderExitDrop
@@ -404,7 +473,7 @@ export function useChapterGestures({
       };
 
       const isOverWorkCover = (clientX: number, clientY: number): boolean => {
-        if (!coverDropEnabled) return false;
+        if (!effectiveCoverDropEnabled) return false;
         if (!dropRectsSnapshotted) {
           return hitCachedRects(
             queryViewportRects("[data-cover-drop-work]"),
@@ -419,7 +488,7 @@ export function useChapterGestures({
       };
 
       const isOverFolderCover = (clientX: number, clientY: number): boolean => {
-        if (!coverDropEnabled) return false;
+        if (!effectiveCoverDropEnabled) return false;
         if (!dropRectsSnapshotted) {
           return hitCachedRects(
             queryViewportRects("[data-cover-drop-folder-panel]"),
@@ -637,12 +706,9 @@ export function useChapterGestures({
 
       const emitReorderState = (force = false) => {
         syncFloatingPreviewTransform();
-        const suppressReorderPreview =
-          hoveringWorkCover ||
-          hoveringFolderCover ||
-          hoveringFolderExit ||
-          hoveringCancel;
-        const previewIds = suppressReorderPreview ? initialOrder : liveOrder;
+        // 悬停在顶栏「取消 / 设为封面 / 移出合集」时绝不提前把背后网格大洗牌退回原位，
+        // 保持当前视觉冻结，只有真正松手才按语义平滑归位或消费。
+        const previewIds = liveOrder;
         const quantizedProgress = Math.round(dwellProgress * 20);
         const flagsSig = `${hoveringWorkCover ? 1 : 0}${hoveringFolderCover ? 1 : 0}${hoveringFolderExit ? 1 : 0}${hoveringCancel ? 1 : 0}${hasTravelled ? 1 : 0}|${absorbingFolderId ?? ""}|${creatingFolderWithChapterId ?? ""}|${dwellTargetId ?? ""}|${quantizedProgress}`;
         // 拖拽移动与自动滚动期间仅在离散语义状态真正变化时通知 React，杜绝 144fps 全页重渲染卡顿
@@ -657,6 +723,7 @@ export function useChapterGestures({
         lastEmittedFlags = flagsSig;
         setReorderState({
           draggedId: chapterId,
+          stackIds,
           previewIds,
           initialPointerX: latestX,
           initialPointerY: latestY,
@@ -690,7 +757,9 @@ export function useChapterGestures({
       const updateTravelledState = () => {
         if (hasTravelled) return;
         const curScroll = containerRef.current?.scrollTop ?? startScrollTop;
-        const orderChanged = liveOrder.some((id, i) => id !== initialOrder[i]);
+        const orderChanged = liveOrder.some(
+          (id, i) => id !== collapsedInitialOrder[i],
+        );
         if (
           orderChanged ||
           Math.abs(curScroll - startScrollTop) >= 80 ||
@@ -966,6 +1035,11 @@ export function useChapterGestures({
         window.clearTimeout(holdTimer);
         phase = "reordering";
         snapshotSlotRects();
+        if (isMultiStackDrag) {
+          // 多选成堆起拖时将非领头选中卡收拢进领头卡，并同步裁掉末尾已空出的槽位几何
+          liveOrder = [...collapsedInitialOrder];
+          slotRects = slotRects.slice(0, collapsedInitialOrder.length);
+        }
         setSwipeState(null);
         document.body.style.userSelect = "none";
         document.body.style.cursor = "grabbing";
@@ -1012,6 +1086,17 @@ export function useChapterGestures({
           if (dist < SWIPE_DEADZONE_PX) {
             return;
           }
+          // 多选成堆拖拽时任意方向（含同行左右拖动）均直接进入叠卡重排，避免误触发单卡左右快滑标记
+          if (isMultiStackDrag) {
+            if (dist < DRAG_DEADZONE_PX) {
+              return;
+            }
+            if (pointerType === "mouse" && canDrag) {
+              window.clearTimeout(holdTimer);
+              enterReordering();
+              return;
+            }
+          }
           if (Math.abs(dx) > Math.abs(dy) * 1.45) {
             window.clearTimeout(holdTimer);
             phase = "swiping";
@@ -1057,15 +1142,67 @@ export function useChapterGestures({
         }
       };
 
+      const readFloatingSnapshot = (): DroppedOverlaySnapshot | null => {
+        const wrapper = floatingPreviewRef.current;
+        if (!wrapper) return null;
+        const cardNode =
+          wrapper.querySelector<HTMLElement>("[data-drag-preview-card]") ??
+          wrapper;
+        const rect = cardNode.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        const cs = window.getComputedStyle(cardNode);
+        const opacity = Number.parseFloat(cs.opacity);
+        const baseW = Math.max(1, wrapper.offsetWidth || cardRect.width);
+        const scale = Math.min(1.15, Math.max(0.3, rect.width / baseW));
+        return {
+          ids: stackIds,
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+          scale,
+          opacity: Number.isFinite(opacity) ? opacity : 1,
+        };
+      };
+
       const captureDroppedOverlayRect = () => {
-        const rect = floatingPreviewRef.current?.getBoundingClientRect();
-        if (rect && rect.width > 0 && rect.height > 0) {
-          lastDroppedRectRef.current = {
-            id: chapterId,
-            left: rect.left,
-            top: rect.top,
-          };
+        const snap = readFloatingSnapshot();
+        if (snap) {
+          lastDroppedRectRef.current = snap;
         }
+      };
+
+      const captureConsumedOverlay = (
+        kind: "exit" | "absorb" | "create",
+        targetSelector?: string,
+      ) => {
+        const snap = readFloatingSnapshot();
+        if (!snap) return;
+        let targetX: number | undefined;
+        let targetY: number | undefined;
+        if (targetSelector) {
+          const targetEl = document.querySelector<HTMLElement>(targetSelector);
+          if (targetEl) {
+            const tr = targetEl.getBoundingClientRect();
+            if (tr.width > 0 && tr.height > 0) {
+              targetX = tr.left + tr.width / 2;
+              targetY = tr.top + tr.height / 2;
+            }
+          }
+        }
+        lastConsumedOverlayRef.current = {
+          left: snap.left,
+          top: snap.top,
+          width: snap.width,
+          height: snap.height,
+          scale: snap.scale,
+          opacity: snap.opacity,
+          leadId: chapterId,
+          stackIds,
+          kind,
+          targetX,
+          targetY,
+        };
       };
 
       const cancelAndRestoreScroll = () => {
@@ -1164,23 +1301,28 @@ export function useChapterGestures({
             callbacksRef.current.onSwipeLeft(chapterId);
           }
         } else if (endedPhase === "reordering") {
-          const willMutateExternally =
+          const willConsumeIntoAction =
             droppedOnFolderExit ||
-            droppedOnFolderCover ||
-            droppedOnWorkCover ||
             finalAbsorbFolderId !== null ||
             finalCreateWithChapterId !== null;
-          if (!willMutateExternally) {
+          if (droppedOnFolderExit) {
+            captureConsumedOverlay("exit", "[data-folder-exit-drop]");
+          } else if (finalAbsorbFolderId !== null) {
+            captureConsumedOverlay(
+              "absorb",
+              `[data-chapter-card-id="${-finalAbsorbFolderId}"]`,
+            );
+          } else if (finalCreateWithChapterId === null) {
+            // 正常重排、多选展开、设为封面、取消：均从浮空卡当前位置/缩放/透明度柔和落回目标槽位；
+            // 叠放新建合集走「方向 A 原地叠牌待命」，不播吸入消散也不立刻回原槽。
             captureDroppedOverlayRect();
           }
           setReorderState(null);
           if (
             droppedOnCancel ||
-            droppedOnFolderExit ||
+            willConsumeIntoAction ||
             droppedOnFolderCover ||
             droppedOnWorkCover ||
-            finalAbsorbFolderId !== null ||
-            finalCreateWithChapterId !== null ||
             maxMovedPx >= 16
           ) {
             suppressClickUntilRef.current = performance.now() + 260;
@@ -1193,14 +1335,22 @@ export function useChapterGestures({
             return;
           }
           if (droppedOnFolderExit && callbacksRef.current.onDropOnFolderExit) {
-            callbacksRef.current.onDropOnFolderExit(chapterId);
+            callbacksRef.current.onDropOnFolderExit(stackIds);
             return;
           }
-          if (droppedOnFolderCover && callbacksRef.current.onDropOnFolderCover) {
+          if (
+            !isMultiStackDrag &&
+            droppedOnFolderCover &&
+            callbacksRef.current.onDropOnFolderCover
+          ) {
             callbacksRef.current.onDropOnFolderCover(chapterId);
             return;
           }
-          if (droppedOnWorkCover && callbacksRef.current.onDropOnWorkCover) {
+          if (
+            !isMultiStackDrag &&
+            droppedOnWorkCover &&
+            callbacksRef.current.onDropOnWorkCover
+          ) {
             callbacksRef.current.onDropOnWorkCover(chapterId);
             return;
           }
@@ -1209,7 +1359,7 @@ export function useChapterGestures({
             callbacksRef.current.onAbsorbIntoFolder
           ) {
             callbacksRef.current.onAbsorbIntoFolder(
-              chapterId,
+              stackIds,
               finalAbsorbFolderId,
             );
             return;
@@ -1218,19 +1368,31 @@ export function useChapterGestures({
             finalCreateWithChapterId !== null &&
             callbacksRef.current.onStackCreateFolder
           ) {
+            const standbyOrder = isMultiStackDrag
+              ? expandStackOrder(liveOrder, chapterId, stackIds)
+              : liveOrder;
             callbacksRef.current.onStackCreateFolder(
-              chapterId,
+              stackIds,
               finalCreateWithChapterId,
+              standbyOrder,
             );
             return;
           }
-          // 严格所见即所得：未挤开目标卡且未锁定时松手绝不偷换位，只提交画面已呈现的 liveOrder
-          const changed =
+          // 严格所见即所得：未挤开目标卡且未锁定时松手绝不偷换位，多选成堆仅在折叠序变化后展开提交
+          const collapsedChanged =
             reorderEnabled &&
-            liveOrder.length === initialOrder.length &&
-            liveOrder.some((id, idx) => id !== initialOrder[idx]);
-          if (changed) {
-            callbacksRef.current.onCommitOrder(liveOrder);
+            liveOrder.length === collapsedInitialOrder.length &&
+            liveOrder.some((id, idx) => id !== collapsedInitialOrder[idx]);
+          if (collapsedChanged) {
+            const finalOrder = isMultiStackDrag
+              ? expandStackOrder(liveOrder, chapterId, stackIds)
+              : liveOrder;
+            const changed =
+              finalOrder.length === initialOrder.length &&
+              finalOrder.some((id, idx) => id !== initialOrder[idx]);
+            if (changed) {
+              callbacksRef.current.onCommitOrder(finalOrder, isMultiStackDrag);
+            }
           }
         }
       };
@@ -1265,6 +1427,7 @@ export function useChapterGestures({
     reorderState,
     floatingPreviewRef,
     lastDroppedRectRef,
+    lastConsumedOverlayRef,
     shouldSuppressClick,
     createCardPointerDown,
   };
