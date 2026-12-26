@@ -16,14 +16,25 @@ export interface SwipePreviewState {
 export interface ReorderDragState {
   draggedId: number;
   previewIds: number[];
-  pointerX: number;
-  pointerY: number;
+  initialPointerX: number;
+  initialPointerY: number;
   offsetX: number;
   offsetY: number;
   cardWidth: number;
   cardHeight: number;
   hoveringWorkCover: boolean;
   hoveringFolderCover: boolean;
+  hoveringFolderExit: boolean;
+  hoveringCancel: boolean;
+  hasTravelled: boolean;
+  /** 悬停在已有合集卡片正中 >= 280ms 后锁定，松手将该篇移入该合集（正数 folderId） */
+  absorbingFolderId: number | null;
+  /** 悬停在另一单篇正中 >= 380ms 后锁定，松手弹命名框叠放新建合集（目标 chapterId） */
+  creatingFolderWithChapterId: number | null;
+  /** 中心热区蓄力中的目标 gestureId（用于细微视觉预备态） */
+  dwellTargetId: number | null;
+  /** 中心热区蓄力进度（0..1），供目标卡片展示底部细进度条 */
+  dwellProgress: number;
 }
 
 interface UseChapterGesturesOptions {
@@ -32,11 +43,19 @@ interface UseChapterGesturesOptions {
   disabled?: boolean;
   reorderEnabled?: boolean;
   coverDropEnabled?: boolean;
+  folderOpsEnabled?: boolean;
+  inFolderView?: boolean;
   onSwipeRight: (chapterId: number) => void;
   onSwipeLeft: (chapterId: number) => void;
   onCommitOrder: (newOrderedIds: number[]) => void;
   onDropOnWorkCover?: (chapterId: number) => void;
   onDropOnFolderCover?: (chapterId: number) => void;
+  onDropOnFolderExit?: (chapterId: number) => void;
+  onAbsorbIntoFolder?: (chapterId: number, targetFolderId: number) => void;
+  onStackCreateFolder?: (
+    draggedChapterId: number,
+    targetChapterId: number,
+  ) => void;
 }
 
 const HOLD_MS = 320;
@@ -44,6 +63,22 @@ const SWIPE_DEADZONE_PX = 12;
 const DRAG_DEADZONE_PX = 14;
 const SWIPE_TRIGGER_PX = 48;
 const SWIPE_MAX_PX = 96;
+const FOLDER_ABSORB_DWELL_MS = 280;
+const FOLDER_CREATE_DWELL_MS = 380;
+const FOLDER_NEAR_RIM_PARK_MS = 150;
+const FOLDER_INWARD_APPROACH_PX_PER_SEC = 45;
+const FOLDER_RETREAT_GUARD_PX_PER_SEC = -20;
+const FOLDER_CENTER_FAST_PASS_PX_PER_SEC = 420;
+const CENTER_INSET_FRACTION = 0.22;
+const LOCKED_HOLD_INSET_FRACTION = 0.10;
+const SWAP_STEP_THROTTLE_MS = 38;
+const AUTO_SCROLL_EDGE_PX = 84;
+const AUTO_SCROLL_MIN_PX_PER_SEC = 180;
+const AUTO_SCROLL_MAX_BASE_PX_PER_SEC = 1350;
+const AUTO_SCROLL_CRUISE_DELAY_SEC = 0.55;
+const AUTO_SCROLL_CRUISE_RAMP_SEC = 0.85;
+const AUTO_SCROLL_CRUISE_MAX_MULT = 1.9;
+const AUTO_SCROLL_DWELL_PAUSE_PX_PER_SEC = 340;
 
 /**
  * 篇目卡片三态零冲突指针状态机（短按阅读 / 左右横滑快捷标记 / 拖拽换位或拖至主封面替换）：
@@ -59,15 +94,26 @@ export function useChapterGestures({
   disabled = false,
   reorderEnabled = true,
   coverDropEnabled = true,
+  folderOpsEnabled = false,
+  inFolderView = false,
   onSwipeRight,
   onSwipeLeft,
   onCommitOrder,
   onDropOnWorkCover,
   onDropOnFolderCover,
+  onDropOnFolderExit,
+  onAbsorbIntoFolder,
+  onStackCreateFolder,
 }: UseChapterGesturesOptions) {
   const [swipeState, setSwipeState] = useState<SwipePreviewState | null>(null);
   const [reorderState, setReorderState] = useState<ReorderDragState | null>(null);
 
+  const floatingPreviewRef = useRef<HTMLDivElement | null>(null);
+  const lastDroppedRectRef = useRef<{
+    id: number;
+    left: number;
+    top: number;
+  } | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
   const orderedIdsRef = useRef<number[]>(orderedIds);
   orderedIdsRef.current = orderedIds;
@@ -78,6 +124,9 @@ export function useChapterGestures({
     onCommitOrder,
     onDropOnWorkCover,
     onDropOnFolderCover,
+    onDropOnFolderExit,
+    onAbsorbIntoFolder,
+    onStackCreateFolder,
   });
   callbacksRef.current = {
     onSwipeRight,
@@ -85,6 +134,9 @@ export function useChapterGestures({
     onCommitOrder,
     onDropOnWorkCover,
     onDropOnFolderCover,
+    onDropOnFolderExit,
+    onAbsorbIntoFolder,
+    onStackCreateFolder,
   };
 
   const shouldSuppressClick = useCallback(() => {
@@ -101,7 +153,11 @@ export function useChapterGestures({
         return;
       }
 
-      const canDrag = reorderEnabled || coverDropEnabled;
+      const canDrag = reorderEnabled || coverDropEnabled || folderOpsEnabled;
+      const canFolderCenterInteract =
+        folderOpsEnabled && !inFolderView && chapterId > 0;
+      const canFolderExitDrop =
+        folderOpsEnabled && inFolderView && chapterId > 0;
       const pointerType = e.pointerType;
       const cardEl = e.currentTarget;
       const cardRect = cardEl.getBoundingClientRect();
@@ -116,9 +172,116 @@ export function useChapterGestures({
       let currentDx = 0;
       const initialOrder = [...orderedIdsRef.current];
       let liveOrder = [...initialOrder];
+      const startScrollTop = containerRef.current?.scrollTop ?? 0;
       let hoveringWorkCover = false;
       let hoveringFolderCover = false;
+      let hoveringFolderExit = false;
+      let hoveringCancel = false;
+      let hasTravelled = false;
+      let absorbingFolderId: number | null = null;
+      let creatingFolderWithChapterId: number | null = null;
+      let dwellTargetId: number | null = null;
+      let dwellElapsedMs = 0;
+      let dwellProgress = 0;
+      let nearRimSlotIdx = -1;
+      let nearRimElapsedMs = 0;
+      let recentlyUnlockedTargetId: number | null = null;
+      let velX = 0;
+      let velY = 0;
+      let lastMoveTs = performance.now();
       let scrollRafId: number | null = null;
+      let lastScrollTs = 0;
+      let prevScrollTop = startScrollTop;
+      let edgeHoldSeconds = 0;
+      let currentAutoScrollSpeedPx = 0;
+      let effectiveScrollSpeedPx = 0;
+      let gridColumns = 1;
+      let lastStepSwapTs = 0;
+      let lastEmittedOrderRef: number[] | null = null;
+      let lastEmittedFlags = "";
+      type CachedViewportRect = {
+        left: number;
+        top: number;
+        right: number;
+        bottom: number;
+      };
+      let cachedContainerRect: CachedViewportRect | null = null;
+      let cachedWorkCoverRects: CachedViewportRect[] = [];
+      let cachedFolderCoverRects: CachedViewportRect[] = [];
+      let cachedFolderExitRects: CachedViewportRect[] = [];
+      let cachedCancelRects: CachedViewportRect[] = [];
+      let dropRectsSnapshotted = false;
+
+      const queryViewportRects = (selector: string): CachedViewportRect[] => {
+        const out: CachedViewportRect[] = [];
+        const nodes = document.querySelectorAll<HTMLElement>(selector);
+        for (const el of nodes) {
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) continue;
+          if (r.bottom <= 0 || r.top >= window.innerHeight) continue;
+          out.push({
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+          });
+        }
+        return out;
+      };
+
+      const snapshotDropZoneRects = () => {
+        const container = containerRef.current;
+        if (container) {
+          const cr = container.getBoundingClientRect();
+          cachedContainerRect = {
+            left: cr.left,
+            top: cr.top,
+            right: cr.right,
+            bottom: cr.bottom,
+          };
+        }
+        cachedWorkCoverRects = coverDropEnabled
+          ? queryViewportRects("[data-cover-drop-work]")
+          : [];
+        cachedFolderCoverRects = coverDropEnabled
+          ? queryViewportRects("[data-cover-drop-folder-panel]")
+          : [];
+        cachedFolderExitRects = canFolderExitDrop
+          ? queryViewportRects("[data-folder-exit-drop]")
+          : [];
+        cachedCancelRects = queryViewportRects("[data-drag-cancel-drop]");
+        // 只有等顶栏变形动作栏真正由 React 提交进 DOM（存在 cancel 槽位）后才锁定缓存，
+        // 彻底杜绝 144Hz 屏上首帧 RAF 抢在 React commit 前拍到空数组的问题
+        if (cachedCancelRects.length > 0) {
+          dropRectsSnapshotted = true;
+        }
+      };
+
+      const hitCachedRects = (
+        rects: CachedViewportRect[],
+        clientX: number,
+        clientY: number,
+        padX: number,
+        padY = padX,
+        topBarVerticalPad?: number,
+      ): boolean => {
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          const effectivePadY =
+            topBarVerticalPad !== undefined && r.top < 64
+              ? topBarVerticalPad
+              : padY;
+          if (
+            clientX >= r.left - padX &&
+            clientX <= r.right + padX &&
+            clientY >= r.top - effectivePadY &&
+            clientY <= r.bottom + effectivePadY
+          ) {
+            return true;
+          }
+        }
+        return false;
+      };
       // 拖拽开始时按容器内容坐标快照静止槽位矩形，彻底斩断「FLIP 动画改变 DOMRect -> 误命中反换」的震荡死循环
       type StaticSlotRect = {
         left: number;
@@ -132,10 +295,24 @@ export function useChapterGestures({
       };
       let slotRects: Array<StaticSlotRect | null> = [];
 
+      const syncFloatingPreviewTransform = () => {
+        const el = floatingPreviewRef.current;
+        if (!el) return;
+        const isListOverlay = el.dataset.dragOverlayMode === "list";
+        const tx = isListOverlay
+          ? latestX - Math.min(grabOffsetX, 140)
+          : latestX - grabOffsetX;
+        const ty = isListOverlay
+          ? latestY - Math.min(grabOffsetY, 28)
+          : latestY - grabOffsetY;
+        el.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+      };
+
       const snapshotSlotRects = () => {
         const container = containerRef.current;
         if (!container) {
           slotRects = [];
+          gridColumns = 1;
           return;
         }
         const cr = container.getBoundingClientRect();
@@ -178,43 +355,213 @@ export function useChapterGestures({
           };
         });
         slotRects = rects;
+        // 计算网格列数，用于像手机端 `gridStepTowards` 一样逐格柔和推进挤开
+        const firstRect = rects[0];
+        if (!firstRect) {
+          gridColumns = 1;
+        } else {
+          let cols = 1;
+          for (let i = 1; i < rects.length; i++) {
+            const r = rects[i];
+            if (!r || Math.abs(r.top - firstRect.top) > 8) break;
+            cols += 1;
+          }
+          gridColumns = Math.max(1, cols);
+        }
       };
 
-      const isOverSelector = (
-        selector: string,
+      const stepTowardsGridSlot = (
+        from: number,
+        to: number,
+        lastIdx: number,
+      ): number => {
+        if (from === to) return from;
+        if (gridColumns <= 1) {
+          return from + (to > from ? 1 : -1);
+        }
+        const fromRow = Math.floor(from / gridColumns);
+        const toRow = Math.floor(to / gridColumns);
+        const fromCol = from % gridColumns;
+        const toCol = to % gridColumns;
+        let step: number;
+        if (fromRow === toRow) {
+          step = from + (toCol > fromCol ? 1 : -1);
+        } else if (fromCol === toCol) {
+          step = from + (toRow > fromRow ? gridColumns : -gridColumns);
+        } else {
+          const fc = slotRects[from];
+          const tc = slotRects[to];
+          const dx = fc && tc ? Math.abs(tc.cx - fc.cx) : Math.abs(toCol - fromCol);
+          const dy = fc && tc ? Math.abs(tc.cy - fc.cy) : Math.abs(toRow - fromRow);
+          step =
+            dx >= dy
+              ? from + (toCol > fromCol ? 1 : -1)
+              : from + (toRow > fromRow ? gridColumns : -gridColumns);
+        }
+        const clamped = Math.max(0, Math.min(lastIdx, step));
+        if (clamped !== from) return clamped;
+        return Math.max(0, Math.min(lastIdx, from + (to > from ? 1 : -1)));
+      };
+
+      const isOverWorkCover = (clientX: number, clientY: number): boolean => {
+        if (!coverDropEnabled) return false;
+        if (!dropRectsSnapshotted) {
+          return hitCachedRects(
+            queryViewportRects("[data-cover-drop-work]"),
+            clientX,
+            clientY,
+            6,
+            6,
+            14,
+          );
+        }
+        return hitCachedRects(cachedWorkCoverRects, clientX, clientY, 6, 6, 14);
+      };
+
+      const isOverFolderCover = (clientX: number, clientY: number): boolean => {
+        if (!coverDropEnabled) return false;
+        if (!dropRectsSnapshotted) {
+          return hitCachedRects(
+            queryViewportRects("[data-cover-drop-folder-panel]"),
+            clientX,
+            clientY,
+            6,
+            6,
+            14,
+          );
+        }
+        return hitCachedRects(
+          cachedFolderCoverRects,
+          clientX,
+          clientY,
+          6,
+          6,
+          14,
+        );
+      };
+
+      const isOverFolderExit = (clientX: number, clientY: number): boolean => {
+        if (!canFolderExitDrop) return false;
+        if (!dropRectsSnapshotted) {
+          return hitCachedRects(
+            queryViewportRects("[data-folder-exit-drop]"),
+            clientX,
+            clientY,
+            6,
+            14,
+          );
+        }
+        return hitCachedRects(cachedFolderExitRects, clientX, clientY, 6, 14);
+      };
+
+      const isOverCancelDrop = (clientX: number, clientY: number): boolean => {
+        if (!dropRectsSnapshotted) {
+          return hitCachedRects(
+            queryViewportRects("[data-drag-cancel-drop]"),
+            clientX,
+            clientY,
+            6,
+            14,
+          );
+        }
+        return hitCachedRects(cachedCancelRects, clientX, clientY, 6, 14);
+      };
+
+      const clearDwell = () => {
+        dwellTargetId = null;
+        dwellElapsedMs = 0;
+        dwellProgress = 0;
+        absorbingFolderId = null;
+        creatingFolderWithChapterId = null;
+      };
+
+      const clearNearRim = () => {
+        nearRimSlotIdx = -1;
+        nearRimElapsedMs = 0;
+      };
+
+      const getContainerOrigin = (): CachedViewportRect | null => {
+        if (cachedContainerRect) return cachedContainerRect;
+        const container = containerRef.current;
+        if (!container) return null;
+        const cr = container.getBoundingClientRect();
+        cachedContainerRect = {
+          left: cr.left,
+          top: cr.top,
+          right: cr.right,
+          bottom: cr.bottom,
+        };
+        return cachedContainerRect;
+      };
+
+      /**
+       * 检测指针是否落在某个非自身卡片的内缩中心热区（网格四边内缩 22%；列表宽行横向仅内缩窄边距、纵向内缩 22%）。
+       * 返回对应的槽位索引及当前占据该槽位的卡片 gestureId。
+       */
+      const findCenterZoneTarget = (
         clientX: number,
         clientY: number,
-      ): boolean => {
-        if (!coverDropEnabled) return false;
-        const nodes = document.querySelectorAll<HTMLElement>(selector);
-        // 略微放宽 8px 命中缓冲区，让拖到封面边缘或离屏悬浮槽也轻松吸附
-        const pad = 8;
-        for (const coverEl of nodes) {
-          const r = coverEl.getBoundingClientRect();
-          if (r.width === 0 || r.height === 0) continue;
-          if (r.bottom <= 0 || r.top >= window.innerHeight) continue;
+        insetFraction = CENTER_INSET_FRACTION,
+      ): { slotIdx: number; targetId: number } | null => {
+        if (!canFolderCenterInteract) return null;
+        const container = containerRef.current;
+        const cr = getContainerOrigin();
+        if (!container || !cr || slotRects.length === 0) return null;
+        const px = clientX - cr.left + container.scrollLeft;
+        const py = clientY - cr.top + container.scrollTop;
+        for (let i = 0; i < slotRects.length; i++) {
+          const s = slotRects[i];
+          if (!s) continue;
+          const occupantId = liveOrder[i];
+          if (occupantId === undefined || occupantId === chapterId) continue;
+          const isListRow = s.width > s.height * 2.2;
+          const insetX = isListRow
+            ? Math.min(s.width * 0.05, 16)
+            : s.width * insetFraction;
+          const insetY = s.height * insetFraction;
           if (
-            clientX >= r.left - pad &&
-            clientX <= r.right + pad &&
-            clientY >= r.top - pad &&
-            clientY <= r.bottom + pad
+            px >= s.left + insetX &&
+            px <= s.right - insetX &&
+            py >= s.top + insetY &&
+            py <= s.bottom - insetY
           ) {
-            return true;
+            return { slotIdx: i, targetId: occupantId };
           }
         }
-        return false;
+        return null;
       };
 
-      const isOverWorkCover = (clientX: number, clientY: number): boolean =>
-        isOverSelector("[data-cover-drop-work]", clientX, clientY);
-
-      const isOverFolderCover = (clientX: number, clientY: number): boolean =>
-        isOverSelector("[data-cover-drop-folder-panel]", clientX, clientY);
+      const isApproachingNearRim = (
+        clientX: number,
+        clientY: number,
+        fromIdx: number,
+        targetIdx: number,
+      ): boolean => {
+        const container = containerRef.current;
+        const cr = getContainerOrigin();
+        const fromRect = slotRects[fromIdx];
+        const targetRect = slotRects[targetIdx];
+        if (!container || !cr || !fromRect || !targetRect) return false;
+        const px = clientX - cr.left + container.scrollLeft;
+        const py = clientY - cr.top + container.scrollTop;
+        if (
+          px < targetRect.left ||
+          px > targetRect.right ||
+          py < targetRect.top ||
+          py > targetRect.bottom
+        ) {
+          return false;
+        }
+        const axisX = targetRect.cx - fromRect.cx;
+        const axisY = targetRect.cy - fromRect.cy;
+        if (axisX === 0 && axisY === 0) return false;
+        return (px - targetRect.cx) * axisX + (py - targetRect.cy) * axisY < 0;
+      };
 
       const findTargetIndex = (clientX: number, clientY: number): number => {
         const container = containerRef.current;
-        if (!container || slotRects.length === 0) return -1;
-        const cr = container.getBoundingClientRect();
+        const cr = getContainerOrigin();
+        if (!container || !cr || slotRects.length === 0) return -1;
         const px = clientX - cr.left + container.scrollLeft;
         const py = clientY - cr.top + container.scrollTop;
         const currentIdx = liveOrder.indexOf(chapterId);
@@ -288,54 +635,328 @@ export function useChapterGestures({
         return currentIdx;
       };
 
-      const updateReorderPreview = () => {
-        hoveringFolderCover = isOverFolderCover(latestX, latestY);
-        hoveringWorkCover =
-          !hoveringFolderCover && isOverWorkCover(latestX, latestY);
-        const hoveringAnyCover = hoveringWorkCover || hoveringFolderCover;
-        if (!hoveringAnyCover && reorderEnabled) {
-          const targetIdx = findTargetIndex(latestX, latestY);
-          const currentIdx = liveOrder.indexOf(chapterId);
-          if (targetIdx >= 0 && currentIdx >= 0 && targetIdx !== currentIdx) {
-            const next = [...liveOrder];
-            next.splice(currentIdx, 1);
-            next.splice(targetIdx, 0, chapterId);
-            liveOrder = next;
-          }
+      const emitReorderState = (force = false) => {
+        syncFloatingPreviewTransform();
+        const suppressReorderPreview =
+          hoveringWorkCover ||
+          hoveringFolderCover ||
+          hoveringFolderExit ||
+          hoveringCancel;
+        const previewIds = suppressReorderPreview ? initialOrder : liveOrder;
+        const quantizedProgress = Math.round(dwellProgress * 20);
+        const flagsSig = `${hoveringWorkCover ? 1 : 0}${hoveringFolderCover ? 1 : 0}${hoveringFolderExit ? 1 : 0}${hoveringCancel ? 1 : 0}${hasTravelled ? 1 : 0}|${absorbingFolderId ?? ""}|${creatingFolderWithChapterId ?? ""}|${dwellTargetId ?? ""}|${quantizedProgress}`;
+        // 拖拽移动与自动滚动期间仅在离散语义状态真正变化时通知 React，杜绝 144fps 全页重渲染卡顿
+        if (
+          !force &&
+          lastEmittedOrderRef === previewIds &&
+          lastEmittedFlags === flagsSig
+        ) {
+          return;
         }
+        lastEmittedOrderRef = previewIds;
+        lastEmittedFlags = flagsSig;
         setReorderState({
           draggedId: chapterId,
-          previewIds: hoveringAnyCover ? initialOrder : liveOrder,
-          pointerX: latestX,
-          pointerY: latestY,
+          previewIds,
+          initialPointerX: latestX,
+          initialPointerY: latestY,
           offsetX: grabOffsetX,
           offsetY: grabOffsetY,
           cardWidth: cardRect.width,
           cardHeight: cardRect.height,
           hoveringWorkCover,
           hoveringFolderCover,
+          hoveringFolderExit,
+          hoveringCancel,
+          hasTravelled,
+          absorbingFolderId,
+          creatingFolderWithChapterId,
+          dwellTargetId,
+          dwellProgress,
         });
       };
 
-      const stepAutoScroll = () => {
-        if (phase !== "reordering") {
-          scrollRafId = null;
+      const computeInwardSpeed = (fromIdx: number, targetIdx: number): number => {
+        const fromRect = slotRects[fromIdx];
+        const targetRect = slotRects[targetIdx];
+        if (!fromRect || !targetRect) return 0;
+        const ax = targetRect.cx - fromRect.cx;
+        const ay = targetRect.cy - fromRect.cy;
+        const len = Math.hypot(ax, ay);
+        if (len <= 0.001) return 0;
+        return (velX * ax + velY * ay) / len;
+      };
+
+      const updateTravelledState = () => {
+        if (hasTravelled) return;
+        const curScroll = containerRef.current?.scrollTop ?? startScrollTop;
+        const orderChanged = liveOrder.some((id, i) => id !== initialOrder[i]);
+        if (
+          orderChanged ||
+          Math.abs(curScroll - startScrollTop) >= 80 ||
+          maxMovedPx >= 160
+        ) {
+          hasTravelled = true;
+        }
+      };
+
+      const updateReorderPreview = (dtMs = 0) => {
+        updateTravelledState();
+        hoveringCancel = isOverCancelDrop(latestX, latestY);
+        hoveringFolderExit =
+          !hoveringCancel && isOverFolderExit(latestX, latestY);
+        hoveringFolderCover =
+          !hoveringCancel &&
+          !hoveringFolderExit &&
+          isOverFolderCover(latestX, latestY);
+        hoveringWorkCover =
+          !hoveringCancel &&
+          !hoveringFolderExit &&
+          !hoveringFolderCover &&
+          isOverWorkCover(latestX, latestY);
+        const hoveringExternalDrop =
+          hoveringCancel ||
+          hoveringWorkCover ||
+          hoveringFolderCover ||
+          hoveringFolderExit;
+
+        if (hoveringExternalDrop) {
+          clearDwell();
+          clearNearRim();
+          emitReorderState();
           return;
         }
+
+        // 高速边缘自动滚动或滚轮滚动期间暂停中心热区吸附，让卡片一路逐格丝滑挤开
+        const speedPxPerSec = Math.hypot(velX, velY);
+        if (effectiveScrollSpeedPx <= AUTO_SCROLL_DWELL_PAUSE_PX_PER_SEC) {
+          const lockedGestureId =
+            absorbingFolderId !== null
+              ? -absorbingFolderId
+              : creatingFolderWithChapterId !== null
+                ? creatingFolderWithChapterId
+                : null;
+          if (lockedGestureId !== null) {
+            const holdHit = findCenterZoneTarget(
+              latestX,
+              latestY,
+              LOCKED_HOLD_INSET_FRACTION,
+            );
+            if (holdHit && holdHit.targetId === lockedGestureId) {
+              clearNearRim();
+              dwellProgress = 1;
+              emitReorderState();
+              return;
+            }
+            recentlyUnlockedTargetId = lockedGestureId;
+          }
+
+          const centerHit = findCenterZoneTarget(latestX, latestY);
+          if (centerHit) {
+            clearNearRim();
+            if (recentlyUnlockedTargetId !== centerHit.targetId) {
+              recentlyUnlockedTargetId = null;
+            }
+            const isSameLocked =
+              (centerHit.targetId < 0 &&
+                absorbingFolderId === -centerHit.targetId) ||
+              (centerHit.targetId > 0 &&
+                creatingFolderWithChapterId === centerHit.targetId);
+            if (isSameLocked) {
+              dwellProgress = 1;
+              emitReorderState();
+              return;
+            }
+            if (dwellTargetId !== centerHit.targetId) {
+              clearDwell();
+              dwellTargetId = centerHit.targetId;
+            }
+            const thresholdMs =
+              centerHit.targetId < 0
+                ? FOLDER_ABSORB_DWELL_MS
+                : FOLDER_CREATE_DWELL_MS;
+            if (speedPxPerSec <= FOLDER_CENTER_FAST_PASS_PX_PER_SEC) {
+              dwellElapsedMs += dtMs;
+              dwellProgress = Math.min(1, Math.max(0, dwellElapsedMs / thresholdMs));
+              if (dwellElapsedMs >= thresholdMs) {
+                if (centerHit.targetId < 0) {
+                  absorbingFolderId = -centerHit.targetId;
+                  creatingFolderWithChapterId = null;
+                } else {
+                  creatingFolderWithChapterId = centerHit.targetId;
+                  absorbingFolderId = null;
+                }
+                recentlyUnlockedTargetId = null;
+                dwellProgress = 1;
+              }
+            } else {
+              dwellElapsedMs = Math.max(0, dwellElapsedMs - dtMs * 2);
+              dwellProgress = Math.min(1, Math.max(0, dwellElapsedMs / thresholdMs));
+            }
+            emitReorderState();
+            return;
+          }
+        }
+
+        // 离开中心热区后清除蓄力；推进目标或往原槽回退时均保持目标卡不动，停在接缝 150ms 或越过中心才换位
+        clearDwell();
+        if (reorderEnabled) {
+          const targetIdx = findTargetIndex(latestX, latestY);
+          const currentIdx = liveOrder.indexOf(chapterId);
+          const targetGestureId =
+            targetIdx >= 0 ? liveOrder[targetIdx] : undefined;
+          if (targetIdx >= 0 && currentIdx >= 0 && targetIdx !== currentIdx) {
+            if (
+              recentlyUnlockedTargetId !== null &&
+              recentlyUnlockedTargetId !== targetGestureId
+            ) {
+              recentlyUnlockedTargetId = null;
+            }
+            if (
+              canFolderCenterInteract &&
+              effectiveScrollSpeedPx <= AUTO_SCROLL_DWELL_PAUSE_PX_PER_SEC &&
+              isApproachingNearRim(latestX, latestY, currentIdx, targetIdx)
+            ) {
+              if (nearRimSlotIdx !== targetIdx) {
+                clearNearRim();
+                nearRimSlotIdx = targetIdx;
+              }
+              if (recentlyUnlockedTargetId === targetGestureId) {
+                nearRimElapsedMs = 0;
+                emitReorderState();
+                return;
+              }
+              const inwardSpeed = computeInwardSpeed(currentIdx, targetIdx);
+              if (
+                inwardSpeed >= FOLDER_INWARD_APPROACH_PX_PER_SEC ||
+                inwardSpeed <= FOLDER_RETREAT_GUARD_PX_PER_SEC
+              ) {
+                nearRimElapsedMs = 0;
+                emitReorderState();
+                return;
+              }
+              nearRimElapsedMs += dtMs;
+              if (nearRimElapsedMs < FOLDER_NEAR_RIM_PARK_MS) {
+                emitReorderState();
+                return;
+              }
+            }
+            if (recentlyUnlockedTargetId === targetGestureId) {
+              recentlyUnlockedTargetId = null;
+            }
+            clearNearRim();
+            const nowSwap = performance.now();
+            if (nowSwap - lastStepSwapTs >= SWAP_STEP_THROTTLE_MS) {
+              const stepIdx = stepTowardsGridSlot(
+                currentIdx,
+                targetIdx,
+                liveOrder.length - 1,
+              );
+              if (stepIdx !== currentIdx) {
+                lastStepSwapTs = nowSwap;
+                const next = [...liveOrder];
+                next.splice(currentIdx, 1);
+                next.splice(stepIdx, 0, chapterId);
+                liveOrder = next;
+                updateTravelledState();
+              }
+            }
+          } else {
+            recentlyUnlockedTargetId = null;
+            clearNearRim();
+          }
+        }
+        emitReorderState();
+      };
+
+      const stepAutoScroll = (ts: number) => {
+        if (phase !== "reordering") {
+          scrollRafId = null;
+          currentAutoScrollSpeedPx = 0;
+          return;
+        }
+        if (!dropRectsSnapshotted) {
+          snapshotDropZoneRects();
+          syncFloatingPreviewTransform();
+        }
+        const dtSec =
+          lastScrollTs > 0 ? Math.min(0.05, Math.max(0, (ts - lastScrollTs) / 1000)) : 0;
+        const dtMs = dtSec * 1000;
+        lastScrollTs = ts;
+        if (ts - lastMoveTs > 40) {
+          velX *= 0.6;
+          velY *= 0.6;
+          if (Math.hypot(velX, velY) < 10) {
+            velX = 0;
+            velY = 0;
+          }
+        }
         const container = containerRef.current;
-        if (container && !hoveringWorkCover && !hoveringFolderCover) {
-          const rect = container.getBoundingClientRect();
-          const edge = 64;
-          let deltaY = 0;
-          if (latestY < rect.top + edge) {
-            deltaY = -Math.ceil(((rect.top + edge - latestY) / edge) * 14);
-          } else if (latestY > rect.bottom - edge) {
-            deltaY = Math.ceil(((latestY - (rect.bottom - edge)) / edge) * 14);
+        const rect = getContainerOrigin();
+        if (
+          container &&
+          rect &&
+          dtSec > 0 &&
+          !hoveringCancel &&
+          !hoveringWorkCover &&
+          !hoveringFolderCover &&
+          !hoveringFolderExit &&
+          absorbingFolderId === null &&
+          creatingFolderWithChapterId === null
+        ) {
+          const edge = Math.min(AUTO_SCROLL_EDGE_PX, (rect.bottom - rect.top) / 3.2);
+          let signedRatio = 0;
+          if (edge > 0) {
+            if (latestY < rect.top + edge) {
+              signedRatio = -Math.min(1, Math.max(0, (rect.top + edge - latestY) / edge));
+            } else if (latestY > rect.bottom - edge) {
+              signedRatio = Math.min(1, Math.max(0, (latestY - (rect.bottom - edge)) / edge));
+            }
           }
-          if (deltaY !== 0) {
-            container.scrollTop += deltaY;
-            updateReorderPreview();
+          const absRatio = Math.abs(signedRatio);
+          if (absRatio > 0) {
+            if (absRatio >= 0.72) {
+              edgeHoldSeconds = Math.min(
+                AUTO_SCROLL_CRUISE_DELAY_SEC + AUTO_SCROLL_CRUISE_RAMP_SEC,
+                edgeHoldSeconds + dtSec,
+              );
+            } else {
+              edgeHoldSeconds = Math.max(0, edgeHoldSeconds - dtSec * 3);
+            }
+            const eased = absRatio * absRatio;
+            const base =
+              AUTO_SCROLL_MIN_PX_PER_SEC +
+              eased * (AUTO_SCROLL_MAX_BASE_PX_PER_SEC - AUTO_SCROLL_MIN_PX_PER_SEC);
+            const cruiseT = Math.min(
+              1,
+              Math.max(
+                0,
+                (edgeHoldSeconds - AUTO_SCROLL_CRUISE_DELAY_SEC) /
+                  AUTO_SCROLL_CRUISE_RAMP_SEC,
+              ),
+            );
+            const smoothCruise = cruiseT * cruiseT * (3 - 2 * cruiseT);
+            const mult = 1 + smoothCruise * (AUTO_SCROLL_CRUISE_MAX_MULT - 1);
+            currentAutoScrollSpeedPx = Math.sign(signedRatio) * base * mult;
+            container.scrollTop += currentAutoScrollSpeedPx * dtSec;
+          } else {
+            edgeHoldSeconds = 0;
+            currentAutoScrollSpeedPx = 0;
           }
+        } else {
+          edgeHoldSeconds = 0;
+          currentAutoScrollSpeedPx = 0;
+        }
+        const curScrollTop = container?.scrollTop ?? prevScrollTop;
+        const measuredScrollSpeed =
+          dtSec > 0 ? Math.abs(curScrollTop - prevScrollTop) / dtSec : 0;
+        prevScrollTop = curScrollTop;
+        effectiveScrollSpeedPx = Math.max(
+          Math.abs(currentAutoScrollSpeedPx),
+          measuredScrollSpeed,
+        );
+        if (dtMs > 0) {
+          updateReorderPreview(dtMs);
         }
         scrollRafId = window.requestAnimationFrame(stepAutoScroll);
       };
@@ -348,6 +969,14 @@ export function useChapterGestures({
         setSwipeState(null);
         document.body.style.userSelect = "none";
         document.body.style.cursor = "grabbing";
+        emitReorderState(true);
+        // 顶栏变形动作栏在下一帧挂载后一次性快照全部静态落点坐标，此后拖拽期间零 DOM 查询
+        window.requestAnimationFrame(() => {
+          if (phase === "reordering") {
+            snapshotDropZoneRects();
+            syncFloatingPreviewTransform();
+          }
+        });
         updateReorderPreview();
         if (scrollRafId === null) {
           scrollRafId = window.requestAnimationFrame(stepAutoScroll);
@@ -360,6 +989,16 @@ export function useChapterGestures({
       }, HOLD_MS);
 
       const onMove = (ev: PointerEvent) => {
+        const now = performance.now();
+        const dtSec = (now - lastMoveTs) / 1000;
+        if (dtSec >= 0.002 && dtSec <= 0.15) {
+          velX = velX * 0.45 + ((ev.clientX - latestX) / dtSec) * 0.55;
+          velY = velY * 0.45 + ((ev.clientY - latestY) / dtSec) * 0.55;
+        } else if (dtSec > 0.15) {
+          velX = 0;
+          velY = 0;
+        }
+        lastMoveTs = now;
         latestX = ev.clientX;
         latestY = ev.clientY;
         const dx = ev.clientX - startX;
@@ -413,12 +1052,62 @@ export function useChapterGestures({
                 : "none";
           setSwipeState({ id: chapterId, dx: damped, armed });
         } else if (phase === "reordering") {
+          syncFloatingPreviewTransform();
           updateReorderPreview();
+        }
+      };
+
+      const captureDroppedOverlayRect = () => {
+        const rect = floatingPreviewRef.current?.getBoundingClientRect();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          lastDroppedRectRef.current = {
+            id: chapterId,
+            left: rect.left,
+            top: rect.top,
+          };
+        }
+      };
+
+      const cancelAndRestoreScroll = () => {
+        captureDroppedOverlayRect();
+        phase = "cancelled";
+        cleanupListeners();
+        setSwipeState(null);
+        setReorderState(null);
+        suppressClickUntilRef.current = performance.now() + 260;
+        const container = containerRef.current;
+        if (container && Math.abs(container.scrollTop - startScrollTop) > 16) {
+          container.scrollTo({ top: startScrollTop, behavior: "smooth" });
+        }
+      };
+
+      const onKeyDown = (ev: KeyboardEvent) => {
+        if (ev.key === "Escape" && phase === "reordering") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          cancelAndRestoreScroll();
+        }
+      };
+
+      const onContextMenuCancel = (ev: MouseEvent) => {
+        if (phase === "reordering") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          cancelAndRestoreScroll();
+        }
+      };
+
+      const onSecondaryPointerDown = (ev: PointerEvent) => {
+        if (phase === "reordering" && ev.button === 2) {
+          ev.preventDefault();
+          cancelAndRestoreScroll();
         }
       };
 
       const cleanupListeners = () => {
         window.clearTimeout(holdTimer);
+        clearDwell();
+        clearNearRim();
         if (scrollRafId !== null) {
           window.cancelAnimationFrame(scrollRafId);
           scrollRafId = null;
@@ -428,6 +1117,9 @@ export function useChapterGestures({
         window.removeEventListener("pointermove", onMove);
         window.removeEventListener("pointerup", onUp);
         window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("keydown", onKeyDown, true);
+        window.removeEventListener("contextmenu", onContextMenuCancel, true);
+        window.removeEventListener("pointerdown", onSecondaryPointerDown, true);
       };
 
       const onCancel = () => {
@@ -438,13 +1130,27 @@ export function useChapterGestures({
 
       const onUp = () => {
         const endedPhase = phase;
+        const droppedOnCancel =
+          hoveringCancel ||
+          (endedPhase === "reordering" && isOverCancelDrop(latestX, latestY));
+        const droppedOnFolderExit =
+          !droppedOnCancel &&
+          (hoveringFolderExit ||
+            (endedPhase === "reordering" && isOverFolderExit(latestX, latestY)));
         const droppedOnFolderCover =
-          hoveringFolderCover ||
-          (endedPhase === "reordering" && isOverFolderCover(latestX, latestY));
+          !droppedOnCancel &&
+          !droppedOnFolderExit &&
+          (hoveringFolderCover ||
+            (endedPhase === "reordering" &&
+              isOverFolderCover(latestX, latestY)));
         const droppedOnWorkCover =
+          !droppedOnCancel &&
+          !droppedOnFolderExit &&
           !droppedOnFolderCover &&
           (hoveringWorkCover ||
             (endedPhase === "reordering" && isOverWorkCover(latestX, latestY)));
+        const finalAbsorbFolderId = absorbingFolderId;
+        const finalCreateWithChapterId = creatingFolderWithChapterId;
         cleanupListeners();
 
         if (endedPhase === "swiping") {
@@ -458,18 +1164,37 @@ export function useChapterGestures({
             callbacksRef.current.onSwipeLeft(chapterId);
           }
         } else if (endedPhase === "reordering") {
-          setReorderState(null);
-          const changed =
-            reorderEnabled &&
-            liveOrder.length === initialOrder.length &&
-            liveOrder.some((id, idx) => id !== initialOrder[idx]);
-          if (
+          const willMutateExternally =
+            droppedOnFolderExit ||
             droppedOnFolderCover ||
             droppedOnWorkCover ||
-            changed ||
+            finalAbsorbFolderId !== null ||
+            finalCreateWithChapterId !== null;
+          if (!willMutateExternally) {
+            captureDroppedOverlayRect();
+          }
+          setReorderState(null);
+          if (
+            droppedOnCancel ||
+            droppedOnFolderExit ||
+            droppedOnFolderCover ||
+            droppedOnWorkCover ||
+            finalAbsorbFolderId !== null ||
+            finalCreateWithChapterId !== null ||
             maxMovedPx >= 16
           ) {
             suppressClickUntilRef.current = performance.now() + 260;
+          }
+          if (droppedOnCancel) {
+            const container = containerRef.current;
+            if (container && Math.abs(container.scrollTop - startScrollTop) > 16) {
+              container.scrollTo({ top: startScrollTop, behavior: "smooth" });
+            }
+            return;
+          }
+          if (droppedOnFolderExit && callbacksRef.current.onDropOnFolderExit) {
+            callbacksRef.current.onDropOnFolderExit(chapterId);
+            return;
           }
           if (droppedOnFolderCover && callbacksRef.current.onDropOnFolderCover) {
             callbacksRef.current.onDropOnFolderCover(chapterId);
@@ -479,6 +1204,31 @@ export function useChapterGestures({
             callbacksRef.current.onDropOnWorkCover(chapterId);
             return;
           }
+          if (
+            finalAbsorbFolderId !== null &&
+            callbacksRef.current.onAbsorbIntoFolder
+          ) {
+            callbacksRef.current.onAbsorbIntoFolder(
+              chapterId,
+              finalAbsorbFolderId,
+            );
+            return;
+          }
+          if (
+            finalCreateWithChapterId !== null &&
+            callbacksRef.current.onStackCreateFolder
+          ) {
+            callbacksRef.current.onStackCreateFolder(
+              chapterId,
+              finalCreateWithChapterId,
+            );
+            return;
+          }
+          // 严格所见即所得：未挤开目标卡且未锁定时松手绝不偷换位，只提交画面已呈现的 liveOrder
+          const changed =
+            reorderEnabled &&
+            liveOrder.length === initialOrder.length &&
+            liveOrder.some((id, idx) => id !== initialOrder[idx]);
           if (changed) {
             callbacksRef.current.onCommitOrder(liveOrder);
           }
@@ -488,8 +1238,18 @@ export function useChapterGestures({
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
       window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("keydown", onKeyDown, true);
+      window.addEventListener("contextmenu", onContextMenuCancel, true);
+      window.addEventListener("pointerdown", onSecondaryPointerDown, true);
     },
-    [disabled, reorderEnabled, coverDropEnabled, containerRef],
+    [
+      disabled,
+      reorderEnabled,
+      coverDropEnabled,
+      folderOpsEnabled,
+      inFolderView,
+      containerRef,
+    ],
   );
 
   // 组件卸载保护
@@ -503,6 +1263,8 @@ export function useChapterGestures({
   return {
     swipeState,
     reorderState,
+    floatingPreviewRef,
+    lastDroppedRectRef,
     shouldSuppressClick,
     createCardPointerDown,
   };

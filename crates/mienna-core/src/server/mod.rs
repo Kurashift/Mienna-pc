@@ -53,6 +53,7 @@ pub struct AppState {
     pub sync: Arc<SyncScheduler>,
     pub updater: Arc<UpdaterRuntime>,
     pub cover_undo: reader::CoverUndoStore,
+    pub folder_move_undo: crate::library_ops::FolderMoveUndoStore,
 }
 
 #[derive(Debug, Clone)]
@@ -434,6 +435,22 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/ops/folders/{id}/move", post(ops::move_folder_handler))
         .route("/ops/folders/{id}/trash", post(ops::trash_folder_handler))
         .route(
+            "/works/{id}/folders/create-from-chapters",
+            post(ops::create_folder_from_chapters_handler),
+        )
+        .route(
+            "/folders/{id}/absorb-chapters",
+            post(ops::absorb_chapters_into_folder_handler),
+        )
+        .route(
+            "/folders/{id}/eject-chapters",
+            post(ops::eject_chapters_from_folder_handler),
+        )
+        .route(
+            "/ops/folder-move/undo",
+            post(ops::undo_folder_move_handler),
+        )
+        .route(
             "/chapters/{id}/pages/delete",
             post(reader::delete_chapter_pages_handler),
         )
@@ -596,6 +613,7 @@ pub async fn start_server(db: Database, config: ServerConfig) -> CoreResult<Serv
         sync: sync_scheduler,
         updater: updater_runtime,
         cover_undo: reader::CoverUndoStore::new(),
+        folder_move_undo: crate::library_ops::FolderMoveUndoStore::new(),
     });
     let app = build_router(Arc::clone(&state));
 
@@ -683,6 +701,7 @@ mod tests {
             sync: sync_scheduler,
             updater: Arc::new(UpdaterRuntime::new(dir.join("updates"), updater_prefs)),
             cover_undo: reader::CoverUndoStore::new(),
+            folder_move_undo: crate::library_ops::FolderMoveUndoStore::new(),
         })
     }
 

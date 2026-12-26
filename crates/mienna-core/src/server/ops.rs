@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::{CoreError, CoreResult},
     library_ops::{
-        self, DuplicateGroup, ImportPathsRequest, ImportPathsResponse, MergeDuplicatesRequest,
-        MergeDuplicatesResponse, MoveChaptersRequest, MoveChaptersResponse, MoveFolderRequest,
-        OpJournalEntry, PackCbzResponse, RenameRequest, RenameResponse, TrashResponse,
+        self, AbsorbChaptersToFolderRequest, CreateFolderFromChaptersRequest, DuplicateGroup,
+        EjectChaptersFromFolderRequest, FolderDragOpResponse, ImportPathsRequest,
+        ImportPathsResponse, MergeDuplicatesRequest, MergeDuplicatesResponse, MoveChaptersRequest,
+        MoveChaptersResponse, MoveFolderRequest, OpJournalEntry, PackCbzResponse, RenameRequest,
+        RenameResponse, TrashResponse, UndoFolderMoveRequest,
     },
     server::AppState,
 };
@@ -177,6 +179,61 @@ pub async fn trash_folder_handler(
     let db = state.db.clone();
     let resp =
         tokio::task::spawn_blocking(move || library_ops::trash_folder(&db, folder_id)).await??;
+    Ok(Json(resp))
+}
+
+pub async fn create_folder_from_chapters_handler(
+    State(state): State<Arc<AppState>>,
+    Path(work_id): Path<i64>,
+    Json(req): Json<CreateFolderFromChaptersRequest>,
+) -> CoreResult<Json<FolderDragOpResponse>> {
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || {
+        library_ops::create_folder_from_chapters(&st.db, &st.folder_move_undo, work_id, &req)
+    })
+    .await??;
+    state.sync.mark_dirty();
+    Ok(Json(resp))
+}
+
+pub async fn absorb_chapters_into_folder_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    Json(req): Json<AbsorbChaptersToFolderRequest>,
+) -> CoreResult<Json<FolderDragOpResponse>> {
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || {
+        library_ops::absorb_chapters_into_folder(&st.db, &st.folder_move_undo, folder_id, &req)
+    })
+    .await??;
+    state.sync.mark_dirty();
+    Ok(Json(resp))
+}
+
+pub async fn eject_chapters_from_folder_handler(
+    State(state): State<Arc<AppState>>,
+    Path(folder_id): Path<i64>,
+    Json(req): Json<EjectChaptersFromFolderRequest>,
+) -> CoreResult<Json<FolderDragOpResponse>> {
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || {
+        library_ops::eject_chapters_from_folder(&st.db, &st.folder_move_undo, folder_id, &req)
+    })
+    .await??;
+    state.sync.mark_dirty();
+    Ok(Json(resp))
+}
+
+pub async fn undo_folder_move_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UndoFolderMoveRequest>,
+) -> CoreResult<Json<FolderDragOpResponse>> {
+    let st = Arc::clone(&state);
+    let resp = tokio::task::spawn_blocking(move || {
+        library_ops::undo_folder_move(&st.db, &st.folder_move_undo, &req.undo_token)
+    })
+    .await??;
+    state.sync.mark_dirty();
     Ok(Json(resp))
 }
 

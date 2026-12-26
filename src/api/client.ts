@@ -1063,6 +1063,61 @@ export function trashFolder(folderId: number): Promise<TrashResponse> {
   });
 }
 
+export interface FolderDragOpResponse {
+  journal_id: number;
+  moved_count: number;
+  folder_id: number | null;
+  folder_rel_path: string | null;
+  folder_emptied: boolean;
+  undo_token: string | null;
+  detail: WorkDetailResponse;
+}
+
+export function createFolderFromChapters(
+  workId: number,
+  chapterIds: number[],
+  folderName: string,
+  targetCustomOrder?: number,
+): Promise<FolderDragOpResponse> {
+  return apiRequest(`/api/v1/works/${workId}/folders/create-from-chapters`, {
+    method: "POST",
+    body: JSON.stringify({
+      chapter_ids: chapterIds,
+      folder_name: folderName,
+      target_custom_order: targetCustomOrder,
+    }),
+  });
+}
+
+export function absorbChaptersIntoFolder(
+  folderId: number,
+  chapterIds: number[],
+): Promise<FolderDragOpResponse> {
+  return apiRequest(`/api/v1/folders/${folderId}/absorb-chapters`, {
+    method: "POST",
+    body: JSON.stringify({ chapter_ids: chapterIds }),
+  });
+}
+
+export function ejectChaptersFromFolder(
+  folderId: number,
+  chapterIds: number[],
+): Promise<FolderDragOpResponse> {
+  return apiRequest(`/api/v1/folders/${folderId}/eject-chapters`, {
+    method: "POST",
+    body: JSON.stringify({ chapter_ids: chapterIds }),
+  });
+}
+
+export function undoFolderMove(
+  undoToken: string,
+): Promise<FolderDragOpResponse> {
+  return apiRequest(`/api/v1/ops/folder-move/undo`, {
+    method: "POST",
+    body: JSON.stringify({ undo_token: undoToken }),
+  });
+}
+
 export function patchWork(
   workId: number,
   patch: {

@@ -1,8 +1,12 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
 };
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -13,7 +17,8 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::{
     archive::{
-        compute_content_hash, file_mtime_secs, is_image_path, list_dir_image_entries, SourceType,
+        compute_content_hash, file_mtime_secs, is_image_path, list_dir_image_entries, local_cover,
+        SourceType,
     },
     db::{
         queries::{self, ChapterItem},
@@ -21,7 +26,7 @@ use crate::{
     },
     error::{CoreError, CoreResult},
     metadata::normalized_similarity_title,
-    now_unix_ms,
+    new_sync_uid, now_unix_ms,
     scanner::{self, ScanReport},
 };
 
@@ -2339,6 +2344,1102 @@ pub fn trash_chapter(db: &Database, chapter_id: i64) -> CoreResult<TrashResponse
     })
 }
 
+// ============================================================
+// 8. 同作品内三层合集桌面化拖拽（新建 / 移入 / 移出 + 全链路撤销）
+// ============================================================
+
+const MAX_FOLDER_UNDO_ENTRIES: usize = 20;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateFolderFromChaptersRequest {
+    pub chapter_ids: Vec<i64>,
+    pub folder_name: String,
+    pub target_custom_order: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AbsorbChaptersToFolderRequest {
+    pub chapter_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EjectChaptersFromFolderRequest {
+    pub chapter_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UndoFolderMoveRequest {
+    pub undo_token: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FolderDragOpResponse {
+    pub journal_id: i64,
+    pub moved_count: usize,
+    pub folder_id: Option<i64>,
+    pub folder_rel_path: Option<String>,
+    pub folder_emptied: bool,
+    pub undo_token: Option<String>,
+    pub detail: queries::WorkDetailResponse,
+}
+
+#[derive(Debug, Clone)]
+struct MovedChapterUndoRecord {
+    chapter_id: i64,
+    old_rel_path: String,
+    old_folder_rel_path: Option<String>,
+    old_custom_order: i64,
+    old_abs_path: PathBuf,
+    new_abs_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+struct RemovedFolderUndoRecord {
+    id: i64,
+    rel_path: String,
+    translated_title: Option<String>,
+    title_updated_at: i64,
+    custom_cover_path: Option<String>,
+    custom_cover_hash: Option<String>,
+    cover_source_chapter_rel: Option<String>,
+    cover_source_page_index: Option<i64>,
+    custom_cover_updated_at: i64,
+    custom_order: i64,
+    custom_order_updated_at: i64,
+    abs_dir: PathBuf,
+    local_cover_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FolderMoveUndoSnapshot {
+    work_id: i64,
+    moved_chapters: Vec<MovedChapterUndoRecord>,
+    created_folder_id: Option<i64>,
+    created_folder_abs: Option<PathBuf>,
+    removed_folders: Vec<RemovedFolderUndoRecord>,
+}
+
+/// 同作品内合集移入/移出/新建的进程内撤销快照池（FIFO 上限 20 条）。
+pub struct FolderMoveUndoStore {
+    seq: AtomicU64,
+    entries: Mutex<VecDeque<(String, FolderMoveUndoSnapshot)>>,
+}
+
+impl Default for FolderMoveUndoStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FolderMoveUndoStore {
+    pub fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(1),
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn insert(&self, snapshot: FolderMoveUndoSnapshot) -> String {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        let token = format!("fu-{}-{id}", now_unix_ms());
+        if let Ok(mut guard) = self.entries.lock() {
+            while guard.len() >= MAX_FOLDER_UNDO_ENTRIES {
+                guard.pop_front();
+            }
+            guard.push_back((token.clone(), snapshot));
+        }
+        token
+    }
+
+    fn take(&self, token: &str) -> Option<FolderMoveUndoSnapshot> {
+        let mut guard = self.entries.lock().ok()?;
+        let pos = guard.iter().position(|(t, _)| t == token)?;
+        guard.remove(pos).map(|(_, snap)| snap)
+    }
+}
+
+fn join_rel_path(root: &Path, rel: &str) -> PathBuf {
+    let mut out = root.to_path_buf();
+    for seg in rel.replace('\\', "/").split('/') {
+        if !seg.is_empty() {
+            out.push(seg);
+        }
+    }
+    out
+}
+
+fn path_to_rel_string(root: &Path, abs: &Path) -> CoreResult<String> {
+    let stripped = abs
+        .strip_prefix(root)
+        .map_err(|_| CoreError::InvalidInput("相对路径计算失败".to_string()))?;
+    Ok(stripped
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/"))
+}
+
+fn move_entry_same_volume(src: &Path, dst: &Path) -> CoreResult<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if src.is_dir() {
+                copy_dir_recursive_verified(src, dst)?;
+                std::fs::remove_dir_all(src)?;
+            } else {
+                copy_file_verified(src, dst)?;
+                std::fs::remove_file(src)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn is_folder_housekeeping_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if local_cover::is_cover_image_file(path) {
+        return true;
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(name.as_str(), ".nomedia" | "desktop.ini" | "thumbs.db")
+}
+
+/// 当源合集下已无任何活跃篇目时：先快照保存合集元信息与外置封面字节，
+/// 若目录中不存在未知用户文件则安全删除空目录，并软删除 `chapter_folders` 行。
+fn cleanup_empty_folder_if_safe(
+    tx: &rusqlite::Transaction<'_>,
+    work_id: i64,
+    root_path: &Path,
+    folder_rel: &str,
+    now: i64,
+) -> CoreResult<Option<RemovedFolderUndoRecord>> {
+    let remaining: i64 = tx.query_row(
+        "SELECT COUNT(1) FROM chapters WHERE work_id = ?1 AND folder_rel_path = ?2 AND deleted_at IS NULL",
+        params![work_id, folder_rel],
+        |r| r.get(0),
+    )?;
+    if remaining > 0 {
+        return Ok(None);
+    }
+
+    let folder_row: Option<(
+        i64,
+        Option<String>,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        i64,
+        i64,
+        i64,
+    )> = tx
+        .query_row(
+            "SELECT id, translated_title, title_updated_at, custom_cover_path, custom_cover_hash,
+                    cover_source_chapter_rel, cover_source_page_index, custom_cover_updated_at,
+                    custom_order, custom_order_updated_at
+             FROM chapter_folders
+             WHERE work_id = ?1 AND rel_path = ?2 AND deleted_at IS NULL",
+            params![work_id, folder_rel],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some(row) = folder_row else {
+        return Ok(None);
+    };
+
+    let abs_dir = join_rel_path(root_path, folder_rel);
+    let local_cover_bytes = if abs_dir.is_dir() {
+        local_cover::find_work_local_cover(&abs_dir)
+            .and_then(|(p, _)| std::fs::read(p).ok())
+            .filter(|b| !b.is_empty())
+    } else {
+        None
+    };
+
+    if abs_dir.is_dir() {
+        let entries: Vec<PathBuf> = std::fs::read_dir(&abs_dir)?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        if entries.iter().all(|p| is_folder_housekeeping_file(p)) {
+            for p in &entries {
+                let _ = std::fs::remove_file(p);
+            }
+            let _ = std::fs::remove_dir(&abs_dir);
+        }
+    }
+
+    tx.execute(
+        "UPDATE chapter_folders SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+        params![now, row.0],
+    )?;
+
+    Ok(Some(RemovedFolderUndoRecord {
+        id: row.0,
+        rel_path: folder_rel.to_string(),
+        translated_title: row.1,
+        title_updated_at: row.2,
+        custom_cover_path: row.3,
+        custom_cover_hash: row.4,
+        cover_source_chapter_rel: row.5,
+        cover_source_page_index: row.6,
+        custom_cover_updated_at: row.7,
+        custom_order: row.8,
+        custom_order_updated_at: row.9,
+        abs_dir,
+        local_cover_bytes,
+    }))
+}
+
+fn rollback_moved_files(moved: &[MovedChapterUndoRecord]) {
+    for rec in moved.iter().rev() {
+        if rec.new_abs_path.exists() && !rec.old_abs_path.exists() {
+            let _ = move_entry_same_volume(&rec.new_abs_path, &rec.old_abs_path);
+        }
+    }
+}
+
+/// 将同作品内的多篇（或单篇）卡片原地打包新建为一个三层合集子目录，保留所有章节 ID 与元数据，并支持一键撤销。
+pub fn create_folder_from_chapters(
+    db: &Database,
+    undo_store: &FolderMoveUndoStore,
+    work_id: i64,
+    req: &CreateFolderFromChaptersRequest,
+) -> CoreResult<FolderDragOpResponse> {
+    let clean_name = validate_single_name(&req.folder_name)?;
+    let mut unique_ids: Vec<i64> = Vec::with_capacity(req.chapter_ids.len());
+    let mut seen_ids = HashSet::new();
+    for &cid in &req.chapter_ids {
+        if seen_ids.insert(cid) {
+            unique_ids.push(cid);
+        }
+    }
+    if unique_ids.is_empty() {
+        return Err(CoreError::InvalidInput("未指定需要归入合集的篇目".to_string()));
+    }
+
+    let (root_path, work_rel, is_single) = {
+        let conn = db.get_conn()?;
+        let row: Option<(String, String, i64)> = conn
+            .query_row(
+                "SELECT r.path, w.rel_path, w.is_single_chapter
+                 FROM works w
+                 JOIN library_roots r ON r.id = w.root_id
+                 WHERE w.id = ?1 AND w.deleted_at IS NULL",
+                [work_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((rp, wr, single)) => (PathBuf::from(rp), wr, single != 0),
+            None => return Err(CoreError::NotFound(format!("未找到作品 id={work_id}"))),
+        }
+    };
+    if is_single {
+        return Err(CoreError::InvalidInput("单篇作品不支持原地建子合集".to_string()));
+    }
+
+    let folder_rel = format!("{}/{}", work_rel.trim_end_matches('/'), clean_name);
+    let folder_abs = join_rel_path(&root_path, &folder_rel);
+    if folder_abs.exists() {
+        return Err(CoreError::InvalidInput(format!(
+            "目录下已存在同名合集或文件：{clean_name}"
+        )));
+    }
+    {
+        let conn = db.get_conn()?;
+        let dup: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM chapter_folders WHERE work_id = ?1 AND rel_path = ?2 AND deleted_at IS NULL",
+            params![work_id, &folder_rel],
+            |r| r.get(0),
+        )?;
+        if dup > 0 {
+            return Err(CoreError::InvalidInput(format!(
+                "已存在同名合集：{clean_name}"
+            )));
+        }
+    }
+
+    struct ChapterMeta {
+        id: i64,
+        old_rel: String,
+        old_folder_rel: Option<String>,
+        old_custom_order: i64,
+        abs_path: PathBuf,
+    }
+    let mut targets: Vec<ChapterMeta> = Vec::with_capacity(unique_ids.len());
+    {
+        let conn = db.get_conn()?;
+        for &cid in &unique_ids {
+            let loc = queries::get_chapter_disk_location(&conn, cid)?;
+            if loc.work_id != work_id {
+                return Err(CoreError::InvalidInput(format!(
+                    "篇目 id={cid} 不属于作品 id={work_id}"
+                )));
+            }
+            let (folder_rel_path, custom_order): (Option<String>, i64) = conn.query_row(
+                "SELECT folder_rel_path, custom_order FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            targets.push(ChapterMeta {
+                id: cid,
+                old_rel: loc.rel_path,
+                old_folder_rel: folder_rel_path,
+                old_custom_order: custom_order,
+                abs_path: loc.abs_path,
+            });
+        }
+    }
+
+    let journal_id = {
+        let conn = db.get_conn()?;
+        begin_journal(
+            &conn,
+            "create_folder_from_chapters",
+            &serde_json::json!({
+                "work_id": work_id,
+                "folder_rel": &folder_rel,
+                "chapter_ids": &unique_ids,
+            }),
+        )?
+    };
+
+    std::fs::create_dir_all(&folder_abs)?;
+
+    let mut moved_records: Vec<MovedChapterUndoRecord> = Vec::with_capacity(targets.len());
+    let mut new_rels: Vec<(i64, String)> = Vec::with_capacity(targets.len());
+    let move_res: CoreResult<()> = (|| {
+        for ch in &targets {
+            let leaf = ch
+                .abs_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| CoreError::InvalidInput("无法解析篇目文件名".to_string()))?;
+            let dst = unique_dest_path(&folder_abs, leaf);
+            move_entry_same_volume(&ch.abs_path, &dst)?;
+            let new_rel = path_to_rel_string(&root_path, &dst)?;
+            new_rels.push((ch.id, new_rel));
+            moved_records.push(MovedChapterUndoRecord {
+                chapter_id: ch.id,
+                old_rel_path: ch.old_rel.clone(),
+                old_folder_rel_path: ch.old_folder_rel.clone(),
+                old_custom_order: ch.old_custom_order,
+                old_abs_path: ch.abs_path.clone(),
+                new_abs_path: dst,
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = move_res {
+        rollback_moved_files(&moved_records);
+        let _ = std::fs::remove_dir(&folder_abs);
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    let now = now_unix_ms();
+    let folder_custom_order = req.target_custom_order.unwrap_or_else(|| {
+        targets
+            .iter()
+            .map(|c| c.old_custom_order)
+            .min()
+            .unwrap_or(0)
+    });
+
+    let mut created_folder_id = 0i64;
+    let mut removed_folders: Vec<RemovedFolderUndoRecord> = Vec::new();
+    let db_res: CoreResult<()> = (|| {
+        let mut conn = db.get_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO chapter_folders (
+                sync_uid, work_id, rel_path, original_title,
+                custom_order, custom_order_updated_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6)",
+            params![
+                new_sync_uid(),
+                work_id,
+                &folder_rel,
+                &clean_name,
+                folder_custom_order,
+                now
+            ],
+        )?;
+        created_folder_id = tx.last_insert_rowid();
+
+        for (cid, new_rel) in &new_rels {
+            tx.execute(
+                "UPDATE chapters
+                 SET rel_path = ?1,
+                     folder_rel_path = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![new_rel, &folder_rel, now, cid],
+            )?;
+        }
+
+        let source_folders: HashSet<String> = targets
+            .iter()
+            .filter_map(|c| c.old_folder_rel.clone())
+            .collect();
+        for src_rel in source_folders {
+            if let Some(removed) =
+                cleanup_empty_folder_if_safe(&tx, work_id, &root_path, &src_rel, now)?
+            {
+                removed_folders.push(removed);
+            }
+        }
+
+        finish_journal(&tx, journal_id, "committed", None)?;
+        tx.commit()?;
+        Ok(())
+    })();
+
+    if let Err(err) = db_res {
+        rollback_moved_files(&moved_records);
+        let _ = std::fs::remove_dir(&folder_abs);
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    let moved_count = moved_records.len();
+    let undo_token = undo_store.insert(FolderMoveUndoSnapshot {
+        work_id,
+        moved_chapters: moved_records,
+        created_folder_id: Some(created_folder_id),
+        created_folder_abs: Some(folder_abs),
+        removed_folders,
+    });
+    let detail = {
+        let conn = db.get_conn()?;
+        queries::get_work_detail(&conn, work_id)?
+    };
+    Ok(FolderDragOpResponse {
+        journal_id,
+        moved_count,
+        folder_id: Some(created_folder_id),
+        folder_rel_path: Some(folder_rel),
+        folder_emptied: false,
+        undo_token: Some(undo_token),
+        detail,
+    })
+}
+
+/// 将同作品内的指定篇目移入已有三层合集子目录，保留章节 ID 与全部元数据并支持一键撤销。
+pub fn absorb_chapters_into_folder(
+    db: &Database,
+    undo_store: &FolderMoveUndoStore,
+    folder_id: i64,
+    req: &AbsorbChaptersToFolderRequest,
+) -> CoreResult<FolderDragOpResponse> {
+    let mut unique_ids: Vec<i64> = Vec::with_capacity(req.chapter_ids.len());
+    let mut seen_ids = HashSet::new();
+    for &cid in &req.chapter_ids {
+        if seen_ids.insert(cid) {
+            unique_ids.push(cid);
+        }
+    }
+    if unique_ids.is_empty() {
+        return Err(CoreError::InvalidInput("未指定需要移入合集的篇目".to_string()));
+    }
+
+    let (work_id, root_path, folder_rel) = {
+        let conn = db.get_conn()?;
+        let row: Option<(i64, String, String)> = conn
+            .query_row(
+                "SELECT f.work_id, r.path, f.rel_path
+                 FROM chapter_folders f
+                 JOIN works w ON w.id = f.work_id
+                 JOIN library_roots r ON r.id = w.root_id
+                 WHERE f.id = ?1 AND f.deleted_at IS NULL AND w.deleted_at IS NULL",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((wid, rp, rel)) => (wid, PathBuf::from(rp), rel),
+            None => return Err(CoreError::NotFound(format!("未找到合集 id={folder_id}"))),
+        }
+    };
+    let folder_abs = join_rel_path(&root_path, &folder_rel);
+    std::fs::create_dir_all(&folder_abs)?;
+
+    struct ChapterMeta {
+        id: i64,
+        old_rel: String,
+        old_folder_rel: Option<String>,
+        old_custom_order: i64,
+        abs_path: PathBuf,
+    }
+    let mut targets: Vec<ChapterMeta> = Vec::new();
+    {
+        let conn = db.get_conn()?;
+        for &cid in &unique_ids {
+            let loc = queries::get_chapter_disk_location(&conn, cid)?;
+            if loc.work_id != work_id {
+                return Err(CoreError::InvalidInput(format!(
+                    "篇目 id={cid} 不属于该合集所在作品"
+                )));
+            }
+            let (old_folder_rel, custom_order): (Option<String>, i64) = conn.query_row(
+                "SELECT folder_rel_path, custom_order FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if old_folder_rel.as_deref() == Some(folder_rel.as_str()) {
+                continue;
+            }
+            targets.push(ChapterMeta {
+                id: cid,
+                old_rel: loc.rel_path,
+                old_folder_rel,
+                old_custom_order: custom_order,
+                abs_path: loc.abs_path,
+            });
+        }
+    }
+
+    if targets.is_empty() {
+        let conn = db.get_conn()?;
+        let detail = queries::get_work_detail(&conn, work_id)?;
+        return Ok(FolderDragOpResponse {
+            journal_id: 0,
+            moved_count: 0,
+            folder_id: Some(folder_id),
+            folder_rel_path: Some(folder_rel),
+            folder_emptied: false,
+            undo_token: None,
+            detail,
+        });
+    }
+
+    let journal_id = {
+        let conn = db.get_conn()?;
+        begin_journal(
+            &conn,
+            "absorb_chapters_into_folder",
+            &serde_json::json!({
+                "work_id": work_id,
+                "folder_id": folder_id,
+                "folder_rel": &folder_rel,
+                "chapter_ids": targets.iter().map(|c| c.id).collect::<Vec<_>>(),
+            }),
+        )?
+    };
+
+    let mut moved_records: Vec<MovedChapterUndoRecord> = Vec::with_capacity(targets.len());
+    let mut new_rels: Vec<(i64, String)> = Vec::with_capacity(targets.len());
+    let move_res: CoreResult<()> = (|| {
+        for ch in &targets {
+            let leaf = ch
+                .abs_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| CoreError::InvalidInput("无法解析篇目文件名".to_string()))?;
+            let dst = unique_dest_path(&folder_abs, leaf);
+            move_entry_same_volume(&ch.abs_path, &dst)?;
+            let new_rel = path_to_rel_string(&root_path, &dst)?;
+            new_rels.push((ch.id, new_rel));
+            moved_records.push(MovedChapterUndoRecord {
+                chapter_id: ch.id,
+                old_rel_path: ch.old_rel.clone(),
+                old_folder_rel_path: ch.old_folder_rel.clone(),
+                old_custom_order: ch.old_custom_order,
+                old_abs_path: ch.abs_path.clone(),
+                new_abs_path: dst,
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = move_res {
+        rollback_moved_files(&moved_records);
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    let now = now_unix_ms();
+    let mut removed_folders: Vec<RemovedFolderUndoRecord> = Vec::new();
+    let db_res: CoreResult<()> = (|| {
+        let mut conn = db.get_conn()?;
+        let tx = conn.transaction()?;
+        for (cid, new_rel) in &new_rels {
+            tx.execute(
+                "UPDATE chapters
+                 SET rel_path = ?1,
+                     folder_rel_path = ?2,
+                     updated_at = ?3
+                 WHERE id = ?4",
+                params![new_rel, &folder_rel, now, cid],
+            )?;
+        }
+        let source_folders: HashSet<String> = targets
+            .iter()
+            .filter_map(|c| c.old_folder_rel.clone())
+            .collect();
+        for src_rel in source_folders {
+            if let Some(removed) =
+                cleanup_empty_folder_if_safe(&tx, work_id, &root_path, &src_rel, now)?
+            {
+                removed_folders.push(removed);
+            }
+        }
+        finish_journal(&tx, journal_id, "committed", None)?;
+        tx.commit()?;
+        Ok(())
+    })();
+
+    if let Err(err) = db_res {
+        rollback_moved_files(&moved_records);
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    let moved_count = moved_records.len();
+    let undo_token = undo_store.insert(FolderMoveUndoSnapshot {
+        work_id,
+        moved_chapters: moved_records,
+        created_folder_id: None,
+        created_folder_abs: None,
+        removed_folders,
+    });
+    let detail = {
+        let conn = db.get_conn()?;
+        queries::get_work_detail(&conn, work_id)?
+    };
+    Ok(FolderDragOpResponse {
+        journal_id,
+        moved_count,
+        folder_id: Some(folder_id),
+        folder_rel_path: Some(folder_rel),
+        folder_emptied: false,
+        undo_token: Some(undo_token),
+        detail,
+    })
+}
+
+/// 将合集内指定篇目移回作者作品根目录；若合集被搬空，自动快照并清理空子目录。
+pub fn eject_chapters_from_folder(
+    db: &Database,
+    undo_store: &FolderMoveUndoStore,
+    folder_id: i64,
+    req: &EjectChaptersFromFolderRequest,
+) -> CoreResult<FolderDragOpResponse> {
+    let mut unique_ids: Vec<i64> = Vec::with_capacity(req.chapter_ids.len());
+    let mut seen_ids = HashSet::new();
+    for &cid in &req.chapter_ids {
+        if seen_ids.insert(cid) {
+            unique_ids.push(cid);
+        }
+    }
+    if unique_ids.is_empty() {
+        return Err(CoreError::InvalidInput("未指定需要移出合集的篇目".to_string()));
+    }
+
+    let (work_id, root_path, work_rel, folder_rel, folder_custom_order) = {
+        let conn = db.get_conn()?;
+        let row: Option<(i64, String, String, String, i64)> = conn
+            .query_row(
+                "SELECT f.work_id, r.path, w.rel_path, f.rel_path, f.custom_order
+                 FROM chapter_folders f
+                 JOIN works w ON w.id = f.work_id
+                 JOIN library_roots r ON r.id = w.root_id
+                 WHERE f.id = ?1 AND f.deleted_at IS NULL AND w.deleted_at IS NULL",
+                [folder_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        match row {
+            Some((wid, rp, wr, fr, fco)) => (wid, PathBuf::from(rp), wr, fr, fco),
+            None => return Err(CoreError::NotFound(format!("未找到合集 id={folder_id}"))),
+        }
+    };
+    let work_abs = join_rel_path(&root_path, &work_rel);
+    std::fs::create_dir_all(&work_abs)?;
+
+    struct ChapterMeta {
+        id: i64,
+        old_rel: String,
+        old_folder_rel: Option<String>,
+        old_custom_order: i64,
+        abs_path: PathBuf,
+    }
+    let mut targets: Vec<ChapterMeta> = Vec::new();
+    {
+        let conn = db.get_conn()?;
+        for &cid in &unique_ids {
+            let loc = queries::get_chapter_disk_location(&conn, cid)?;
+            if loc.work_id != work_id {
+                return Err(CoreError::InvalidInput(format!(
+                    "篇目 id={cid} 不属于该合集所在作品"
+                )));
+            }
+            let (old_folder_rel, custom_order): (Option<String>, i64) = conn.query_row(
+                "SELECT folder_rel_path, custom_order FROM chapters WHERE id = ?1 AND deleted_at IS NULL",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            if old_folder_rel.as_deref() != Some(folder_rel.as_str()) {
+                continue;
+            }
+            targets.push(ChapterMeta {
+                id: cid,
+                old_rel: loc.rel_path,
+                old_folder_rel,
+                old_custom_order: custom_order,
+                abs_path: loc.abs_path,
+            });
+        }
+    }
+
+    if targets.is_empty() {
+        let conn = db.get_conn()?;
+        let detail = queries::get_work_detail(&conn, work_id)?;
+        return Ok(FolderDragOpResponse {
+            journal_id: 0,
+            moved_count: 0,
+            folder_id: Some(folder_id),
+            folder_rel_path: Some(folder_rel),
+            folder_emptied: false,
+            undo_token: None,
+            detail,
+        });
+    }
+
+    let journal_id = {
+        let conn = db.get_conn()?;
+        begin_journal(
+            &conn,
+            "eject_chapters_from_folder",
+            &serde_json::json!({
+                "work_id": work_id,
+                "folder_id": folder_id,
+                "folder_rel": &folder_rel,
+                "chapter_ids": targets.iter().map(|c| c.id).collect::<Vec<_>>(),
+            }),
+        )?
+    };
+
+    let mut moved_records: Vec<MovedChapterUndoRecord> = Vec::with_capacity(targets.len());
+    let mut new_rels: Vec<(i64, String)> = Vec::with_capacity(targets.len());
+    let move_res: CoreResult<()> = (|| {
+        for ch in &targets {
+            let leaf = ch
+                .abs_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| CoreError::InvalidInput("无法解析篇目文件名".to_string()))?;
+            let dst = unique_dest_path(&work_abs, leaf);
+            move_entry_same_volume(&ch.abs_path, &dst)?;
+            let new_rel = path_to_rel_string(&root_path, &dst)?;
+            new_rels.push((ch.id, new_rel));
+            moved_records.push(MovedChapterUndoRecord {
+                chapter_id: ch.id,
+                old_rel_path: ch.old_rel.clone(),
+                old_folder_rel_path: ch.old_folder_rel.clone(),
+                old_custom_order: ch.old_custom_order,
+                old_abs_path: ch.abs_path.clone(),
+                new_abs_path: dst,
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = move_res {
+        rollback_moved_files(&moved_records);
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    let now = now_unix_ms();
+    let mut removed_folders: Vec<RemovedFolderUndoRecord> = Vec::new();
+    let db_res: CoreResult<()> = (|| {
+        let mut conn = db.get_conn()?;
+        let tx = conn.transaction()?;
+        for (cid, new_rel) in &new_rels {
+            if folder_custom_order > 0 {
+                tx.execute(
+                    "UPDATE chapters
+                     SET rel_path = ?1,
+                         folder_rel_path = NULL,
+                         custom_order = ?2,
+                         custom_order_updated_at = ?3,
+                         updated_at = ?3
+                     WHERE id = ?4",
+                    params![new_rel, folder_custom_order, now, cid],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE chapters
+                     SET rel_path = ?1,
+                         folder_rel_path = NULL,
+                         updated_at = ?2
+                     WHERE id = ?3",
+                    params![new_rel, now, cid],
+                )?;
+            }
+        }
+        if let Some(removed) =
+            cleanup_empty_folder_if_safe(&tx, work_id, &root_path, &folder_rel, now)?
+        {
+            removed_folders.push(removed);
+        }
+        finish_journal(&tx, journal_id, "committed", None)?;
+        tx.commit()?;
+        Ok(())
+    })();
+
+    if let Err(err) = db_res {
+        rollback_moved_files(&moved_records);
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    let folder_emptied = !removed_folders.is_empty();
+    let moved_count = moved_records.len();
+    let undo_token = undo_store.insert(FolderMoveUndoSnapshot {
+        work_id,
+        moved_chapters: moved_records,
+        created_folder_id: None,
+        created_folder_abs: None,
+        removed_folders,
+    });
+    let detail = {
+        let conn = db.get_conn()?;
+        queries::get_work_detail(&conn, work_id)?
+    };
+    Ok(FolderDragOpResponse {
+        journal_id,
+        moved_count,
+        folder_id: if folder_emptied { None } else { Some(folder_id) },
+        folder_rel_path: if folder_emptied { None } else { Some(folder_rel) },
+        folder_emptied,
+        undo_token: Some(undo_token),
+        detail,
+    })
+}
+
+/// 一键撤销刚执行的同作品合集新建 / 移入 / 移出：原子迁回文件、复原被清理的空合集及其译名与自定义封面。
+pub fn undo_folder_move(
+    db: &Database,
+    undo_store: &FolderMoveUndoStore,
+    undo_token: &str,
+) -> CoreResult<FolderDragOpResponse> {
+    let snapshot = undo_store
+        .take(undo_token)
+        .ok_or_else(|| CoreError::NotFound("合集移动撤销快照已过期或不存在".to_string()))?;
+
+    let journal_id = {
+        let conn = db.get_conn()?;
+        begin_journal(
+            &conn,
+            "undo_folder_move",
+            &serde_json::json!({
+                "work_id": snapshot.work_id,
+                "chapter_count": snapshot.moved_chapters.len(),
+            }),
+        )?
+    };
+
+    // 1. 先恢复被清理的合集目录和自定义封面文件
+    let mut restored_folder_covers: Vec<(i64, Option<(String, i64)>)> = Vec::new();
+    for rf in &snapshot.removed_folders {
+        std::fs::create_dir_all(&rf.abs_dir)?;
+        let restored_local = if let Some(ref bytes) = rf.local_cover_bytes {
+            let (p, mtime) = local_cover::write_work_local_cover(&rf.abs_dir, bytes)?;
+            Some((p.display().to_string(), mtime))
+        } else {
+            None
+        };
+        restored_folder_covers.push((rf.id, restored_local));
+    }
+
+    // 2. 逆向移回每一个章节文件
+    let mut moved_back: Vec<&MovedChapterUndoRecord> = Vec::with_capacity(snapshot.moved_chapters.len());
+    let move_back_res: CoreResult<()> = (|| {
+        for rec in snapshot.moved_chapters.iter().rev() {
+            if !rec.new_abs_path.exists() {
+                return Err(CoreError::NotFound(format!(
+                    "待还原的篇目文件已不存在: {}",
+                    rec.new_abs_path.display()
+                )));
+            }
+            if rec.old_abs_path.exists() {
+                return Err(CoreError::InvalidInput(format!(
+                    "原位置已存在同名文件，无法撤销: {}",
+                    rec.old_abs_path.display()
+                )));
+            }
+            move_entry_same_volume(&rec.new_abs_path, &rec.old_abs_path)?;
+            moved_back.push(rec);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = move_back_res {
+        for rec in moved_back.iter().rev() {
+            let _ = move_entry_same_volume(&rec.old_abs_path, &rec.new_abs_path);
+        }
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    // 3. 若撤销的是新建合集，且新建目录已清空则删掉空目录
+    if let Some(ref created_abs) = snapshot.created_folder_abs {
+        if created_abs.is_dir() {
+            let entries: Vec<PathBuf> = std::fs::read_dir(created_abs)
+                .ok()
+                .map(|rd| rd.flatten().map(|e| e.path()).collect())
+                .unwrap_or_default();
+            if entries.iter().all(|p| is_folder_housekeeping_file(p)) {
+                for p in &entries {
+                    let _ = std::fs::remove_file(p);
+                }
+                let _ = std::fs::remove_dir(created_abs);
+            }
+        }
+    }
+
+    let now = now_unix_ms();
+    let db_res: CoreResult<()> = (|| {
+        let mut conn = db.get_conn()?;
+        let tx = conn.transaction()?;
+
+        for (rf, (_, restored_local)) in snapshot
+            .removed_folders
+            .iter()
+            .zip(restored_folder_covers.iter())
+        {
+            let (local_path, local_mtime) = match restored_local {
+                Some((p, m)) => (Some(p.as_str()), *m),
+                None => (None, 0i64),
+            };
+            let cover_ts = now.max(rf.custom_cover_updated_at + 1);
+            tx.execute(
+                "UPDATE chapter_folders
+                 SET deleted_at = NULL,
+                     translated_title = ?1,
+                     title_updated_at = ?2,
+                     custom_cover_path = ?3,
+                     custom_cover_hash = ?4,
+                     cover_source_chapter_rel = ?5,
+                     cover_source_page_index = ?6,
+                     local_cover_path = ?7,
+                     local_cover_mtime = ?8,
+                     custom_cover_updated_at = ?9,
+                     custom_order = ?10,
+                     custom_order_updated_at = ?11,
+                     updated_at = ?9
+                 WHERE id = ?12",
+                params![
+                    rf.translated_title,
+                    rf.title_updated_at,
+                    rf.custom_cover_path,
+                    rf.custom_cover_hash,
+                    rf.cover_source_chapter_rel,
+                    rf.cover_source_page_index,
+                    local_path,
+                    local_mtime,
+                    cover_ts,
+                    rf.custom_order,
+                    rf.custom_order_updated_at,
+                    rf.id,
+                ],
+            )?;
+        }
+
+        for rec in &snapshot.moved_chapters {
+            tx.execute(
+                "UPDATE chapters
+                 SET rel_path = ?1,
+                     folder_rel_path = ?2,
+                     custom_order = ?3,
+                     updated_at = ?4
+                 WHERE id = ?5",
+                params![
+                    &rec.old_rel_path,
+                    &rec.old_folder_rel_path,
+                    rec.old_custom_order,
+                    now,
+                    rec.chapter_id,
+                ],
+            )?;
+        }
+
+        if let Some(created_id) = snapshot.created_folder_id {
+            tx.execute(
+                "UPDATE chapter_folders SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![now, created_id],
+            )?;
+        }
+
+        finish_journal(&tx, journal_id, "committed", None)?;
+        tx.commit()?;
+        Ok(())
+    })();
+
+    if let Err(err) = db_res {
+        if let Ok(conn) = db.get_conn() {
+            let _ = finish_journal(&conn, journal_id, "rolled_back", Some(&err.to_string()));
+        }
+        return Err(err);
+    }
+
+    let detail = {
+        let conn = db.get_conn()?;
+        queries::get_work_detail(&conn, snapshot.work_id)?
+    };
+    Ok(FolderDragOpResponse {
+        journal_id,
+        moved_count: snapshot.moved_chapters.len(),
+        folder_id: snapshot.removed_folders.first().map(|f| f.id),
+        folder_rel_path: snapshot.removed_folders.first().map(|f| f.rel_path.clone()),
+        folder_emptied: false,
+        undo_token: None,
+        detail,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2477,5 +3578,181 @@ mod tests {
         };
         assert!(journal.len() >= 4);
         assert!(journal.iter().all(|e| e.status == "committed"));
+    }
+
+    #[test]
+    fn folder_drag_ops_create_absorb_eject_cleanup_and_undo_preserve_metadata() {
+        let dir = tempdir().unwrap();
+        let lib_dir = dir.path().join("lib");
+        let work_dir = lib_dir.join("AuthorDrag");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        let make_cbz_at = |path: &Path, rgb: [u8; 3]| {
+            let file = File::create(path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("01.png", opts).unwrap();
+            let img = ImageBuffer::from_pixel(120, 180, Rgb(rgb));
+            let mut cur = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+            zip.write_all(&cur.into_inner()).unwrap();
+            zip.finish().unwrap();
+        };
+
+        make_cbz_at(&work_dir.join("Series 01.cbz"), [200, 40, 40]);
+        make_cbz_at(&work_dir.join("Series 02.cbz"), [40, 200, 40]);
+        make_cbz_at(&work_dir.join("Series 03.cbz"), [40, 40, 200]);
+
+        let db = Database::open(&dir.path().join("mienna.db")).unwrap();
+        let undo_store = FolderMoveUndoStore::new();
+        let root = {
+            let conn = db.get_conn().unwrap();
+            queries::create_root(&conn, &lib_dir.display().to_string(), Some("test"), false).unwrap()
+        };
+        scanner::scan_root(&db, root.id).unwrap();
+
+        let work_id = {
+            let conn = db.get_conn().unwrap();
+            queries::list_works(&conn, &queries::WorksQuery::default())
+                .unwrap()
+                .items[0]
+                .id
+        };
+        let init_detail = {
+            let conn = db.get_conn().unwrap();
+            queries::get_work_detail(&conn, work_id).unwrap()
+        };
+        assert_eq!(init_detail.chapters.len(), 3);
+        let ch1 = init_detail
+            .chapters
+            .iter()
+            .find(|c| c.rel_path.ends_with("Series 01.cbz"))
+            .unwrap()
+            .id;
+        let ch2 = init_detail
+            .chapters
+            .iter()
+            .find(|c| c.rel_path.ends_with("Series 02.cbz"))
+            .unwrap()
+            .id;
+        let ch3 = init_detail
+            .chapters
+            .iter()
+            .find(|c| c.rel_path.ends_with("Series 03.cbz"))
+            .unwrap()
+            .id;
+
+        // 写入进度、好本子与译名，验证后续全部拖拽与撤销都不丢数据且 chapter.id 不变
+        {
+            let conn = db.get_conn().unwrap();
+            queries::update_chapter_progress(&conn, ch1, 1, Some(true), None, None).unwrap();
+            queries::set_chapter_good_doujin(&conn, ch1, true).unwrap();
+            queries::patch_chapter(
+                &conn,
+                ch1,
+                &queries::ChapterPatchRequest {
+                    translated_title: Some("第一话译名".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+
+        // 1. 两卡叠放新建合集（ch1 + ch2 -> Series）
+        let created = create_folder_from_chapters(
+            &db,
+            &undo_store,
+            work_id,
+            &CreateFolderFromChaptersRequest {
+                chapter_ids: vec![ch1, ch2],
+                folder_name: "Series".to_string(),
+                target_custom_order: None,
+            },
+        )
+        .unwrap();
+        let folder_id = created.folder_id.unwrap();
+        assert_eq!(created.moved_count, 2);
+        assert!(work_dir.join("Series").join("Series 01.cbz").exists());
+        assert!(work_dir.join("Series").join("Series 02.cbz").exists());
+        let ch1_after_create = created.detail.chapters.iter().find(|c| c.id == ch1).unwrap();
+        assert_eq!(ch1_after_create.folder_rel_path.as_deref(), Some("AuthorDrag/Series"));
+        assert!(ch1_after_create.is_read);
+        assert!(ch1_after_create.is_good_doujin);
+        assert_eq!(ch1_after_create.translated_title.as_deref(), Some("第一话译名"));
+
+        // 2. 拖进已有合集（ch3 -> Series），并撤销一次验证回到作者根目录
+        let absorbed = absorb_chapters_into_folder(
+            &db,
+            &undo_store,
+            folder_id,
+            &AbsorbChaptersToFolderRequest {
+                chapter_ids: vec![ch3],
+            },
+        )
+        .unwrap();
+        assert!(work_dir.join("Series").join("Series 03.cbz").exists());
+        let absorb_token = absorbed.undo_token.unwrap();
+        let undone_absorb = undo_folder_move(&db, &undo_store, &absorb_token).unwrap();
+        assert!(work_dir.join("Series 03.cbz").exists());
+        assert!(undone_absorb
+            .detail
+            .chapters
+            .iter()
+            .find(|c| c.id == ch3)
+            .unwrap()
+            .folder_rel_path
+            .is_none());
+
+        // 给合集写入译名和自定义 cover.jpg，测试拖空清理 + 撤销无损恢复
+        let custom_cover = {
+            let img = ImageBuffer::from_pixel(120, 180, Rgb([250u8, 180, 10]));
+            let mut cur = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+            cur.into_inner()
+        };
+        let (cover_path, _) =
+            local_cover::write_work_local_cover(&work_dir.join("Series"), &custom_cover).unwrap();
+        let cover_bytes_before = std::fs::read(&cover_path).unwrap();
+        {
+            let conn = db.get_conn().unwrap();
+            conn.execute(
+                "UPDATE chapter_folders SET translated_title = '系列中文名', custom_cover_hash = 'hash-test' WHERE id = ?1",
+                [folder_id],
+            )
+            .unwrap();
+        }
+
+        // 3. 把合集里仅剩的 ch1 + ch2 全部拖出到作者顶层 -> 应自动清理空子目录并 folder_emptied = true
+        let ejected = eject_chapters_from_folder(
+            &db,
+            &undo_store,
+            folder_id,
+            &EjectChaptersFromFolderRequest {
+                chapter_ids: vec![ch1, ch2],
+            },
+        )
+        .unwrap();
+        assert!(ejected.folder_emptied);
+        assert!(!work_dir.join("Series").exists());
+        assert!(work_dir.join("Series 01.cbz").exists());
+        assert!(ejected.detail.folders.is_empty());
+
+        // 4. 撤销拖空 -> 合集目录、cover.jpg、译名、custom_cover_hash 与所有分话全部恢复
+        let eject_token = ejected.undo_token.unwrap();
+        let restored = undo_folder_move(&db, &undo_store, &eject_token).unwrap();
+        assert!(work_dir.join("Series").join("Series 01.cbz").exists());
+        assert_eq!(
+            std::fs::read(work_dir.join("Series").join("cover.jpg")).unwrap(),
+            cover_bytes_before
+        );
+        assert_eq!(restored.detail.folders.len(), 1);
+        assert_eq!(
+            restored.detail.folders[0].translated_title.as_deref(),
+            Some("系列中文名")
+        );
+        let ch1_final = restored.detail.chapters.iter().find(|c| c.id == ch1).unwrap();
+        assert!(ch1_final.is_read);
+        assert!(ch1_final.is_good_doujin);
+        assert_eq!(ch1_final.translated_title.as_deref(), Some("第一话译名"));
     }
 }
