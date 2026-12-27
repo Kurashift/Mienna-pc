@@ -10,7 +10,8 @@ use serde::Deserialize;
 
 use crate::{
     db::queries::{
-        self, ChapterItem, ChapterPatchRequest, CollectionItem, TagItem, WorkDetailResponse,
+        self, ChapterItem, ChapterPatchRequest, CollectionItem, GlobalChapterDisplayModeResponse,
+        TagItem, WorkDetailResponse,
     },
     error::CoreResult,
     metadata::translations::{
@@ -239,6 +240,36 @@ pub async fn export_translations_handler(
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
     Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateGlobalChapterDisplayModeRequest {
+    pub mode: String,
+}
+
+pub async fn get_global_chapter_display_mode_handler(
+    State(state): State<Arc<AppState>>,
+) -> CoreResult<Json<GlobalChapterDisplayModeResponse>> {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::get_global_chapter_display_mode(&conn)
+    })
+    .await??;
+    Ok(Json(res))
+}
+
+pub async fn update_global_chapter_display_mode_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpdateGlobalChapterDisplayModeRequest>,
+) -> CoreResult<Json<GlobalChapterDisplayModeResponse>> {
+    let db = state.db.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let conn = db.get_conn()?;
+        queries::set_global_chapter_display_mode(&conn, &req.mode)
+    })
+    .await??;
+    Ok(Json(res))
 }
 
 pub async fn import_translations_handler(

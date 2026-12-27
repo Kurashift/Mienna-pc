@@ -120,6 +120,7 @@ fn is_syncable_mutation_path(path: &str) -> bool {
         || path.starts_with("/api/v1/collections")
         || path.starts_with("/api/v1/history/")
         || path.starts_with("/api/v1/translations/import")
+        || path.starts_with("/api/v1/translations/display-mode")
         || path.starts_with("/api/v1/backup/tachibk/import")
         || path == "/api/v1/random"
         || path.starts_with("/api/v1/random/")
@@ -346,6 +347,11 @@ fn shared_library_and_sync_routes() -> Router<Arc<AppState>> {
             "/translations/import",
             post(organize::import_translations_handler)
                 .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route(
+            "/translations/display-mode",
+            get(organize::get_global_chapter_display_mode_handler)
+                .put(organize::update_global_chapter_display_mode_handler),
         )
         .route("/lan/pair/verify", post(lan::verify_pair_handler))
         .route("/sync/changes", get(sync::get_sync_changes_handler))

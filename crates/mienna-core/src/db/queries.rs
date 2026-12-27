@@ -16,6 +16,15 @@ use crate::{
 
 const RANDOM_COOLDOWN_WINDOW_MS: i64 = 60 * 60 * 1000; // 1 小时
 const RANDOM_COOLDOWN_MAX_ENTRIES: i64 = 50; // 对齐 Mihon Vienna：作品级 50 部冷却上限
+pub const DEFAULT_CHAPTER_DISPLAY_MODE_SETTING_KEY: &str = "default_chapter_display_mode";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GlobalChapterDisplayModeResponse {
+    pub default_mode: String,
+    pub effective_mode: String,
+    pub total_works: i64,
+    pub original_only_works: i64,
+}
 
 const CHAPTER_SELECT_COLUMNS: &str = "
     c.id, c.sync_uid, c.work_id, w.root_id,
@@ -2284,6 +2293,101 @@ pub fn patch_work(conn: &Connection, work_id: i64, patch: &WorkPatchRequest) -> 
     }
 
     Ok(())
+}
+
+fn is_valid_global_chapter_display_mode(mode: &str) -> bool {
+    matches!(
+        mode,
+        "translated_only" | "translated_and_original" | "original_only"
+    )
+}
+
+pub fn get_default_chapter_display_mode(conn: &Connection) -> String {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM app_settings WHERE key = ?1",
+            [DEFAULT_CHAPTER_DISPLAY_MODE_SETTING_KEY],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    if let Some(raw_json) = raw {
+        if let Ok(parsed) = serde_json::from_str::<String>(&raw_json) {
+            let trimmed = parsed.trim();
+            if is_valid_global_chapter_display_mode(trimmed) {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "translated_only".to_string()
+}
+
+pub fn get_global_chapter_display_mode(
+    conn: &Connection,
+) -> CoreResult<GlobalChapterDisplayModeResponse> {
+    let default_mode = get_default_chapter_display_mode(conn);
+    let (total_works, original_only_works, distinct_count, min_mode): (
+        i64,
+        i64,
+        i64,
+        Option<String>,
+    ) = conn.query_row(
+        "SELECT
+             COUNT(*),
+             COALESCE(SUM(CASE WHEN chapter_display_mode = 'original_only' THEN 1 ELSE 0 END), 0),
+             COUNT(DISTINCT chapter_display_mode),
+             MIN(chapter_display_mode)
+         FROM works
+         WHERE deleted_at IS NULL",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    let effective_mode = if total_works == 0 {
+        default_mode.clone()
+    } else if distinct_count == 1 {
+        min_mode.unwrap_or_else(|| default_mode.clone())
+    } else {
+        "mixed".to_string()
+    };
+    Ok(GlobalChapterDisplayModeResponse {
+        default_mode,
+        effective_mode,
+        total_works,
+        original_only_works,
+    })
+}
+
+pub fn set_global_chapter_display_mode(
+    conn: &Connection,
+    mode: &str,
+) -> CoreResult<GlobalChapterDisplayModeResponse> {
+    let trimmed = mode.trim();
+    if !is_valid_global_chapter_display_mode(trimmed) {
+        return Err(CoreError::InvalidInput(format!(
+            "不支持的全局篇目显示模式: {trimmed}"
+        )));
+    }
+    let now = now_unix_ms();
+    let value_json = serde_json::to_string(trimmed)
+        .map_err(|e| CoreError::InvalidInput(format!("序列化显示模式失败: {e}")))?;
+    conn.execute(
+        "INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+             value_json = excluded.value_json,
+             updated_at = excluded.updated_at",
+        params![DEFAULT_CHAPTER_DISPLAY_MODE_SETTING_KEY, value_json, now],
+    )?;
+    conn.execute(
+        "UPDATE works
+         SET chapter_display_mode = ?1,
+             chapter_prefs_updated_at = ?2,
+             updated_at = ?2
+         WHERE deleted_at IS NULL",
+        params![trimmed, now],
+    )?;
+    get_global_chapter_display_mode(conn)
 }
 
 /// 持久化作品内顶层条目（直属篇目 + 子文件夹）的手动拖拽排序（写入 `custom_order = 1..=N` 并自动切换作品为 `custom` 正序）。
@@ -5621,6 +5725,34 @@ mod tests {
         let custom_ids: Vec<i64> = detail_custom.chapters.iter().map(|c| c.id).collect();
         assert_eq!(custom_ids, vec![cids[2], cids[0], cids[1]]);
         assert_eq!(detail_custom.chapters[0].custom_order, 1);
+
+        // 4b) 全局篇目标题显示模式：默认、混合态、全库切换、非法值拒绝
+        let g_empty_check = get_global_chapter_display_mode(&conn).unwrap();
+        assert_eq!(g_empty_check.default_mode, "translated_only");
+        assert_eq!(g_empty_check.total_works, 1);
+        assert_eq!(g_empty_check.original_only_works, 1);
+        assert_eq!(g_empty_check.effective_mode, "original_only");
+
+        conn.execute(
+            "INSERT INTO works (sync_uid, root_id, rel_path, is_single_chapter, original_title, chapter_display_mode, date_added, created_at, updated_at)
+             VALUES (?1, ?2, 'ArtistY', 0, 'ArtistY', 'translated_only', ?3, ?3, ?3)",
+            params![new_sync_uid(), rid, now],
+        )
+        .unwrap();
+        let g_mixed = get_global_chapter_display_mode(&conn).unwrap();
+        assert_eq!(g_mixed.effective_mode, "mixed");
+        assert_eq!(g_mixed.total_works, 2);
+        assert_eq!(g_mixed.original_only_works, 1);
+
+        let g_set = set_global_chapter_display_mode(&conn, "translated_and_original").unwrap();
+        assert_eq!(g_set.default_mode, "translated_and_original");
+        assert_eq!(g_set.effective_mode, "translated_and_original");
+        assert_eq!(g_set.original_only_works, 0);
+        assert_eq!(
+            get_default_chapter_display_mode(&conn),
+            "translated_and_original"
+        );
+        assert!(set_global_chapter_display_mode(&conn, "invalid_mode").is_err());
 
         // 5) 批量操作：批量将前两篇标为已读 + 好本子
         let r1 = batch_update_chapters(

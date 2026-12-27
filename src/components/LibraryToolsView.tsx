@@ -17,6 +17,7 @@ import {
   exportTranslationsText,
   fetchCollections,
   fetchDuplicates,
+  fetchGlobalChapterDisplayMode,
   fetchOpJournal,
   getLibrarySourceMode,
   importTranslationsText,
@@ -24,12 +25,24 @@ import {
   openTextFileWithDialog,
   readTextFileByPath,
   saveTextWithDialog,
+  updateGlobalChapterDisplayMode,
+  type ChapterDisplayMode,
   type CollectionItem,
   type DuplicateGroup,
+  type GlobalChapterDisplayModeResponse,
   type LibrarySourceMode,
   type OpJournalEntry,
   type TranslationImportReport,
 } from "../api/client";
+
+const GLOBAL_DISPLAY_MODE_OPTIONS: ReadonlyArray<{
+  id: ChapterDisplayMode;
+  label: string;
+}> = [
+  { id: "translated_only", label: "仅译名" },
+  { id: "translated_and_original", label: "译名 + 原名" },
+  { id: "original_only", label: "仅原名" },
+];
 
 export type ToolTab = "translations" | "duplicates" | "collections" | "journal";
 
@@ -103,6 +116,9 @@ export function LibraryToolsView({
     useState<TranslationImportReport | null>(null);
   const [transBusy, setTransBusy] = useState(false);
   const [transDragActive, setTransDragActive] = useState(false);
+  const [globalDisplayMode, setGlobalDisplayMode] =
+    useState<GlobalChapterDisplayModeResponse | null>(null);
+  const [displayModeBusy, setDisplayModeBusy] = useState(false);
 
   // 重复项状态
   const [duplicates, setDuplicates] = useState<DuplicateGroup[]>(
@@ -156,11 +172,37 @@ export function LibraryToolsView({
     setJournal(rows);
   }, []);
 
+  const loadGlobalDisplayMode = useCallback(async () => {
+    try {
+      const res = await fetchGlobalChapterDisplayMode();
+      setGlobalDisplayMode(res);
+    } catch {
+      // 静默忽略读取失败，避免干扰导入导出主流程
+    }
+  }, []);
+
   useEffect(() => {
+    if (tab === "translations") void loadGlobalDisplayMode();
     if (tab === "duplicates") void loadDuplicates();
     if (tab === "collections") void loadCollections();
     if (tab === "journal") void loadJournal();
-  }, [tab, loadDuplicates, loadCollections, loadJournal]);
+  }, [tab, loadGlobalDisplayMode, loadDuplicates, loadCollections, loadJournal]);
+
+  const handleSetGlobalDisplayMode = useCallback(
+    async (mode: ChapterDisplayMode) => {
+      setDisplayModeBusy(true);
+      try {
+        const res = await updateGlobalChapterDisplayMode(mode);
+        setGlobalDisplayMode(res);
+        onDataChanged();
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : "切换篇目标题显示失败");
+      } finally {
+        setDisplayModeBusy(false);
+      }
+    },
+    [onDataChanged, onNotify],
+  );
 
   const handleExport = async (format: "json" | "csv") => {
     setTransBusy(true);
@@ -190,6 +232,7 @@ export function LibraryToolsView({
         const report = await importTranslationsText(content, "auto");
         setImportReport(report);
         if (clearPaste) setImportText("");
+        void loadGlobalDisplayMode();
         onDataChanged();
         onNotify(
           `导入完成：更新 ${report.matched_works} 作品、${report.matched_chapters} 篇目`,
@@ -200,7 +243,7 @@ export function LibraryToolsView({
         setTransBusy(false);
       }
     },
-    [onDataChanged, onNotify],
+    [loadGlobalDisplayMode, onDataChanged, onNotify],
   );
 
   // 监听来自 App.tsx 的 Tauri 原生拖放译名文件事件（支持直接把 JSON/CSV/TXT 拖进此卡片导入）
@@ -240,6 +283,7 @@ export function LibraryToolsView({
             skipped_reference: skippedRef,
             unmatched,
           });
+          void loadGlobalDisplayMode();
           onDataChanged();
           onNotify(
             `已拖入导入 ${filePaths.length} 个文件：更新 ${mergedWorks} 作品、${mergedChapters} 篇目`,
@@ -258,7 +302,7 @@ export function LibraryToolsView({
       window.removeEventListener("mienna:translation-drop-files", onDropFiles);
       setTransDragActive(false);
     };
-  }, [tab, onDataChanged, onNotify]);
+  }, [tab, loadGlobalDisplayMode, onDataChanged, onNotify]);
 
   const handleImportFromFile = async () => {
     const content = await openTextFileWithDialog();
@@ -389,6 +433,39 @@ export function LibraryToolsView({
         <div className={embedded ? "flex w-full flex-col gap-5" : "mx-auto flex w-full max-w-4xl flex-col gap-5"}>
           {tab === "translations" && (
             <>
+              <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-outline-variant/60 bg-surface-container-low px-5 py-3.5">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-sm font-medium text-on-surface">
+                    篇目标题
+                  </h2>
+                  {globalDisplayMode?.effective_mode === "mixed" && (
+                    <span className="text-xs text-on-surface-variant">
+                      部分作品不同
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1 rounded-full bg-surface-container-high p-0.5">
+                  {GLOBAL_DISPLAY_MODE_OPTIONS.map((opt) => {
+                    const active = globalDisplayMode?.effective_mode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={displayModeBusy}
+                        onClick={() => void handleSetGlobalDisplayMode(opt.id)}
+                        className={`cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition-colors disabled:opacity-50 ${
+                          active
+                            ? "bg-secondary-container text-on-secondary-container"
+                            : "text-on-surface-variant hover:text-on-surface"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+
               <section className="rounded-2xl border border-outline-variant/60 bg-surface-container-low p-5">
                 <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
                   <h2 className="text-sm font-medium text-on-surface">
@@ -469,7 +546,7 @@ export function LibraryToolsView({
                 />
 
                 <div className="mt-3 flex items-center justify-between gap-4">
-                  <div className="text-xs text-on-surface-variant">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-on-surface-variant">
                     {importReport && (
                       <span>
                         已处理 {importReport.total_rows} 行：更新{" "}
@@ -485,6 +562,21 @@ export function LibraryToolsView({
                         {importReport.unmatched}
                       </span>
                     )}
+                    {importReport &&
+                      (importReport.matched_works > 0 ||
+                        importReport.matched_chapters > 0) &&
+                      (globalDisplayMode?.original_only_works ?? 0) > 0 && (
+                        <button
+                          type="button"
+                          disabled={displayModeBusy}
+                          onClick={() =>
+                            void handleSetGlobalDisplayMode("translated_only")
+                          }
+                          className="cursor-pointer rounded-full bg-secondary-container px-2.5 py-0.5 text-xs font-medium text-on-secondary-container hover:opacity-90 disabled:opacity-50"
+                        >
+                          显示译名
+                        </button>
+                      )}
                   </div>
                   <button
                     type="button"

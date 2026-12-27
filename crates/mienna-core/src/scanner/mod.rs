@@ -19,7 +19,7 @@ use crate::{
         compute_content_hash, file_mtime_secs, is_image_path, list_dir_image_entries, natural_cmp,
         SourceType,
     },
-    db::Database,
+    db::{queries::get_default_chapter_display_mode, Database},
     error::{CoreError, CoreResult},
     metadata::{apply_auto_metadata_to_work, extract_metadata_for_source, ParsedMetadata},
     new_sync_uid, now_unix_ms,
@@ -956,12 +956,14 @@ fn scan_root_guarded(
                 old_work_id
             } else {
                 let sync_uid = new_sync_uid();
+                let default_display_mode = get_default_chapter_display_mode(&tx);
                 tx.execute(
                     "INSERT INTO works (
                         sync_uid, root_id, rel_path, is_single_chapter,
                         original_title, artist, local_cover_path, local_cover_mtime,
+                        chapter_display_mode,
                         date_added, created_at, updated_at
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)",
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10)",
                     params![
                         sync_uid,
                         root_id,
@@ -971,6 +973,7 @@ fn scan_root_guarded(
                         &w.artist,
                         &w.local_cover_path,
                         disk_cover_mtime,
+                        default_display_mode,
                         now
                     ],
                 )?;

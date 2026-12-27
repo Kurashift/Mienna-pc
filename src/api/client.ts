@@ -1406,6 +1406,26 @@ export async function exportTranslationsText(params: {
   return resp.text();
 }
 
+export interface GlobalChapterDisplayModeResponse {
+  default_mode: string;
+  effective_mode: string;
+  total_works: number;
+  original_only_works: number;
+}
+
+export function fetchGlobalChapterDisplayMode(): Promise<GlobalChapterDisplayModeResponse> {
+  return apiRequest("/api/v1/translations/display-mode");
+}
+
+export function updateGlobalChapterDisplayMode(
+  mode: ChapterDisplayMode,
+): Promise<GlobalChapterDisplayModeResponse> {
+  return apiRequest("/api/v1/translations/display-mode", {
+    method: "PUT",
+    body: JSON.stringify({ mode }),
+  });
+}
+
 export function importTranslationsText(
   content: string,
   format: "auto" | "json" | "csv" = "auto",
