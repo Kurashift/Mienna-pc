@@ -134,8 +134,8 @@ interface ReaderViewProps {
     currentWorkId: number,
     currentChapterId: number,
     currentPage: number,
-  ) => void;
-  onRandomBack: () => void;
+  ) => Promise<boolean> | boolean | void;
+  onRandomBack: () => boolean | void;
   onCoverUpdated: () => void;
 }
 
@@ -1202,19 +1202,23 @@ export function ReaderView({
   );
 
   // 删除页面后按被删页的原始位置精确回退当前页索引（对齐手机端 ReaderPageDeletionProgress.kt），绝不往后跳页
+  const payloadChapterId = payload?.chapter.id ?? -1;
   const prevPageSnapshotRef = useRef<{ chapterId: number; names: string[] }>({
     chapterId: -1,
     names: [],
   });
   useEffect(() => {
+    if (payloadChapterId !== chapterId || pages.length === 0) return;
     const currentNames = pages.map((p) => p.entry_name);
     const prevSnap = prevPageSnapshotRef.current;
-    prevPageSnapshotRef.current = { chapterId, names: currentNames };
-    if (pages.length === 0) return;
+    prevPageSnapshotRef.current = {
+      chapterId: payloadChapterId,
+      names: currentNames,
+    };
 
     setCurrentPage((prevIdx) => {
       if (
-        prevSnap.chapterId === chapterId &&
+        prevSnap.chapterId === payloadChapterId &&
         prevSnap.names.length > 0 &&
         prevSnap.names.length !== currentNames.length
       ) {
@@ -1245,7 +1249,7 @@ export function ReaderView({
       }
       return changed ? next : prev;
     });
-  }, [pages, chapterId]);
+  }, [pages, chapterId, payloadChapterId]);
 
   const spreads = useMemo(
     () => buildSpreads(pages, spreadOffset),
@@ -2420,20 +2424,44 @@ export function ReaderView({
   const handleTriggerRandom = useCallback(
     (pool: RandomPoolKind) => {
       stopAutoRead(true);
-      if (!payload) return;
+      if (
+        !payload ||
+        loadingRef.current ||
+        payload.chapter.id !== chapterId ||
+        episodeSwitchingRef.current
+      ) {
+        return;
+      }
+      episodeSwitchingRef.current = true;
       const wid = payload.chapter.work_id;
       const cid = payload.chapter.id;
       const page = latestReportedPageRef.current;
       void flushExitProgress().finally(() => {
-        onRandomNext(pool, wid, cid, page);
+        void Promise.resolve(onRandomNext(pool, wid, cid, page))
+          .then((switched) => {
+            if (switched === false && activeChapterIdRef.current === cid) {
+              episodeSwitchingRef.current = false;
+            }
+          })
+          .catch(() => {
+            if (activeChapterIdRef.current === cid) {
+              episodeSwitchingRef.current = false;
+            }
+          });
       });
     },
-    [payload, flushExitProgress, onRandomNext, stopAutoRead],
+    [chapterId, payload, flushExitProgress, onRandomNext, stopAutoRead],
   );
 
   const handleTriggerRandomBack = useCallback(() => {
+    if (episodeSwitchingRef.current) return;
+    episodeSwitchingRef.current = true;
+    const cid = activeChapterIdRef.current;
     void flushExitProgress().finally(() => {
-      onRandomBack();
+      const switched = onRandomBack();
+      if (switched === false && activeChapterIdRef.current === cid) {
+        episodeSwitchingRef.current = false;
+      }
     });
   }, [flushExitProgress, onRandomBack]);
 

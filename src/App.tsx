@@ -419,6 +419,8 @@ export function App() {
     null,
   );
   const [randomStack, setRandomStack] = useState<RandomHistoryEntry[]>([]);
+  const randomStackRef = useRef<RandomHistoryEntry[]>([]);
+  randomStackRef.current = randomStack;
   const lastReadingPosRef = useRef<RandomHistoryEntry | null>(null);
   const lastReadingPosStaleRef = useRef<boolean>(false);
   const lastReadingScopeRef = useRef<RandomPickRequest | undefined>(undefined);
@@ -1157,6 +1159,7 @@ export function App() {
         rememberVisitedWork(randomScope.anchor_work_id);
       }
       setRandomStack([]);
+      randomStackRef.current = [];
       lastReadingScopeRef.current = mergedScope;
       lastReadingPosRef.current = {
         workId: randomScope?.anchor_work_id ?? 0,
@@ -1169,7 +1172,7 @@ export function App() {
         initialPage,
         entryDirection: "direct",
         randomScope: mergedScope,
-        returnToWorkDetail: selectedWork !== null,
+        returnToWorkDetail: true,
         returnTab: resolveOriginTab(),
       });
     },
@@ -1177,7 +1180,6 @@ export function App() {
       buildActiveShelfRandomScope,
       rememberVisitedWork,
       resolveOriginTab,
-      selectedWork,
     ],
   );
 
@@ -1189,13 +1191,14 @@ export function App() {
       departingPos?: RandomHistoryEntry,
     ) => {
       if (departingPos && departingPos.chapterId !== chapterId) {
-        setRandomStack((prev) => {
-          const tail = prev[prev.length - 1];
-          if (tail && tail.chapterId === departingPos.chapterId) {
-            return [...prev.slice(0, -1), departingPos];
-          }
-          return [...prev.slice(-29), departingPos];
-        });
+        const prev = randomStackRef.current;
+        const tail = prev[prev.length - 1];
+        const nextStack =
+          tail && tail.chapterId === departingPos.chapterId
+            ? [...prev.slice(0, -1), departingPos]
+            : [...prev.slice(-29), departingPos];
+        randomStackRef.current = nextStack;
+        setRandomStack(nextStack);
       }
       setReaderSession((prev) => {
         const nextScope = prev?.randomScope ?? buildActiveShelfRandomScope();
@@ -1211,12 +1214,12 @@ export function App() {
           initialPage,
           entryDirection,
           randomScope: nextScope,
-          returnToWorkDetail: prev?.returnToWorkDetail ?? selectedWork !== null,
+          returnToWorkDetail: true,
           returnTab: prev?.returnTab ?? resolveOriginTab(),
         };
       });
     },
-    [buildActiveShelfRandomScope, resolveOriginTab, selectedWork],
+    [buildActiveShelfRandomScope, resolveOriginTab],
   );
 
   const handleRandomPickFromShelf = useCallback(
@@ -1224,6 +1227,7 @@ export function App() {
       try {
         const picked = await pickRandomChapter(scope);
         setRandomStack([]);
+        randomStackRef.current = [];
         rememberVisitedWork(picked.work_id);
         // 锁定进入阅读器时的藏库筛选上下文作为阅读器内随机对象池（对齐手机端 LocalReadingFilter）
         const readerScope: RandomPickRequest =
@@ -1252,7 +1256,7 @@ export function App() {
           initialPage: undefined,
           entryDirection: "direct",
           randomScope: readerScope,
-          returnToWorkDetail: selectedWork !== null,
+          returnToWorkDetail: true,
           returnTab: resolveOriginTab(),
         });
         if (picked.cooldown_reset) {
@@ -1266,7 +1270,6 @@ export function App() {
       buildActiveShelfRandomScope,
       rememberVisitedWork,
       resolveOriginTab,
-      selectedWork,
       showNotice,
     ],
   );
@@ -1277,7 +1280,7 @@ export function App() {
       currentWorkId: number,
       currentChapterId: number,
       currentPage: number,
-    ) => {
+    ): Promise<boolean> => {
       // 保留进入阅读器时锁定的随机对象池（对齐手机端逻辑），仅动态刷新锚点作品与排除项
       const lockedScope =
         readerSession?.randomScope ?? buildActiveShelfRandomScope(currentWorkId);
@@ -1307,14 +1310,16 @@ export function App() {
       try {
         const picked = await pickRandomChapter(requestScope);
         rememberVisitedWork(picked.work_id);
-        setRandomStack((prev) => [
-          ...prev.slice(-29),
+        const nextStack = [
+          ...randomStackRef.current.slice(-29),
           {
             workId: currentWorkId,
             chapterId: currentChapterId,
             pageIndex: currentPage,
           },
-        ]);
+        ];
+        randomStackRef.current = nextStack;
+        setRandomStack(nextStack);
         const nextScope: RandomPickRequest = {
           ...lockedScope,
           anchor_work_id: picked.work_id,
@@ -1331,8 +1336,7 @@ export function App() {
           initialPage: undefined,
           entryDirection: "direct",
           randomScope: nextScope,
-          returnToWorkDetail:
-            readerSession?.returnToWorkDetail ?? selectedWork !== null,
+          returnToWorkDetail: true,
           returnTab: readerSession?.returnTab ?? resolveOriginTab(),
         });
         if (picked.cooldown_reset) {
@@ -1344,6 +1348,7 @@ export function App() {
                 : "本轮已抽完，重新随机",
           );
         }
+        return true;
       } catch (err) {
         showNotice(
           err instanceof Error
@@ -1352,6 +1357,7 @@ export function App() {
               ? "当前作者下没有其他可抽篇目"
               : "没有更多可抽取的作品",
         );
+        return false;
       }
     },
     [
@@ -1359,40 +1365,40 @@ export function App() {
       buildActiveShelfRandomScope,
       rememberVisitedWork,
       resolveOriginTab,
-      selectedWork,
       shelfFilter.selectedRootId,
       showNotice,
     ],
   );
 
-  const handleRandomBackInReader = useCallback(() => {
-    setRandomStack((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      if (last.workId > 0) {
-        rememberVisitedWork(last.workId);
-      }
-      lastReadingPosRef.current = last;
-      setReaderSession((curr) => ({
-        chapterId: last.chapterId,
-        workId: last.workId > 0 ? last.workId : undefined,
-        initialPage: last.pageIndex,
-        entryDirection: "direct",
-        randomScope:
-          curr?.randomScope ??
-          lastReadingScopeRef.current ??
-          buildActiveShelfRandomScope(),
-        returnToWorkDetail: curr?.returnToWorkDetail ?? selectedWork !== null,
-        returnTab: curr?.returnTab ?? resolveOriginTab(),
-      }));
-      return prev.slice(0, -1);
-    });
-  }, [buildActiveShelfRandomScope, rememberVisitedWork, resolveOriginTab, selectedWork]);
+  const handleRandomBackInReader = useCallback((): boolean => {
+    const prev = randomStackRef.current;
+    if (prev.length === 0) return false;
+    const last = prev[prev.length - 1];
+    const nextStack = prev.slice(0, -1);
+    randomStackRef.current = nextStack;
+    setRandomStack(nextStack);
+    if (last.workId > 0) {
+      rememberVisitedWork(last.workId);
+    }
+    lastReadingPosRef.current = last;
+    setReaderSession((curr) => ({
+      chapterId: last.chapterId,
+      workId: last.workId > 0 ? last.workId : undefined,
+      initialPage: last.pageIndex,
+      entryDirection: "direct",
+      randomScope:
+        curr?.randomScope ??
+        lastReadingScopeRef.current ??
+        buildActiveShelfRandomScope(),
+      returnToWorkDetail: true,
+      returnTab: curr?.returnTab ?? resolveOriginTab(),
+    }));
+    return true;
+  }, [buildActiveShelfRandomScope, rememberVisitedWork, resolveOriginTab]);
 
   /** 阅读器外全局按 C / / / Num.：一键续读最近阅读（误退出不丢本轮回退栈；冷启动兜底读历史最新篇目）。 */
   const handleResumeLastReading = useCallback(async () => {
     const originTab = resolveOriginTab();
-    const shouldReturnDetail = selectedWork !== null;
     const cached = lastReadingPosRef.current;
     if (cached && cached.chapterId > 0) {
       if (cached.workId > 0) {
@@ -1409,7 +1415,7 @@ export function App() {
           buildActiveShelfRandomScope(
             cached.workId > 0 ? cached.workId : undefined,
           ),
-        returnToWorkDetail: shouldReturnDetail,
+        returnToWorkDetail: true,
         returnTab: originTab,
       });
       return;
@@ -1437,7 +1443,7 @@ export function App() {
         initialPage: undefined,
         entryDirection: "direct",
         randomScope: scope,
-        returnToWorkDetail: shouldReturnDetail,
+        returnToWorkDetail: true,
         returnTab: originTab,
       });
     } catch {
@@ -1447,7 +1453,6 @@ export function App() {
     buildActiveShelfRandomScope,
     rememberVisitedWork,
     resolveOriginTab,
-    selectedWork,
     showNotice,
   ]);
 
@@ -2128,7 +2133,7 @@ export function App() {
           onOpenWorkDetail={handleOpenWorkDetailFromReader}
           onSelectChapter={handleSelectChapterInReader}
           onRandomNext={(pool, wid, cid, page) =>
-            void handleRandomNextInReader(pool, wid, cid, page)
+            handleRandomNextInReader(pool, wid, cid, page)
           }
           onRandomBack={handleRandomBackInReader}
           onCoverUpdated={bumpRefresh}
